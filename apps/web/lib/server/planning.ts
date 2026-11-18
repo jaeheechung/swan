@@ -39,8 +39,9 @@ const contextOf = (plan: PlanData): PlanContext => ({
  *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
  *
  * TODO(백엔드 파트): 동시에 여러 재계획이 들어오면 합치지 않고 마지막 저장이 이깁니다 (§11 중복 호출 병합 미정).
- * TODO(스케줄러 파트): 블록 없이 시작한 세션의 Task는 보호되지 않고, 실행 중인 LEARN의 단원은 선행학습으로
- *   인정하지 않아 그에 걸린 인출이 잠시 PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
+ * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음 (보호 대상은 db의 listLockedBlocks가 정함)
+ * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
+ *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
  */
 export async function replan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
   const nowIso = now.toISOString();

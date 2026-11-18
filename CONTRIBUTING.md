@@ -19,7 +19,7 @@ gh pr create --fill                    # 5. PR 생성 (또는 GitHub 웹에서)
 머지 전에 main이 바뀌었으면 `git pull --rebase origin main` 후 다시 `pnpm check`.
 
 ## 커밋 메시지 (Conventional Commits)
-`<type>(<scope>): <내용>` — type: `feat` `fix` `refactor` `test` `docs` `chore` / scope: `web` `contracts` `agent` `scheduler` `ci`
+`<type>(<scope>): <내용>` — type: `feat` `fix` `refactor` `test` `docs` `chore` / scope: `web` `contracts` `agent` `scheduler` `db` `ci`
 
 ## PR 규칙
 - 리뷰어 최소 1명 승인 + CI 통과 후 **Squash and merge**.

@@ -41,7 +41,8 @@ export function subtractIntervals(windows: Interval[], busy: Interval[]): Interv
  * 잔여 예상시간(분).
  * 구현 가정: 잔여 예상시간은 초기 예상시간에 선형 비례 (F08 산식 미정, §10.1 예: 60분 × 30% = 18분).
  * 잔여가 조금이라도 있으면 최소 1분, 잔여 0(완료)이면 0.
- * TODO(스케줄러 파트): 실제 학습시간을 반영한 보정식(F08)으로 교체
+ * TODO(백엔드 파트): 실제 학습시간을 반영한 보정식(F08)으로 교체. 산식은 스케줄러 파트와 합의 후
+ *   packages/scheduler로 옮기는 것을 권장
  */
 export function remainingEstimate(estimatedMinutes: number, remainingPercent: number): number {
   if (remainingPercent <= 0) return 0;

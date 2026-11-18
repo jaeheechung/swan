@@ -1,6 +1,8 @@
 "use client";
 // S02 스케줄 (최소 UI): 날짜별 시각 목록, 블록 → S04, 보류 후보.
-// TODO(프론트 파트): 오늘/전체 기간 보기, 디자인. TODO(백엔드 파트): 상시 추가 블록 요청 창구(F09)는 아직 없음
+// TODO(프론트 파트): 오늘/전체 기간 보기, 디자인, 지난 배정의 수행 여부 확인 흐름(§4.7 하루 정리 UX — 미기록과 미수행 구별)
+// TODO(프론트 파트): 상시 추가 블록 요청 창구(F09) 화면, 핵심 충돌 시 두 후보 비교·선택(F11) 화면
+// TODO(백엔드 파트): 추가 블록 요청 API·F11 선택 반영 API 없음 (에이전트의 buildExtraTasks mock은 있음)
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { api, errorText } from "@/lib/client/api";

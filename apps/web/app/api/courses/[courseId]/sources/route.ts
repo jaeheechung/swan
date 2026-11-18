@@ -1,4 +1,6 @@
 // F02·F03 외부 AI 아웃풋 붙여넣기: POST /api/courses/:courseId/sources {kind, text}
+// TODO(백엔드 파트): 같은 자료를 다시 내면 해석 결과가 그대로 더해짐 (교체·병합 없음),
+//   해석된 챕터·단원·문항을 확인·수정하는 API 없음 (§11 간접 입력 자료 보완)
 import { ExternalSourceKind } from "@swan/db";
 import { z } from "zod";
 import { handler, PathId, readJson } from "@/lib/server/http";

@@ -38,20 +38,9 @@ git config --global pull.rebase true
 gh auth login     # GitHub.com → HTTPS → 브라우저 로그인
 ```
 
-## 3. 저장소 만들기 (팀장 1회)
-이 `swan/` 폴더가 저장소 루트입니다.
-```bash
-cd ~/Desktop/POSTECH/UGRP/SWAN/swan
-mv _github .github           # CI·PR 템플릿 폴더 이름 복원 (처음 1회)
-git init
-pnpm install                 # pnpm-lock.yaml 생성
-pnpm check                   # 타입체크 + 테스트 통과 확인
-git add -A
-git commit -m "chore: initial scaffold"
-gh repo create swan --private --source=. --push
-```
-그 다음 `CONTRIBUTING.md`의 "GitHub 저장소 설정"(브랜치 보호, 팀원 초대)을 진행합니다.
-팀 GitHub Organization이 있으면 `gh repo create <org>/swan --private ...`로 만드세요.
+## 3. 저장소 만들기 (팀장 1회 — 완료)
+GitHub 저장소는 이미 만들어져 있습니다. 팀원은 4단계부터 진행하세요.
+남은 일은 `CONTRIBUTING.md`의 "GitHub 저장소 설정"(브랜치 보호, 팀원 초대)입니다.
 
 ## 4. 팀원: 클론하고 실행
 ```bash

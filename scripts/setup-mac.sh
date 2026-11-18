@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SWAN 개발 환경 원클릭 설정 (macOS). 여러 번 실행해도 안전합니다 — 이미 된 단계는 건너뜁니다.
-# 실행:  bash ~/Desktop/POSTECH/UGRP/SWAN/swan/scripts/setup-mac.sh
+# 실행 (클론한 저장소 루트에서):  bash scripts/setup-mac.sh
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
