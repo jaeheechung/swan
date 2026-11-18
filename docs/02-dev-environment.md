@@ -91,6 +91,7 @@ DB는 `docker-compose.yml`의 Postgres 17 컨테이너(`swan-db`)입니다. **�
 - `pnpm db:up`이 이미지 내려받기에서 멈춤 → Docker Desktop을 재시작한 뒤 다시 실행.
 - `port is already allocated` → 다른 컨테이너가 5433을 쓰는 중. `docker ps`로 확인.
 - `DATABASE_URL이 설정되지 않았습니다` → 루트 `.env`가 없는 경우. `cp .env.example .env`.
+- `apps/web/.env.local`이 있으면 지웁니다 (예전 안내로 만든 파일). 그 안의 값이 루트 `.env`를 덮어씁니다.
 
 ## 7. (선택) AI 코딩 에이전트
 Claude Code 같은 CLI 에이전트를 쓰는 경우 설치 후 터미널에서 한 번 로그인해 둡니다.
