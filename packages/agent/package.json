@@ -7,9 +7,11 @@
     ".": "./src/index.ts"
   },
   "scripts": {
+    "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@swan/contracts": "workspace:*"
+    "@swan/contracts": "workspace:*",
+    "zod": "^4.6.7"
   }
 }

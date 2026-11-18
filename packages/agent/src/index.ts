@@ -9,39 +9,22 @@
  * LLM이 하지 않는 일: 수행률 해석(F07), 기존 블록 재배정(F09), 보류 후보 계산(F10), 시간 배치.
  *   → 전부 코드(@swan/contracts, @swan/scheduler).
  *
- * 모든 LLM 출력은 zod 스키마로 검증한 뒤에만 저장·스케줄러로 전달합니다.
+ * 모든 출력은 withValidation이 zod + validatePlanData로 검증한 뒤에만 저장·스케줄러로 전달됩니다.
  */
-import type { Chapter, Course, ProblemSet, QuestionItem, StudyUnit, Task } from "@swan/contracts";
+import { createMockAgent } from "./mock";
+import type { ExternalOutputKind, SwanAgent } from "./types";
+import { withValidation } from "./validated";
 
-/** 외부 AI 아웃풋의 종류 (§4.8) */
-export type ExternalOutputKind = "SYLLABUS" | "PSEUDO_SYLLABUS" | "RECALL_PROBLEM_LIST";
+export * from "./types";
+export { createMockAgent, type MockAgentOptions } from "./mock";
+export { AgentInputError, AgentOutputError, type AgentIssue, withValidation } from "./validated";
 
-export interface ParseSyllabusResult {
-  chapters: Chapter[];
-  units: StudyUnit[];
-  /** 학습범위·참조가 빠졌거나 불명확한 부분 — 사용자 확인 UX로 전달 (세부 미정) */
-  warnings: string[];
-}
-
-export interface ParseProblemListResult {
-  problemSets: ProblemSet[];
-  questions: QuestionItem[];
-  warnings: string[];
-}
-
-export interface PlanContext {
-  courses: Course[];
-  chapters: Chapter[];
-  units: StudyUnit[];
-  problemSets: ProblemSet[];
-  questions: QuestionItem[];
-}
-
-export interface SwanAgent {
-  parseSyllabus(course: Course, kind: "SYLLABUS" | "PSEUDO_SYLLABUS", text: string): Promise<ParseSyllabusResult>;
-  parseProblemList(course: Course, text: string, units: StudyUnit[]): Promise<ParseProblemListResult>;
-  buildInitialTasks(ctx: PlanContext): Promise<Task[]>;
-  buildExtraTasks(ctx: PlanContext, existing: Task[], userRequest: string): Promise<Task[]>;
+/**
+ * 앱이 쓰는 에이전트. 항상 검증 래퍼를 거칩니다.
+ * TODO(LLM 파트): 실제 LLM 구현이 생기면 LLM_PROVIDER 등 환경변수로 mock/실제를 고르도록 교체
+ */
+export function createSwanAgent(): SwanAgent {
+  return withValidation(createMockAgent());
 }
 
 /**
