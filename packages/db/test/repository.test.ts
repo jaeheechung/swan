@@ -148,6 +148,12 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect(await repo.listProgressRecords(OWNER)).toHaveLength(1);
     });
 
+    it("같은 요청 ID로 내용이 다른 응답이 오면 무시하지 않고 충돌로 알린다", async () => {
+      await submit("req-000001", 70, "메모");
+      await expect(submit("req-000001", 50, "메모")).rejects.toThrow(ConflictError);
+      expect((await repo.listProgressRecords(OWNER)).map((r) => r.progress_percent)).toEqual([70]);
+    });
+
     it("동시에 들어온 같은 응답도 한 번만 적용", async () => {
       const results = await Promise.all([submit("req-000009", 50), submit("req-000009", 50)]);
       expect(results.map((r) => r.task.remaining_percent)).toEqual([50, 50]);
@@ -167,6 +173,17 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     it("1%p 정수만 허용", async () => {
       await expect(submit("req-000001", 70.5)).rejects.toThrow();
       await expect(submit("req-000002", 101)).rejects.toThrow();
+    });
+
+    it("수행률을 기록해도 블록 목록 순서는 저장한 순서 그대로 (ID 사전순이 아님)", async () => {
+      const ids = ["t-z", "t-m", "t-a"];
+      await repo.savePlanAdditions(OWNER, {
+        tasks: ids.map((id) => task(id)),
+        taskMeta: ids.map((task_id) => ({ task_id, estimated_minutes: 30, instruction_text: "x" })),
+      });
+      await repo.submitProgress(OWNER, { request_id: "req-order-1", task_id: "t-z", progress_percent: 50 });
+      const order = (await repo.loadPlanData(OWNER)).tasks.map((t) => t.task_id).filter((id) => ids.includes(id));
+      expect(order).toEqual(ids);
     });
 
     it("메모만 수정 → 잔여율은 바뀌지 않는다", async () => {

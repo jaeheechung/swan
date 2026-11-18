@@ -122,15 +122,16 @@ export function createRepository(db: Db) {
     return t;
   }
 
+  /** 생성 순(같은 시각이면 ID 순)으로 정렬해 갱신 후에도 순서가 흔들리지 않게 함 */
   async function loadPlanDataWith(tx: Tx, ownerId: string): Promise<PlanData> {
     const courses = await tx.course.findMany({ where: { owner_id: ownerId }, orderBy: { created_at: "asc" } });
     const ids = courses.map((c) => c.course_id);
     const [chapters, units, problemSets, questions, tasks] = await Promise.all([
-      tx.chapter.findMany({ where: { course_id: { in: ids } }, orderBy: { created_at: "asc" } }),
-      tx.studyUnit.findMany({ where: { chapter: { course_id: { in: ids } } }, orderBy: { display_order: "asc" } }),
-      tx.problemSet.findMany({ where: { course_id: { in: ids } }, orderBy: { created_at: "asc" } }),
-      tx.questionItem.findMany({ where: { problem_set: { course_id: { in: ids } } }, include: { unit_links: true } }),
-      tx.task.findMany({ where: { course_id: { in: ids } }, include: taskInclude, orderBy: { created_at: "asc" } }),
+      tx.chapter.findMany({ where: { course_id: { in: ids } }, orderBy: [{ created_at: "asc" }, { chapter_id: "asc" }] }),
+      tx.studyUnit.findMany({ where: { chapter: { course_id: { in: ids } } }, orderBy: [{ display_order: "asc" }, { unit_id: "asc" }] }),
+      tx.problemSet.findMany({ where: { course_id: { in: ids } }, orderBy: [{ created_at: "asc" }, { problem_set_id: "asc" }] }),
+      tx.questionItem.findMany({ where: { problem_set: { course_id: { in: ids } } }, include: { unit_links: true }, orderBy: [{ problem_set_id: "asc" }, { label: "asc" }] }),
+      tx.task.findMany({ where: { course_id: { in: ids } }, include: taskInclude, orderBy: [{ created_at: "asc" }, { task_id: "asc" }] }),
     ]);
     return {
       courses: courses.map(toCourse),
@@ -228,9 +229,12 @@ export function createRepository(db: Db) {
         }
         if (issues.length > 0) throw new PlanValidationError(issues);
 
-        if (add.chapters.length) await tx.chapter.createMany({ data: add.chapters });
+        // 한 번에 만든 행도 입력 순서를 보존하도록 created_at을 1ms씩 늘려 저장 (조회는 created_at 순)
+        const base = Date.now();
+        const at = (i: number) => new Date(base + i);
+        if (add.chapters.length) await tx.chapter.createMany({ data: add.chapters.map((c, i) => ({ ...c, created_at: at(i) })) });
         if (add.units.length) await tx.studyUnit.createMany({ data: add.units });
-        if (add.problemSets.length) await tx.problemSet.createMany({ data: add.problemSets });
+        if (add.problemSets.length) await tx.problemSet.createMany({ data: add.problemSets.map((p, i) => ({ ...p, created_at: at(i) })) });
         if (add.questions.length) {
           await tx.questionItem.createMany({
             data: add.questions.map(({ unit_ids: _, ...q }) => q),
@@ -242,7 +246,8 @@ export function createRepository(db: Db) {
         if (add.tasks.length) {
           // review_anchor_task_id가 같은 묶음의 다른 Task를 가리킬 수 있어 먼저 비운 채로 만든 뒤 채웁니다
           await tx.task.createMany({
-            data: add.tasks.map((t) => ({
+            data: add.tasks.map((t, i) => ({
+              created_at: at(i),
               task_id: t.task_id,
               series_id: t.series_id,
               course_id: t.course_id,
@@ -464,6 +469,10 @@ export function createRepository(db: Db) {
         const prev = await db.progressRecord.findUnique({ where: { request_id: s.request_id } });
         if (!prev) return null;
         if (prev.task_id !== s.task_id) throw new ConflictError("같은 요청 ID가 다른 블록에 이미 쓰였습니다");
+        // 재전송이 아니라 내용을 바꾼 새 응답이면 조용히 무시하지 않고 알림
+        if (prev.progress_percent !== s.progress_percent || prev.session_id !== s.session_id || prev.note !== (s.note?.trim() || null)) {
+          throw new ConflictError("같은 요청 ID로 다른 내용이 왔습니다. 새로고침 후 다시 입력하세요");
+        }
         const task = await db.task.findFirst({ where: { task_id: s.task_id, ...courseWhere(ownerId) }, include: taskInclude });
         if (!task) throw new NotFoundError(`블록(${s.task_id})을 찾을 수 없습니다`);
         return { task: toTask(task), record: toProgressRecord(prev), duplicate: true };

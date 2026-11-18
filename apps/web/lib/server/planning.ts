@@ -17,7 +17,7 @@ import {
   computeActiveSeconds,
 } from "@swan/db";
 import { schedule } from "@swan/scheduler";
-import { completedUnitIds, remainingEstimate, subtractIntervals } from "./plan-math";
+import { completedUnitIds, remainingEstimate, subtractIntervals } from "@/lib/shared/plan-math";
 import { buildOverview, buildScheduleView, type ScheduleView, scopeLabels } from "./views";
 
 const contextOf = (plan: PlanData): PlanContext => ({
