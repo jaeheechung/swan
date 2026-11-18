@@ -12,7 +12,16 @@ export const TIER_LABEL = { CORE: "핵심", EXTRA: "추가" } as const;
 export const PRIORITY_LABEL = { HIGH: "높음", NORMAL: "보통", LOW: "낮음" } as const;
 export const HOLD_REASON_LABEL = { NO_CAPACITY: "시간 부족", PREREQUISITE: "선행 학습 필요" } as const;
 
-const dateFmt = new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, month: "long", day: "numeric", weekday: "short" });
+const COURSE_COLORS = ["#3d5afe", "#e8590c", "#0ca678", "#ae3ec9", "#1c7ed6", "#f08c00", "#d6336c", "#2f9e44"];
+
+/** 과목 구분용 색 (화면 표시 전용, 과목 ID로 고정) */
+export function courseColor(courseId: string): string {
+  let h = 0;
+  for (const ch of courseId) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return COURSE_COLORS[h % COURSE_COLORS.length]!;
+}
+
+const dateFmt =new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, month: "long", day: "numeric", weekday: "short" });
 const timeFmt = new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, hour: "2-digit", minute: "2-digit", hour12: false });
 const keyFmt = new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit" });
 
