@@ -1,0 +1,25 @@
+# 개발용 로컬 Postgres. 실행: pnpm db:up
+# 호스트 포트 5433 (로컬에 이미 설치된 Postgres의 5432와 충돌하지 않도록)
+services:
+  db:
+    image: postgres:17
+    container_name: swan-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: swan
+      POSTGRES_PASSWORD: swan
+      POSTGRES_DB: swan
+    ports:
+      - "5433:5432"
+    volumes:
+      - swan-db-data:/var/lib/postgresql/data
+      # 처음 볼륨을 만들 때 테스트용 DB(swan_test)도 함께 생성
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U swan -d swan"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  swan-db-data:

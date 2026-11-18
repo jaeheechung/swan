@@ -27,7 +27,7 @@
 | 웹 | Next.js (App Router) | 화면 + API 라우트를 한 앱에서. Vercel 배포가 쉬움 |
 | 스키마 검증 | zod | LLM 출력·사용자 입력을 같은 스키마로 런타임 검증 |
 | 저장소 구조 | pnpm 모노레포 (`apps/*`, `packages/*`) | 파트별 폴더 분리 → 병렬 작업 시 머지 충돌 최소화 |
-| DB | 개발: SQLite / 배포: Postgres(Supabase·Neon), ORM은 Drizzle 또는 Prisma | 아직 미설치. Phase 2에서 백엔드 담당이 결정 |
+| DB | Postgres — 개발: 로컬 Docker(Postgres 17) / 스테이징: 서버 Postgres(Neon 또는 Supabase). ORM: Prisma 7 | 확정. 앱은 풀링 연결, 마이그레이션은 직접 연결 (`packages/db`) |
 | 서비스 LLM | Claude API, 구조화 출력(도구 호출 + JSON 스키마) | 출력 → zod 검증 → 실패 시 재시도 |
 | 테스트 | vitest | 수행률·스케줄 규칙을 §10.2 사례로 검증 |
 | 배포 | Vercel (사용자 테스트용) | |
