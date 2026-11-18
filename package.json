@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "pnpm --filter @swan/web dev",
     "build": "pnpm --filter @swan/web build",
-    "test": "pnpm -r --if-present test",
+    "test": "pnpm -r --workspace-concurrency=1 --if-present test",
     "typecheck": "pnpm -r --if-present typecheck",
     "check": "pnpm typecheck && pnpm test",
     "db:up": "docker compose up -d --wait db",

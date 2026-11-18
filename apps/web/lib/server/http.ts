@@ -1,0 +1,58 @@
+/**
+ * API 공통: JSON 본문 검증, 에러 → HTTP 응답 변환
+ *
+ * 응답 에러 형태: { error: { code, message, issues? } }
+ */
+import { AgentInputError, AgentOutputError } from "@swan/agent";
+import { InvalidProgressError } from "@swan/contracts";
+import { ConflictError, InvalidTimerTransitionError, NotFoundError, PlanValidationError } from "@swan/db";
+import { z } from "zod";
+
+export class BadRequestError extends Error {}
+
+/** 요청 본문을 JSON으로 읽고 zod로 검증. 본문이 비어 있으면 {}로 취급 */
+export async function readJson<S extends z.ZodType>(req: Request, schema: S): Promise<z.infer<S>> {
+  const text = await req.text();
+  let body: unknown = {};
+  if (text.trim()) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      throw new BadRequestError("요청 본문이 올바른 JSON이 아닙니다");
+    }
+  }
+  return schema.parse(body);
+}
+
+const fail = (status: number, code: string, message: string, issues?: unknown) =>
+  Response.json({ error: { code, message, ...(issues === undefined ? {} : { issues }) } }, { status });
+
+export function toErrorResponse(e: unknown): Response {
+  if (e instanceof z.ZodError) {
+    return fail(400, "VALIDATION", "입력값이 올바르지 않습니다", e.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
+  }
+  if (e instanceof BadRequestError) return fail(400, "BAD_REQUEST", e.message);
+  if (e instanceof AgentInputError) return fail(400, "AGENT_INPUT", e.message);
+  if (e instanceof InvalidProgressError) return fail(400, "INVALID_PROGRESS", e.message);
+  if (e instanceof NotFoundError) return fail(404, "NOT_FOUND", e.message);
+  if (e instanceof ConflictError) return fail(409, "CONFLICT", e.message);
+  if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
+  if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);
+  if (e instanceof AgentOutputError) return fail(422, "AGENT_OUTPUT", "에이전트 출력 검증에 실패했습니다", e.issues);
+  console.error("[api] 처리하지 못한 에러", e);
+  return fail(500, "INTERNAL", "서버 오류가 발생했습니다");
+}
+
+/** 라우트 핸들러를 감싸 에러를 공통 형식으로 돌려줍니다 */
+export function handler<C>(fn: (req: Request, ctx: C) => Promise<Response>) {
+  return async (req: Request, ctx: C): Promise<Response> => {
+    try {
+      return await fn(req, ctx);
+    } catch (e) {
+      return toErrorResponse(e);
+    }
+  };
+}
+
+/** 경로 파라미터 ID 형식 */
+export const PathId = z.string().min(1).max(200);

@@ -325,6 +325,7 @@ export function createRepository(db: Db) {
     /**
      * 재계획 결과 반영.
      * 구현 가정: 이미 끝난 배정(end ≤ now)은 기록으로 남기고, 앞으로의 배정 중 실행 중 세션이 없는 것만 새로 바꿉니다.
+     * 진행 시간 중에 세션을 일찍 끝낸 배정은 지우지 않고 종료 시각을 now로 줄여 남깁니다.
      * 실행 기록(세션·수행률)은 배정이 지워져도 task_id로 남습니다.
      */
     async replaceSchedule(ownerId: string, input: ReplaceScheduleInput): Promise<{ blocks: ScheduleBlockRecord[]; holds: HoldCandidate[] }> {
@@ -336,6 +337,16 @@ export function createRepository(db: Db) {
         const owned = await tx.task.count({ where: { task_id: { in: [...taskIds] }, ...courseWhere(ownerId) } });
         if (owned !== taskIds.size) throw new NotFoundError("다른 사용자의 블록이나 없는 블록이 포함돼 있습니다");
 
+        // 이미 시작했고 실행(세션)까지 끝난 배정은 지우지 않고 지금까지로 줄여 기록으로 남김
+        await tx.scheduleBlock.updateMany({
+          where: {
+            user_id: ownerId,
+            start_at: { lt: now },
+            end_at: { gt: now },
+            sessions: { some: {}, none: { status: { not: "ENDED" } } },
+          },
+          data: { end_at: now },
+        });
         await tx.scheduleBlock.deleteMany({
           where: { user_id: ownerId, end_at: { gt: now }, sessions: { none: { status: { not: "ENDED" } } } },
         });

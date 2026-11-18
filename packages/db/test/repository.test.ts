@@ -248,6 +248,19 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect(r.blocks.map((b) => b.block_id)).toEqual([blocks[0]!.block_id]);
     });
 
+    it("완료된 과업이 있는 상태에서 재계획: 일찍 끝낸 배정은 지우지 않고 지금까지로 줄여 기록으로 남긴다", async () => {
+      const { blocks } = await repo.replaceSchedule(OWNER, {
+        now: "2026-12-01T00:00:00Z",
+        blocks: [{ task_id: "t-learn", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 }],
+        holds: [],
+      });
+      const s = await repo.startSession(OWNER, { task_id: "t-learn", block_id: blocks[0]!.block_id, at: "2026-12-01T09:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-12-01T09:20:00Z");
+      const r = await repo.replaceSchedule(OWNER, { now: "2026-12-01T09:21:00Z", blocks: [], holds: [] });
+      expect(r.blocks).toEqual([expect.objectContaining({ block_id: blocks[0]!.block_id, end: "2026-12-01T09:21:00.000Z" })]);
+      expect((await repo.getSession(OWNER, s.session_id)).block_id).toBe(blocks[0]!.block_id);
+    });
+
     it("가용시간 수동 입력: 시작 < 종료만 허용", async () => {
       const w = await repo.replaceAvailability(OWNER, [{ start: "2026-12-01T19:00:00+09:00", end: "2026-12-01T22:00:00+09:00" }]);
       expect(w[0]).toMatchObject({ start: "2026-12-01T10:00:00.000Z", end: "2026-12-01T13:00:00.000Z" });

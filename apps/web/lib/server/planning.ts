@@ -1,0 +1,214 @@
+/**
+ * 계획·재계획·조회 서비스 (백엔드)
+ *
+ * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03)과 최초 블록 구성(F04)에서만 부릅니다.
+ * - 재배정·보류 후보·시간 배치는 @swan/scheduler(코드), 수행률은 repo.submitProgress(applyProgress)만 씁니다.
+ * - 저장소와 에이전트를 인자로 받아 테스트에서 테스트 DB·결정적 ID를 쓸 수 있게 합니다.
+ */
+import type { PlanContext, SwanAgent } from "@swan/agent";
+import type { Course, PlanData } from "@swan/contracts";
+import {
+  ConflictError,
+  type ExternalSourceKind,
+  NotFoundError,
+  type ProgressRecord,
+  type ProgressSubmission,
+  type Repository,
+  computeActiveSeconds,
+} from "@swan/db";
+import { schedule } from "@swan/scheduler";
+import { completedUnitIds, remainingEstimate, subtractIntervals } from "./plan-math";
+import { buildOverview, buildScheduleView, type ScheduleView, scopeLabels } from "./views";
+
+const contextOf = (plan: PlanData): PlanContext => ({
+  courses: plan.courses,
+  chapters: plan.chapters,
+  units: plan.units,
+  problemSets: plan.problemSets,
+  questions: plan.questions,
+});
+
+// ───────────────────────── 재계획 (코드) ─────────────────────────
+
+/**
+ * 남은 계획을 코드로 다시 계산해 저장합니다 (§4.5 재계획 트리거: 태스크 종료·가용시간 변경·새 블록 추가).
+ *
+ * - 잔여율 > 0 인 같은 블록을 메모와 함께 다시 배치, 잔여율 0은 제외 (스케줄러가 거름)
+ * - 이미 지난 시간은 가용시간이 아님 (스케줄러가 now로 자름)
+ * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
+ *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
+ *
+ * TODO(백엔드 파트): 동시에 여러 재계획이 들어오면 합치지 않고 마지막 저장이 이깁니다 (§11 중복 호출 병합 미정).
+ * TODO(스케줄러 파트): 블록 없이 시작한 세션의 Task는 보호되지 않고, 실행 중인 LEARN의 단원은 선행학습으로
+ *   인정하지 않아 그에 걸린 인출이 잠시 PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
+ */
+export async function replan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+  const nowIso = now.toISOString();
+  const [plan, meta, availability, locked] = await Promise.all([
+    repo.loadPlanData(ownerId),
+    repo.listTaskMeta(ownerId),
+    repo.listAvailability(ownerId),
+    repo.listLockedBlocks(ownerId, nowIso),
+  ]);
+
+  const lockedTaskIds = new Set(locked.map((b) => b.task_id));
+  const tasks = plan.tasks.filter((t) => !lockedTaskIds.has(t.task_id));
+  const metaById = new Map(meta.map((m) => [m.task_id, m]));
+  const estimatedMinutes: Record<string, number> = {};
+  for (const t of tasks) {
+    const m = metaById.get(t.task_id);
+    // 보조값이 없으면(저장소가 막으므로 정상 경로에서는 없음) 스케줄러 기본값을 씀
+    if (m) estimatedMinutes[t.task_id] = remainingEstimate(m.estimated_minutes, t.remaining_percent);
+  }
+
+  const result = schedule({
+    now: nowIso,
+    courses: plan.courses,
+    tasks,
+    estimatedMinutes,
+    completedUnitIds: completedUnitIds(plan.tasks),
+    windows: subtractIntervals(availability, locked),
+  });
+
+  const saved = await repo.replaceSchedule(ownerId, { now: nowIso, blocks: result.blocks, holds: result.unplaced });
+  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks: saved.blocks, holds: saved.holds });
+}
+
+export async function getScheduleView(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+  const [plan, meta, availability, blocks, holds] = await Promise.all([
+    repo.loadPlanData(ownerId),
+    repo.listTaskMeta(ownerId),
+    repo.listAvailability(ownerId),
+    repo.listScheduleBlocks(ownerId),
+    repo.listHoldCandidates(ownerId),
+  ]);
+  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds });
+}
+
+// ───────────────────────── F02·F03 외부 AI 텍스트 ─────────────────────────
+
+/** 원문을 보관하고, 에이전트(검증 래퍼)로 3·4번 스키마로 해석해 저장합니다. */
+export async function submitExternalSource(
+  repo: Repository,
+  agent: SwanAgent,
+  ownerId: string,
+  input: { course_id: string; kind: ExternalSourceKind; text: string },
+) {
+  const course = await repo.getCourse(ownerId, input.course_id);
+  const source_id = await repo.saveExternalSource(ownerId, course.course_id, input.kind, input.text);
+  const ctx = contextOf(await repo.loadPlanData(ownerId));
+  if (input.kind === "RECALL_PROBLEM_LIST") {
+    const out = await agent.parseProblemList(course, input.text, ctx);
+    await repo.savePlanAdditions(ownerId, { problemSets: out.problemSets, questions: out.questions });
+    return { source_id, kind: input.kind, problemSets: out.problemSets, questions: out.questions, warnings: out.warnings };
+  }
+  const out = await agent.parseSyllabus(course, input.kind, input.text, ctx);
+  await repo.savePlanAdditions(ownerId, { chapters: out.chapters, units: out.units });
+  return { source_id, kind: input.kind, chapters: out.chapters, units: out.units, warnings: out.warnings };
+}
+
+// ───────────────────────── F04 최초 계획 ─────────────────────────
+
+/**
+ * 최초 블록 구성(LLM) → 저장 → 재계획(코드).
+ * 구현 가정: 최초 계획은 과목당 한 번 — 이미 블록이 있는 과목은 대상이 아님 (추가 학습은 F09 경로).
+ * course_ids가 없으면 블록이 아직 없는 모든 과목이 대상.
+ */
+export async function buildInitialPlan(
+  repo: Repository,
+  agent: SwanAgent,
+  ownerId: string,
+  courseIds: string[] | undefined,
+  now: Date = new Date(),
+): Promise<ScheduleView> {
+  const plan = await repo.loadPlanData(ownerId);
+  const planned = new Set(plan.tasks.map((t) => t.course_id));
+
+  let targets: Course[];
+  if (courseIds && courseIds.length > 0) {
+    targets = [...new Set(courseIds)].map((id) => {
+      const c = plan.courses.find((x) => x.course_id === id);
+      if (!c) throw new NotFoundError(`과목(${id})을 찾을 수 없습니다`);
+      if (planned.has(id)) throw new ConflictError(`과목(${c.name})에는 이미 계획이 있습니다. 추가 학습은 추가 요청으로 하세요`);
+      return c;
+    });
+  } else {
+    targets = plan.courses.filter((c) => !planned.has(c.course_id));
+  }
+  if (targets.length === 0) throw new ConflictError("계획을 새로 만들 과목이 없습니다 (과목을 먼저 등록하거나, 이미 계획이 있습니다)");
+
+  // 에이전트에는 대상 과목의 데이터만 넘깁니다
+  const ids = new Set(targets.map((c) => c.course_id));
+  const chapters = plan.chapters.filter((c) => ids.has(c.course_id));
+  const chapterIds = new Set(chapters.map((c) => c.chapter_id));
+  const units = plan.units.filter((u) => chapterIds.has(u.chapter_id));
+  const problemSets = plan.problemSets.filter((p) => ids.has(p.course_id));
+  const setIds = new Set(problemSets.map((p) => p.problem_set_id));
+  const questions = plan.questions.filter((q) => setIds.has(q.problem_set_id));
+
+  const courseOfChapter = new Map(chapters.map((c) => [c.chapter_id, c.course_id]));
+  const scoped = new Set(units.map((u) => courseOfChapter.get(u.chapter_id)));
+  const noScope = targets.filter((c) => !scoped.has(c.course_id));
+  if (noScope.length > 0) {
+    throw new ConflictError(`학습범위가 없는 과목이 있습니다: ${noScope.map((c) => c.name).join(", ")}. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요`);
+  }
+
+  const out = await agent.buildInitialTasks({ courses: targets, chapters, units, problemSets, questions });
+  await repo.savePlanAdditions(ownerId, { tasks: out.tasks, taskMeta: out.meta });
+  return replan(repo, ownerId, now);
+}
+
+// ───────────────────────── F07 수행률 ─────────────────────────
+
+/**
+ * 수행률 응답 적용(코드, applyProgress) → 새로 적용됐으면 재계획 (§4.5 트리거 "태스크 종료").
+ * 같은 request_id 재전송은 한 번만 적용하고(duplicate: true) 재계획도 다시 하지 않습니다.
+ */
+export async function submitProgressAndReplan(repo: Repository, ownerId: string, submission: ProgressSubmission, now: Date = new Date()) {
+  const result = await repo.submitProgress(ownerId, submission);
+  const scheduleView = result.duplicate ? await getScheduleView(repo, ownerId, now) : await replan(repo, ownerId, now);
+  return { ...result, schedule: scheduleView };
+}
+
+// ───────────────────────── S04 과업 상세 ─────────────────────────
+
+export async function getTaskDetail(repo: Repository, ownerId: string, taskId: string, now: Date = new Date()) {
+  const plan = await repo.loadPlanData(ownerId);
+  const task = plan.tasks.find((t) => t.task_id === taskId);
+  if (!task) throw new NotFoundError(`블록(${taskId})을 찾을 수 없습니다`);
+  const [meta, session, records, totals, blocks, holds] = await Promise.all([
+    repo.listTaskMeta(ownerId),
+    repo.getActiveSession(ownerId, taskId),
+    repo.listProgressRecords(ownerId, taskId),
+    repo.sessionTotals(ownerId),
+    repo.listScheduleBlocks(ownerId),
+    repo.listHoldCandidates(ownerId),
+  ]);
+  const hold = holds.find((h) => h.task_id === taskId);
+  return {
+    task,
+    course: plan.courses.find((c) => c.course_id === task.course_id)!,
+    meta: meta.find((m) => m.task_id === taskId) ?? null,
+    scope_labels: scopeLabels(task, plan),
+    blocks: blocks.filter((b) => b.task_id === taskId),
+    hold: hold ? { reason: hold.reason } : null,
+    // 진행 중 세션은 지금까지의 실제 학습시간(정지 시간 제외)을 함께 돌려줌
+    active_session: session ? { ...session, active_seconds_now: computeActiveSeconds(session.events, now.toISOString()) } : null,
+    progress_records: records satisfies ProgressRecord[],
+    /** 종료된 세션의 실제 학습시간 합(초). 수행률과 별개 (§9-2) */
+    total_active_seconds: totals[taskId] ?? 0,
+  };
+}
+
+// ───────────────────────── S03 전체 과업 ─────────────────────────
+
+export async function getOverview(repo: Repository, ownerId: string, now: Date = new Date()) {
+  const [plan, meta, blocks, holds, activeSeconds] = await Promise.all([
+    repo.loadPlanData(ownerId),
+    repo.listTaskMeta(ownerId),
+    repo.listScheduleBlocks(ownerId),
+    repo.listHoldCandidates(ownerId),
+    repo.sessionTotals(ownerId),
+  ]);
+  return buildOverview({ now: now.toISOString(), plan, meta, blocks, holds, activeSeconds });
+}
