@@ -23,7 +23,7 @@ gh pr create --fill                    # 5. PR 생성 (또는 GitHub 웹에서)
 
 ## PR 규칙
 - 리뷰어 최소 1명 승인 + CI 통과 후 **Squash and merge**.
-- `packages/contracts`를 바꾸는 PR은 제목에 `[contract]`, 4개 파트 모두 승인.
+- `packages/contracts`(회의에서 확정한 공통 스키마)를 바꾸는 PR은 제목에 `[contract]`. 필드 추가는 팀에 공유 후 진행, 기존 필드의 의미·필수성 변경은 4개 파트 합의.
 - AI 에이전트가 만든 PR도 사람이 diff를 읽고 승인합니다. 에이전트가 만든 코드라고 리뷰를 생략하지 않습니다.
 
 ## GitHub 저장소 설정 (팀장 1회)
