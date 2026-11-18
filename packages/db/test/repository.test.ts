@@ -1,0 +1,287 @@
+/**
+ * 저장소 계층 테스트 — 테스트용 DB(TEST_DATABASE_URL) 사용. 명세 §10.2 사례를 이름에 그대로 씁니다.
+ */
+import { applyProgress, type Course, type Task } from "@swan/contracts";
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { ConflictError, createRepository, NotFoundError, PlanValidationError, type PlanAdditions } from "../src/repository";
+import { createTestDb, testDbUrl, truncateAll } from "./helpers";
+
+const OWNER = "owner-a";
+const OTHER = "owner-b";
+
+describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
+  const db = createTestDb();
+  const repo = createRepository(db);
+  let course: Course;
+
+  afterAll(() => db.$disconnect());
+
+  beforeEach(async () => {
+    await truncateAll(db);
+    await repo.ensureUser(OWNER, "A");
+    await repo.ensureUser(OTHER, "B");
+    course = await repo.createCourse(OWNER, { name: "금융공학", exam_date: "2026-12-10", priority_level: "HIGH" });
+  });
+
+  const task = (id: string, extra: Partial<Task> = {}): Task => ({
+    task_id: id,
+    series_id: `s-${id}`,
+    course_id: course.course_id,
+    activity: "LEARN",
+    round_no: 1,
+    tier: "CORE",
+    required_unit_ids: [],
+    review_anchor_task_id: null,
+    remaining_percent: 100,
+    resume_note: null,
+    items: [{ item_id: `i-${id}`, task_id: id, scope_ref: { kind: "UNIT", id: "u1" }, order: 0 }],
+    ...extra,
+  });
+
+  const plan = (): PlanAdditions => ({
+    chapters: [{ chapter_id: "ch1", course_id: course.course_id, name: "Ch.3 파생상품" }],
+    units: [
+      { unit_id: "u1", chapter_id: "ch1", name: "바이노미얼 모델", display_order: 1 },
+      { unit_id: "u2", chapter_id: "ch1", name: "블랙-숄즈 모형", display_order: 2 },
+    ],
+    problemSets: [{ problem_set_id: "ps1", course_id: course.course_id, label: "2025년 기출", question_range_raw: "3-5" }],
+    questions: ["3", "4", "5"].map((n) => ({ question_id: `q${n}`, problem_set_id: "ps1", label: n, unit_ids: ["u2", "u1"] })),
+    tasks: [
+      task("t-learn"),
+      task("t-recall", {
+        activity: "RECALL",
+        required_unit_ids: ["u1", "u2"],
+        items: [
+          { item_id: "i-q5", task_id: "t-recall", scope_ref: { kind: "QUESTION", id: "q5" }, order: 1 },
+          { item_id: "i-q3", task_id: "t-recall", scope_ref: { kind: "QUESTION", id: "q3" }, order: 0 },
+        ],
+      }),
+      task("t-review", { activity: "REVIEW", review_anchor_task_id: "t-learn" }),
+    ],
+    taskMeta: ["t-learn", "t-recall", "t-review"].map((task_id) => ({ task_id, estimated_minutes: 60, instruction_text: "2025년 기출 3–5번 풀이", rationale: null })),
+  });
+
+  describe("2·3·4·7번 저장", () => {
+    it("과목을 등록하는 사용자: course_id는 코드가 생성하고 공통 Course로 돌려준다", async () => {
+      expect(course.course_id).toMatch(/^course_/);
+      expect(await repo.listCourses(OWNER)).toEqual([course]);
+      expect(await repo.listCourses(OTHER)).toEqual([]);
+    });
+
+    it("직접·간접 입력을 결합: 저장한 공통 스키마가 순서까지 그대로 돌아온다", async () => {
+      const saved = await repo.savePlanAdditions(OWNER, plan());
+      expect(saved.questions.find((q) => q.question_id === "q5")?.unit_ids).toEqual(["u2", "u1"]);
+      const recall = saved.tasks.find((t) => t.task_id === "t-recall")!;
+      expect(recall.required_unit_ids).toEqual(["u1", "u2"]);
+      expect(recall.items.map((i) => i.item_id)).toEqual(["i-q3", "i-q5"]);
+      expect(saved.tasks.find((t) => t.task_id === "t-review")?.review_anchor_task_id).toBe("t-learn");
+      expect(saved.tasks.every((t) => t.remaining_percent === 100)).toBe(true);
+      expect(await repo.loadPlanData(OWNER)).toEqual(saved);
+    });
+
+    it("다른 과목의 범위가 섞이면 validatePlanData에서 거부하고 아무것도 저장하지 않는다", async () => {
+      const other = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-12" });
+      const p = plan();
+      p.tasks = [task("t-x", { course_id: other.course_id })];
+      p.taskMeta = [{ task_id: "t-x", estimated_minutes: 30, instruction_text: "x" }];
+      await expect(repo.savePlanAdditions(OWNER, p)).rejects.toThrow(PlanValidationError);
+      expect((await repo.loadPlanData(OWNER)).chapters).toEqual([]);
+    });
+
+    it("다른 사용자의 과목에는 저장할 수 없다", async () => {
+      await expect(repo.savePlanAdditions(OTHER, plan())).rejects.toThrow(PlanValidationError);
+    });
+
+    it("U5 제외 필드가 들어오면 zod에서 거부", async () => {
+      const p = plan();
+      (p.units as object[]).push({ unit_id: "u3", chapter_id: "ch1", name: "VaR", display_order: 3, prior_studied: true });
+      await expect(repo.savePlanAdditions(OWNER, p)).rejects.toThrow();
+    });
+
+    it("블록마다 예상시간·수행 지침이 있어야 저장", async () => {
+      const p = plan();
+      p.taskMeta = p.taskMeta!.slice(1);
+      await expect(repo.savePlanAdditions(OWNER, p)).rejects.toThrow(PlanValidationError);
+    });
+  });
+
+  describe("수행률·메모 (F07)", () => {
+    beforeEach(async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+    });
+
+    const submit = (request_id: string, progress_percent: number, note: string | null = null) =>
+      repo.submitProgress(OWNER, { request_id, task_id: "t-recall", progress_percent, note });
+
+    it("처음 블록을 70% 수행하고 종료 → 잔여율 100→30, 메모는 같은 블록에 유지", async () => {
+      const r = await submit("req-000001", 70, "5번의 마지막 계산을 다시 볼 것");
+      expect(r.task.remaining_percent).toBe(30);
+      expect(r.task.resume_note).toBe("5번의 마지막 계산을 다시 볼 것");
+      expect(r.record).toMatchObject({ remaining_before: 100, remaining_after: 30, progress_percent: 70 });
+    });
+
+    it("잔여 30%인 블록을 이어서 50% 수행 → 30→15, 메모를 비워 보내도 기존 메모 유지", async () => {
+      await submit("req-000001", 70, "5번 마지막 계산");
+      const r = await submit("req-000002", 50);
+      expect(r.task.remaining_percent).toBe(15);
+      expect(r.task.resume_note).toBe("5번 마지막 계산");
+    });
+
+    it("현재 잔여분을 100% 수행하고 종료 → 잔여율 0(완료), 이후 수행률은 받지 않는다", async () => {
+      await submit("req-000001", 70);
+      expect((await submit("req-000002", 100)).task.remaining_percent).toBe(0);
+      await expect(submit("req-000003", 10)).rejects.toThrow(ConflictError);
+    });
+
+    it("0% 수행 응답은 잔여량 유지 (완료 아님)", async () => {
+      await submit("req-000001", 70);
+      const r = await submit("req-000002", 0);
+      expect(r.task.remaining_percent).toBe(30);
+    });
+
+    it("같은 수행 응답은 한 번만 적용 (§8.7)", async () => {
+      const first = await submit("req-000001", 70);
+      const again = await submit("req-000001", 70);
+      expect(again.duplicate).toBe(true);
+      expect(again.task.remaining_percent).toBe(30);
+      expect(again.record.record_id).toBe(first.record.record_id);
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(1);
+    });
+
+    it("같은 요청 ID로 내용이 다른 응답이 오면 무시하지 않고 충돌로 알린다", async () => {
+      await submit("req-000001", 70, "메모");
+      await expect(submit("req-000001", 50, "메모")).rejects.toThrow(ConflictError);
+      expect((await repo.listProgressRecords(OWNER)).map((r) => r.progress_percent)).toEqual([70]);
+    });
+
+    it("동시에 들어온 같은 응답도 한 번만 적용", async () => {
+      const results = await Promise.all([submit("req-000009", 50), submit("req-000009", 50)]);
+      expect(results.map((r) => r.task.remaining_percent)).toEqual([50, 50]);
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(1);
+    });
+
+    it("소수 4자리 잔여율이 DB를 거쳐도 applyProgress 결과와 같다", async () => {
+      let expected = 100;
+      for (let i = 0; i < 6; i++) {
+        expected = applyProgress(expected, 33);
+        const r = await submit(`req-prec-${i}`, 33);
+        expect(r.task.remaining_percent).toBe(expected);
+      }
+      expect(expected).not.toBe(Math.round(expected)); // 실제로 소수가 생긴 경우를 검사
+    });
+
+    it("1%p 정수만 허용", async () => {
+      await expect(submit("req-000001", 70.5)).rejects.toThrow();
+      await expect(submit("req-000002", 101)).rejects.toThrow();
+    });
+
+    it("수행률을 기록해도 블록 목록 순서는 저장한 순서 그대로 (ID 사전순이 아님)", async () => {
+      const ids = ["t-z", "t-m", "t-a"];
+      await repo.savePlanAdditions(OWNER, {
+        tasks: ids.map((id) => task(id)),
+        taskMeta: ids.map((task_id) => ({ task_id, estimated_minutes: 30, instruction_text: "x" })),
+      });
+      await repo.submitProgress(OWNER, { request_id: "req-order-1", task_id: "t-z", progress_percent: 50 });
+      const order = (await repo.loadPlanData(OWNER)).tasks.map((t) => t.task_id).filter((id) => ids.includes(id));
+      expect(order).toEqual(ids);
+    });
+
+    it("메모만 수정 → 잔여율은 바뀌지 않는다", async () => {
+      await submit("req-000001", 70);
+      const t = await repo.updateResumeNote(OWNER, "t-recall", "4번부터");
+      expect(t).toMatchObject({ remaining_percent: 30, resume_note: "4번부터" });
+    });
+
+    it("다른 사용자의 블록에는 적용할 수 없다", async () => {
+      await expect(repo.submitProgress(OTHER, { request_id: "req-000001", task_id: "t-recall", progress_percent: 10 })).rejects.toThrow(NotFoundError);
+    });
+  });
+
+  describe("실행 세션·타이머 (F06)", () => {
+    beforeEach(async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+    });
+    const at = (m: number) => new Date(Date.UTC(2026, 11, 1, 10, m)).toISOString();
+
+    it("정지 시간 제외, 타이머 종료 ≠ 100% 완료, 세션당 수행률 하나", async () => {
+      const s = await repo.startSession(OWNER, { task_id: "t-learn", at: at(0) });
+      await expect(repo.startSession(OWNER, { task_id: "t-learn", at: at(1) })).rejects.toThrow(ConflictError);
+      await repo.applyTimerEvent(OWNER, s.session_id, "PAUSE", at(20));
+      await repo.applyTimerEvent(OWNER, s.session_id, "RESUME", at(30));
+
+      // 종료 전에는 수행률을 받지 않음
+      await expect(
+        repo.submitProgress(OWNER, { request_id: "req-ses-1", task_id: "t-learn", session_id: s.session_id, progress_percent: 70 }),
+      ).rejects.toThrow(ConflictError);
+
+      const ended = await repo.applyTimerEvent(OWNER, s.session_id, "END", at(55));
+      expect(ended).toMatchObject({ status: "ENDED", active_seconds: 45 * 60 });
+      expect((await repo.loadPlanData(OWNER)).tasks.find((t) => t.task_id === "t-learn")?.remaining_percent).toBe(100);
+
+      await repo.submitProgress(OWNER, { request_id: "req-ses-1", task_id: "t-learn", session_id: s.session_id, progress_percent: 70 });
+      await expect(
+        repo.submitProgress(OWNER, { request_id: "req-ses-2", task_id: "t-learn", session_id: s.session_id, progress_percent: 10 }),
+      ).rejects.toThrow(ConflictError);
+      expect(await repo.sessionTotals(OWNER)).toEqual({ "t-learn": 45 * 60 });
+    });
+  });
+
+  describe("배정·보류 후보", () => {
+    beforeEach(async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+    });
+
+    it("재계획: 끝난 배정은 남기고 앞으로의 배정·보류 후보만 바꾼다", async () => {
+      await repo.replaceSchedule(OWNER, {
+        now: "2026-12-01T00:00:00Z",
+        blocks: [
+          { task_id: "t-learn", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 },
+          { task_id: "t-recall", start: "2026-12-01T11:00:00Z", end: "2026-12-01T12:00:00Z", split_index: 0 },
+        ],
+        holds: [{ task_id: "t-review", reason: "NO_CAPACITY" }],
+      });
+      const r = await repo.replaceSchedule(OWNER, {
+        now: "2026-12-01T10:30:00Z",
+        blocks: [{ task_id: "t-recall", start: "2026-12-01T13:00:00Z", end: "2026-12-01T14:00:00Z", split_index: 0 }],
+        holds: [],
+      });
+      expect(r.blocks.map((b) => [b.task_id, b.start])).toEqual([
+        ["t-learn", "2026-12-01T09:00:00.000Z"],
+        ["t-recall", "2026-12-01T13:00:00.000Z"],
+      ]);
+      expect(r.holds).toEqual([]);
+    });
+
+    it("실행 중인 세션이 붙은 배정은 재계획에서 지우지 않는다", async () => {
+      const { blocks } = await repo.replaceSchedule(OWNER, {
+        now: "2026-12-01T00:00:00Z",
+        blocks: [{ task_id: "t-learn", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 }],
+        holds: [],
+      });
+      await repo.startSession(OWNER, { task_id: "t-learn", block_id: blocks[0]!.block_id, at: "2026-12-01T09:05:00Z" });
+      const locked = await repo.listLockedBlocks(OWNER, "2026-12-01T09:10:00Z");
+      expect(locked.map((b) => b.block_id)).toEqual([blocks[0]!.block_id]);
+      const r = await repo.replaceSchedule(OWNER, { now: "2026-12-01T09:10:00Z", blocks: [], holds: [] });
+      expect(r.blocks.map((b) => b.block_id)).toEqual([blocks[0]!.block_id]);
+    });
+
+    it("완료된 과업이 있는 상태에서 재계획: 일찍 끝낸 배정은 지우지 않고 지금까지로 줄여 기록으로 남긴다", async () => {
+      const { blocks } = await repo.replaceSchedule(OWNER, {
+        now: "2026-12-01T00:00:00Z",
+        blocks: [{ task_id: "t-learn", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 }],
+        holds: [],
+      });
+      const s = await repo.startSession(OWNER, { task_id: "t-learn", block_id: blocks[0]!.block_id, at: "2026-12-01T09:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-12-01T09:20:00Z");
+      const r = await repo.replaceSchedule(OWNER, { now: "2026-12-01T09:21:00Z", blocks: [], holds: [] });
+      expect(r.blocks).toEqual([expect.objectContaining({ block_id: blocks[0]!.block_id, end: "2026-12-01T09:21:00.000Z" })]);
+      expect((await repo.getSession(OWNER, s.session_id)).block_id).toBe(blocks[0]!.block_id);
+    });
+
+    it("가용시간 수동 입력: 시작 < 종료만 허용", async () => {
+      const w = await repo.replaceAvailability(OWNER, [{ start: "2026-12-01T19:00:00+09:00", end: "2026-12-01T22:00:00+09:00" }]);
+      expect(w[0]).toMatchObject({ start: "2026-12-01T10:00:00.000Z", end: "2026-12-01T13:00:00.000Z" });
+      await expect(repo.replaceAvailability(OWNER, [{ start: "2026-12-01T22:00:00+09:00", end: "2026-12-01T19:00:00+09:00" }])).rejects.toThrow();
+    });
+  });
+});

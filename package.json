@@ -10,9 +10,16 @@
   "scripts": {
     "dev": "pnpm --filter @swan/web dev",
     "build": "pnpm --filter @swan/web build",
-    "test": "pnpm -r --if-present test",
+    "test": "pnpm -r --workspace-concurrency=1 --if-present test",
     "typecheck": "pnpm -r --if-present typecheck",
-    "check": "pnpm typecheck && pnpm test"
+    "check": "pnpm typecheck && pnpm test",
+    "db:up": "docker compose up -d --wait db",
+    "db:down": "docker compose down",
+    "db:generate": "pnpm --filter @swan/db generate",
+    "db:migrate": "pnpm --filter @swan/db migrate:dev",
+    "db:migrate:deploy": "pnpm --filter @swan/db migrate:deploy",
+    "db:seed": "pnpm --filter @swan/db seed",
+    "db:reset": "pnpm --filter @swan/db migrate:reset && pnpm db:seed"
   },
   "devDependencies": {
     "typescript": "5.9.3",

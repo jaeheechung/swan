@@ -28,3 +28,6 @@ next-env.d.ts
 # logs
 npm-debug.log*
 pnpm-debug.log*
+
+# prisma generate 결과물
+packages/db/src/generated/

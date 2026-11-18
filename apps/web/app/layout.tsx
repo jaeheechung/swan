@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
+import "./globals.css";
 
 export const metadata = {
   title: "SWAN — Study With AI Navigator",
@@ -15,14 +16,14 @@ const nav = [
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="ko">
-      <body style={{ fontFamily: "system-ui, sans-serif", margin: 0 }}>
-        <header style={{ display: "flex", gap: 16, padding: "12px 20px", borderBottom: "1px solid #ddd" }}>
+      <body>
+        <header className="nav">
           <Link href="/"><strong>SWAN</strong></Link>
           {nav.map((n) => (
             <Link key={n.href} href={n.href}>{n.label}</Link>
           ))}
         </header>
-        <main style={{ padding: 20 }}>{children}</main>
+        <main>{children}</main>
       </body>
     </html>
   );

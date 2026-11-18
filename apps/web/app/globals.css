@@ -1,0 +1,55 @@
+/* 기능이 보이는 수준의 최소 스타일. TODO(프론트 파트): 디자인 확정 후 교체 */
+:root {
+  --fg: #1a1a1a;
+  --muted: #6b6b6b;
+  --line: #dddddd;
+  --bg: #ffffff;
+  --soft: #f5f5f5;
+  --accent: #2557d6;
+  --warn: #a15c00;
+  --bad: #b3261e;
+  --good: #1e7d32;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #ececec;
+    --muted: #a0a0a0;
+    --line: #3a3a3a;
+    --bg: #161616;
+    --soft: #222222;
+    --accent: #7ea2ff;
+    --warn: #e0a64a;
+    --bad: #ff8a80;
+    --good: #81c784;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; color: var(--fg); background: var(--bg); line-height: 1.5; }
+a { color: var(--accent); }
+header.nav { display: flex; flex-wrap: wrap; gap: 16px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+main { padding: 16px; max-width: 960px; margin: 0 auto; }
+h1 { font-size: 1.4rem; margin: 0 0 12px; }
+h2 { font-size: 1.1rem; margin: 24px 0 8px; }
+h3 { font-size: 1rem; margin: 16px 0 6px; }
+section.card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+label { display: block; margin: 6px 0; }
+input, select, textarea, button { font: inherit; color: inherit; }
+input, select, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+textarea { width: 100%; min-height: 96px; }
+button { border: 1px solid var(--line); background: var(--soft); border-radius: 4px; padding: 4px 12px; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.muted { color: var(--muted); }
+.error { color: var(--bad); }
+.ok { color: var(--good); }
+.warn { color: var(--warn); }
+.badge { display: inline-block; font-size: 0.8rem; border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; margin-right: 4px; }
+.badge.done { color: var(--good); border-color: var(--good); }
+.badge.partial { color: var(--accent); border-color: var(--accent); }
+.badge.hold { color: var(--warn); border-color: var(--warn); }
+ul.plain { list-style: none; padding: 0; margin: 0; }
+ul.plain > li { border-top: 1px solid var(--line); padding: 8px 0; }
+li.past { opacity: 0.55; }
+pre.prompt { white-space: pre-wrap; background: var(--soft); padding: 8px; border-radius: 4px; font-size: 0.85rem; }
+.timer { font-size: 2.5rem; font-variant-numeric: tabular-nums; margin: 8px 0; }

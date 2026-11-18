@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SWAN 개발 환경 원클릭 설정 (macOS). 여러 번 실행해도 안전합니다 — 이미 된 단계는 건너뜁니다.
-# 실행:  bash ~/Desktop/POSTECH/UGRP/SWAN/swan/scripts/setup-mac.sh
+# 실행 (클론한 저장소 루트에서):  bash scripts/setup-mac.sh
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -59,9 +59,17 @@ fi
 
 step "8/9 프로젝트 설치·검증"
 if [[ -d _github && ! -d .github ]]; then mv _github .github; ok "_github → .github"; fi
-[[ -f apps/web/.env.local ]] || { cp .env.example apps/web/.env.local; ok "apps/web/.env.local 생성 (API 키는 나중에 채우기)"; }
+[[ -f .env ]] || { cp .env.example .env; ok ".env 생성 (API 키는 나중에 채우기)"; }
 pnpm install
-pnpm check
+# 로컬 DB (Docker). Docker가 없으면 DB 테스트를 건너뛰도록 TEST_DATABASE_URL을 비움
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  pnpm db:up && pnpm db:migrate:deploy && pnpm db:seed
+  ok "로컬 DB 준비 (포트 5433)"
+  pnpm check
+else
+  warn "Docker Desktop이 없거나 꺼져 있어 DB 준비를 건너뜁니다. 설치·실행 후: pnpm db:up && pnpm db:migrate && pnpm db:seed"
+  TEST_DATABASE_URL= pnpm check
+fi
 ok "타입체크 + 테스트 통과"
 
 step "9/9 Git 저장소 · GitHub 업로드"
@@ -79,4 +87,4 @@ if git remote get-url origin >/dev/null 2>&1; then ok "원격: $(git remote get-
 fi
 
 printf "\n\033[1;32m완료!\033[0m  새 터미널 창을 열고:  cd \"%s\" && pnpm dev   →  http://localhost:3000\n" "$REPO_DIR"
-command -v claude >/dev/null 2>&1 || warn "Claude Code CLI가 없습니다 (Orca에서 쓰려면): npm i -g @anthropic-ai/claude-code"
+command -v claude >/dev/null 2>&1 || warn "(선택) Claude Code CLI: npm i -g @anthropic-ai/claude-code"

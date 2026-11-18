@@ -9,47 +9,31 @@
  * LLM이 하지 않는 일: 수행률 해석(F07), 기존 블록 재배정(F09), 보류 후보 계산(F10), 시간 배치.
  *   → 전부 코드(@swan/contracts, @swan/scheduler).
  *
- * 모든 LLM 출력은 zod 스키마로 검증한 뒤에만 저장·스케줄러로 전달합니다.
+ * 모든 출력은 withValidation이 zod + validatePlanData로 검증한 뒤에만 저장·스케줄러로 전달됩니다.
  */
-import type { Chapter, Course, ProblemSet, QuestionItem, StudyUnit, Task } from "@swan/contracts";
+import { createMockAgent } from "./mock";
+import type { ExternalOutputKind, SwanAgent } from "./types";
+import { withValidation } from "./validated";
 
-/** 외부 AI 아웃풋의 종류 (§4.8) */
-export type ExternalOutputKind = "SYLLABUS" | "PSEUDO_SYLLABUS" | "RECALL_PROBLEM_LIST";
+export * from "./types";
+export { createMockAgent, type MockAgentOptions } from "./mock";
+export { AgentInputError, AgentOutputError, type AgentIssue, withValidation } from "./validated";
 
-export interface ParseSyllabusResult {
-  chapters: Chapter[];
-  units: StudyUnit[];
-  /** 학습범위·참조가 빠졌거나 불명확한 부분 — 사용자 확인 UX로 전달 (세부 미정) */
-  warnings: string[];
-}
-
-export interface ParseProblemListResult {
-  problemSets: ProblemSet[];
-  questions: QuestionItem[];
-  warnings: string[];
-}
-
-export interface PlanContext {
-  courses: Course[];
-  chapters: Chapter[];
-  units: StudyUnit[];
-  problemSets: ProblemSet[];
-  questions: QuestionItem[];
-}
-
-export interface SwanAgent {
-  parseSyllabus(course: Course, kind: "SYLLABUS" | "PSEUDO_SYLLABUS", text: string): Promise<ParseSyllabusResult>;
-  parseProblemList(course: Course, text: string, units: StudyUnit[]): Promise<ParseProblemListResult>;
-  buildInitialTasks(ctx: PlanContext): Promise<Task[]>;
-  buildExtraTasks(ctx: PlanContext, existing: Task[], userRequest: string): Promise<Task[]>;
+/**
+ * 앱이 쓰는 에이전트. 항상 검증 래퍼를 거칩니다.
+ * TODO(LLM 파트): 실제 LLM 구현이 생기면 LLM_PROVIDER 등 환경변수로 mock/실제를 고르도록 교체
+ */
+export function createSwanAgent(): SwanAgent {
+  return withValidation(createMockAgent());
 }
 
 /**
  * 서비스가 사용자에게 보여줄 "외부 AI용 프롬프트" (F02·F03).
  * 서비스 LLM 호출 없이 정적으로 제공합니다. 문안·출력 서식은 LLM 담당이 확정.
+ * TODO(LLM 파트): 아래는 자리만 잡아 둔 임시 문안 (화면에 그대로 보임)
  */
 export const EXTERNAL_PROMPTS: Record<ExternalOutputKind, string> = {
-  SYLLABUS: "TODO(LLM 파트): 첨부한 실라버스를 Chapter / 중단원 구조로 정리해 주세요. 출력 서식: ...",
-  PSEUDO_SYLLABUS: "TODO(LLM 파트): 첨부한 학습 자료로 Chapter / 중단원 구조의 가상 실라버스를 만들어 주세요. 출력 서식: ...",
-  RECALL_PROBLEM_LIST: "TODO(LLM 파트): 첨부한 연습문제 자료에서 자료 라벨·문항 번호·관련 단원을 추출해 주세요. 새 문제는 만들지 마세요. 출력 서식: ...",
+  SYLLABUS: "(임시 문안) 첨부한 실라버스를 Chapter / 중단원 구조로 정리해 주세요. 출력 서식: ...",
+  PSEUDO_SYLLABUS: "(임시 문안) 첨부한 학습 자료로 Chapter / 중단원 구조의 가상 실라버스를 만들어 주세요. 출력 서식: ...",
+  RECALL_PROBLEM_LIST: "(임시 문안) 첨부한 연습문제 자료에서 자료 라벨·문항 번호·관련 단원을 추출해 주세요. 새 문제는 만들지 마세요. 출력 서식: ...",
 };

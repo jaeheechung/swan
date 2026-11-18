@@ -1,6 +1,6 @@
 # SWAN 구현 방향
 
-`docs/spec/SWAN-spec.md`(2026-11-16 명세)를 읽고 정리한 구현 방향입니다. 명세가 "미정"으로 둔 기술 선택은 아래에 **제안(구현 가정)**으로 표시했고, 팀이 바꿀 수 있습니다.
+`docs/spec/SWAN-spec.md`(2026-11-16 명세)를 읽고 정리한 구현 방향입니다. 기술 스택은 §3에 확정·결정 대기를 구분해 두었고, 명세가 "미정"으로 둔 값은 §6에 **구현 가정**으로 모았습니다 (팀이 바꿀 수 있음).
 
 ## 1. 한 문장 요약
 **LLM은 "말을 구조로 바꾸는 일"만, 코드는 "숫자와 시간"을 전부.**
@@ -14,25 +14,42 @@
 | 수행률 (U4) | 현재 잔여분 기준 0~100 정수. `잔여 × (1 − 수행률/100)`. 100→30→15→0 | `packages/contracts/src/progress.ts` |
 | 메모 | 블록(`task_id`)에 귀속, 재배정·보류에도 유지. 잔여율을 바꾸지 않음 | `recordProgress` |
 | LLM 사용처 | F02·F03 해석, F04 최초 블록, F09 추가 블록 요청 **만** | `packages/agent` |
-| 코드 처리 | F07 수행률, F09 기존 블록 재배정, F10 보류 후보, 배치 | `packages/scheduler` |
+| 코드 처리 | F07 수행률 / F09 기존 블록 재배정, F10 보류 후보, 배치 | `packages/contracts` / `packages/scheduler` |
 | 운영값 | 계획 블록 ≤ 60분, 최초 여유 10%, 지난 시간은 가용시간 아님 | `MAX_BLOCK_MINUTES`, `SLACK_RATIO` |
 | 재계획 트리거 | 태스크 종료, 캘린더 변경, 새 블록 추가, 전날 미처리 정리 ("하루 1회" 아님) | 백엔드 |
 | 시간 표현 | 날짜 + 시작·종료 시각 (Google Calendar 기반) | `ScheduleBlock` |
 | 폐기 | 와이어프레임 하이퍼링크 결과물 참고 금지 | — |
 
-## 3. 기술 스택 제안 (구현 가정 — 팀 확인 필요)
-| 영역 | 제안 | 이유 |
-| --- | --- | --- |
-| 언어 | TypeScript 하나로 통일 | 4개 파트가 같은 스키마 타입을 import → 계약 불일치가 컴파일 에러로 드러남 |
-| 웹 | Next.js (App Router) | 화면 + API 라우트를 한 앱에서. Vercel 배포가 쉬움 |
-| 스키마 검증 | zod | LLM 출력·사용자 입력을 같은 스키마로 런타임 검증 |
-| 저장소 구조 | pnpm 모노레포 (`apps/*`, `packages/*`) | 파트별 폴더 분리 → 병렬 작업 시 머지 충돌 최소화 |
-| DB | 개발: SQLite / 배포: Postgres(Supabase·Neon), ORM은 Drizzle 또는 Prisma | 아직 미설치. Phase 2에서 백엔드 담당이 결정 |
-| 서비스 LLM | Claude API, 구조화 출력(도구 호출 + JSON 스키마) | 출력 → zod 검증 → 실패 시 재시도 |
-| 테스트 | vitest | 수행률·스케줄 규칙을 §10.2 사례로 검증 |
-| 배포 | Vercel (사용자 테스트용) | |
+## 3. 기술 스택
+| 영역 | 선택 | 상태 | 이유 |
+| --- | --- | --- | --- |
+| 언어 | TypeScript 하나로 통일 | 확정 | 4개 파트가 같은 스키마 타입을 import → 계약 불일치가 컴파일 에러로 드러남 |
+| 웹 | Next.js 16 (App Router) | 확정 | 화면 + API 라우트를 한 앱에서. Vercel 배포가 쉬움 |
+| 스키마 검증 | zod 4 | 확정 | LLM 출력·사용자 입력을 같은 스키마로 런타임 검증 |
+| 저장소 구조 | pnpm 모노레포 (`apps/*`, `packages/*`) | 확정 | 파트별 폴더 분리 → 병렬 작업 시 머지 충돌 최소화 |
+| DB | Postgres — 개발: 로컬 Docker(Postgres 17) / 스테이징: 서버 Postgres(Supabase 서울 권장, Neon 대안) | 확정 | 앱은 풀링 연결, 마이그레이션은 직접 연결. SQLite는 쓰지 않음 |
+| ORM | Prisma 7 (`@prisma/adapter-pg`) | 확정 | `packages/db`. API는 Prisma를 직접 쓰지 않고 저장소 계층만 사용 |
+| 테스트 | vitest | 확정 | 수행률·스케줄 규칙을 §10.2 사례로 검증. 저장소 계층은 테스트용 DB로 검증 |
+| 배포 | Vercel (서울 `icn1`) + 서버 Postgres | 확정 (계정 생성 전) | `docs/04-deploy.md` |
+| 서비스 LLM | 제안: Claude API, 구조화 출력(도구 호출 + JSON 스키마) | **LLM 파트 결정 대기** | 지금은 mock. 출력 → zod + `validatePlanData` 검증 래퍼는 이미 있음 |
 
 > ⚠️ **팀 결정이 필요한 것:** 원본 IA는 로그인을 범위 밖으로 두었는데, Google Calendar 연동에는 Google OAuth 로그인이 사실상 필요합니다. "Google 로그인 = 캘린더 연동"으로 묶을지, MVP 초반엔 가용시간 수동 입력으로 대체할지 정해 주세요.
+> 결정 전까지 코드는 **로그인 없이 데모 사용자 한 명 + S01에서 가용시간 수동 입력**으로 동작합니다.
+
+## 현재 진행 상태 (뼈대 완료)
+가짜 LLM 응답으로 **S01 입력 → 계획 생성 → S02 스케줄 → S04 타이머 → 수행률·메모 → 잔여율 갱신 → 자동 재계획 → S03 확인**이 브라우저에서 끝까지 돕니다.
+
+| 영역 | 지금 있는 것 | 진짜로 동작? |
+| --- | --- | --- |
+| 공통 계약 `packages/contracts` | Data 2·3·4·7 zod 스키마, `validatePlanData`, `applyProgress`/`recordProgress` | ✅ |
+| DB `packages/db` | Prisma 스키마·마이그레이션·시드, 저장소 계층(저장 전 zod + `validatePlanData`, 같은 수행 응답 1회 적용), 타이머 계산 | ✅ |
+| 에이전트 `packages/agent` | `SwanAgent` **mock**(고정 예시 반환) + 출력 검증 래퍼 `withValidation` | 🟡 mock |
+| 스케줄러 `packages/scheduler` | 베이스라인 greedy: 지난 시간 제외, 60분 분할, 10% 여유, 선행학습, 보류 후보 반환 | 🟡 정책 미정 |
+| API `apps/web/app/api` | 과목·외부 AI 텍스트·가용시간·계획 생성·스케줄·재계획·세션/타이머·수행률(→자동 재계획)·전체 과업 | ✅ |
+| 화면 `apps/web/app` | S01~S04 최소 UI (스타일 최소) | 🟡 디자인 전 |
+| 배포 | `vercel.json`(icn1), main 머지 시 스테이징 마이그레이션 워크플로 | 설정만 (계정 없음) |
+
+가짜이거나 단순화한 곳에는 `TODO(LLM 파트)`, `TODO(스케줄러 파트)`, `TODO(프론트 파트)`, `TODO(백엔드 파트)`를 달아 두었습니다. `grep -rn "TODO(" apps packages`로 찾을 수 있습니다.
 
 ## 4. 단계별 계획
 각 단계 끝에 **실제로 돌아가는 화면**이 있도록 "얇은 수직 슬라이스" 방식으로 갑니다.
@@ -41,21 +58,23 @@
 - [x] 저장소 뼈대, CI, 수행률 규칙 + 테스트
 - [x] 공통 스키마 Data 2·3·4·7 — 회의에서 기획안대로 확정, 코드 반영 + 참조·중복 검증(`validate.ts`)
 - [ ] GitHub 저장소 생성·브랜치 보호·이슈 F01~F12 생성
-- [ ] 위 §3 스택, Google 로그인 여부 결정
+- [x] §3 기술 스택 (서비스 LLM 제외)
+- [ ] 서비스 LLM 선택(LLM 파트), Google 로그인·캘린더 연동 여부 결정
 
-### Phase 1 — 가짜 데이터로 끝까지 한 바퀴 (1~2주)
+### Phase 1 — 가짜 데이터로 끝까지 한 바퀴 (1~2주) ✅ 뼈대 완료
 목표: **입력 → 블록 → 배치 → 타이머 → 수행률 → 재배치** 가 화면에서 돈다. LLM은 고정 JSON(mock)으로 대체.
+아래 표는 원래 분담안입니다. 뼈대는 한 번에 연결해 두었고, 각 파트는 자기 칸의 `TODO(…파트)`부터 진짜로 채웁니다.
 | 파트 | 작업 |
 | --- | --- |
 | 프론트 | S01 과목 입력 폼(F01) · 텍스트 붙여넣기 칸, S02 시각별 스케줄(F05), S04 원형 타이머(F06)·수행률 1%p 입력·메모(F07) |
-| 백엔드 | API 라우트 (`POST /api/courses`, `POST /api/plan`, `POST /api/tasks/:id/progress`), 메모리/SQLite 저장, 수행률 저장 후 재계획 호출 |
+| 백엔드 | API 라우트 (`POST /api/courses`, `POST /api/plan`, `POST /api/tasks/:id/progress` 등), Postgres + Prisma 저장, 수행률 저장 후 재계획 호출 |
 | LLM | `SwanAgent` mock 구현 + 외부 AI용 프롬프트 3종 초안(`EXTERNAL_PROMPTS`) + 기대 출력 서식 |
 | 스케줄러 | 베이스라인 greedy 개선, 재배정(잔여율 > 0 블록 재투입), 보류 후보 반환 |
 
 ### Phase 2 — 실제 LLM과 저장 (2주)
 - F02·F03 실제 해석 (외부 AI 텍스트 → 3·4번), 누락 경고 표시
 - F04 최초 블록 구성 (활동·차수·반복·수행 지침), zod 검증 + 재시도
-- DB 영속화, F12 전체 과업(S03), F10 보류 후보 / F11 핵심 충돌 선택
+- ~~DB 영속화~~ ✅, F12 전체 과업(S03) 기본 ✅, F10 보류 후보 표시 ✅ / F11 핵심 충돌 선택
 - F08 예상시간 보정 1차 (선형 비례 — 구현 가정)
 
 ### Phase 3 — 현실 연동 (2주)
@@ -68,19 +87,41 @@
 - Vercel 배포, 시험 2~3주 전 학생 대상 테스트, 피드백 → §11 미정값 확정
 
 ## 5. 팀 분업과 병렬 작업
-명세 §7의 4개 파트가 그대로 폴더 4개에 대응합니다. 각자 자기 폴더에서 브랜치를 따서 작업하면 서로 파일을 거의 건드리지 않습니다. 겹치는 곳은 `packages/contracts` 하나뿐이고, 여기는 사람이 합의해서만 바꿉니다.
+명세 §7의 4개 파트가 폴더에 대응합니다: LLM → `packages/agent`, 스케줄러 → `packages/scheduler`, 백엔드 → `packages/db`와 `apps/web`의 API(`app/api`, `lib/server`), 프론트 → `apps/web`의 화면(`app/**/page.tsx`·컴포넌트, `lib/client`).
+각자 자기 폴더에서 브랜치를 따서 작업하면 서로 파일을 거의 건드리지 않습니다. 공통으로 겹치는 곳은 `packages/contracts`이고, 여기는 사람이 합의해서만 바꿉니다. `apps/web`은 프론트·백엔드가 함께 쓰므로 API 응답 형식을 바꿀 때는 서로 알립니다.
 
 ```
           packages/contracts  (전원 합의)
          ↗        ↑         ↖
 apps/web    packages/agent    packages/scheduler
 (프론트·백엔드)   (LLM)            (스케줄러)
+    ↓
+packages/db (백엔드) — Prisma 스키마·마이그레이션·저장소 계층
 ```
 
 ## 6. 미정 사항 처리 원칙 (명세 §11)
-- 막히지 말고 **임시값을 정해서 진행**하되 `// 구현 가정:` 주석 + PR에 기록
-- 지금 코드에 들어간 구현 가정: 잔여율 내부 정밀도 소수 4자리 / 시험 당일 0시(UTC) 전까지만 배정 / 우선순위 HIGH>NORMAL>LOW 단순 정렬
+- 막히지 말고 **임시값을 정해서 진행**하되 `// 구현 가정:` 주석 + PR에 기록 (`grep -rn "구현 가정" apps packages`)
 - 확정된 의미(수행률 기준, 1%p, 잔여 0 = 완료, 메모 유지)는 임시값으로도 바꾸지 않음
+
+### 지금 코드에 들어간 구현 가정
+| 구분 | 구현 가정 | 위치 |
+| --- | --- | --- |
+| 수행률 | 잔여율 내부 정밀도 소수 4자리 (DB `DECIMAL(7,4)`), 반올림만으로 양수 잔여가 0이 되지 않음 | `contracts/progress.ts`, `db/schema.prisma` |
+| 날짜 | 날짜 표기 `YYYY-MM-DD`, 화면 표시·입력 시간대는 한국 시간(Asia/Seoul) | `contracts/schemas.ts`, `web/lib/client/format.ts` |
+| 사용자 | 로그인 없이 데모 사용자 한 명 (`DEMO_USER_ID`), 데모 초기화 API | `db/src/demo.ts`, `web/lib/server/repo.ts` |
+| 시간 조건 | Google Calendar 대신 S01에서 날짜별 시간 구간 수동 입력, 기본값 오늘부터 7일 19:00~22:00 | `web/app/plan/new`, `web/app/api/availability` |
+| DB 전용 테이블 | 배정(`schedule_block`)·실행 세션·타이머 이벤트·수행률 기록·보류 후보·블록 보조값(예상시간·지침)·외부 AI 원문 — 명세 §8.8 참고안 기반, contracts에는 없음 | `db/prisma/schema.prisma`, `db/src/types.ts` |
+| 블록 보조값 | 에이전트가 블록과 함께 초기 예상시간·수행 지침(`TaskBlockMeta`)을 냄 | `agent/src/types.ts` |
+| mock 예상시간 | 학습 60분, 문항당 20분, 복습 30분 | `agent/src/mock.ts` |
+| 잔여 예상시간 (F08) | 초기 예상시간 × 잔여율 (선형 비례, 올림, 최소 1분) | `web/lib/shared/plan-math.ts` |
+| 스케줄러 | 정렬: 시험일 → 중요도(HIGH>NORMAL>LOW) → CORE 먼저 → 차수 → 학습·인출·복습, 시험일 0시(UTC) 전까지만 배정, 10% 여유는 블록마다 예상시간 × 1.1(올림)이며 재계획 때도 붙음, 예상시간 없으면 60분 | `scheduler/src/index.ts` |
+| 재계획 | 끝난 배정은 기록으로 남기고 앞으로의 배정만 교체, 일찍 끝낸 배정은 종료 시각을 줄여 남김, 실행 중 세션의 배정은 보호, 동시 재계획은 병합하지 않음 | `db/src/repository.ts`, `web/lib/server/planning.ts` |
+| 최초 계획 | 과목당 한 번 (이미 블록이 있는 과목은 제외, 학습범위 없는 과목은 거부) | `web/lib/server/planning.ts` |
+| 타이머 | 이벤트 시각은 서버 시각, 60분 확인은 안내만 하고 추가시간도 실제 학습시간에 포함, 새로고침 시 진행 중 세션만 이어받음 | `web/app/api/sessions`, `web/app/api/tasks/[taskId]/sessions`, `db/src/timer.ts`, `web/app/run/[taskId]` |
+| 수행 응답 | 클라이언트가 만든 `request_id`로 1회 적용, 같은 ID에 다른 내용이면 409, 세션당 수행률 하나 | `db/src/repository.ts` |
+| 입력 상한 | 붙여넣기 100,000자, 가용시간 한 번에 500구간 | `api/courses/[courseId]/sources`, `api/availability` |
+| 에이전트 운영 | 출력 검증 실패 시 재시도·호출 상한 없음 | `agent/src/validated.ts` |
+| 배포 | 인스턴스당 DB 연결 풀 기본 5 (`DATABASE_POOL_MAX`) | `db/src/client.ts` |
 
 ## 7. 참고: 두 기획 문서의 관계
 `AI 시험기간 학습 스케줄러 — 서비스 기획 초안.md`는 이전 초안이고, `SWAN 서비스 전체 명세.md`가 회의 결론·후속 정정(U1~U5)을 반영한 최신 기준입니다. 충돌하면 명세를 따릅니다. 이 저장소에는 명세만 `docs/spec/`에 넣었습니다.

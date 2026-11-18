@@ -1,0 +1,542 @@
+/**
+ * 저장소 계층 (백엔드)
+ *
+ * - API 라우트는 Prisma를 직접 다루지 않고 이 계층만 씁니다.
+ * - 돌려주는 값은 전부 zod로 검증한 공통 타입(@swan/contracts) 또는 DB 전용 타입(./types)입니다.
+ * - 저장 전 검증: 공통 스키마(zod) + validatePlanData(참조·소속·중복)를 모두 통과해야 저장합니다.
+ * - 수행률 처리는 recordProgress / applyProgress만 사용합니다 (LLM 사용 금지).
+ * - 사용자 구분은 ownerId 하나로 합니다. 구현 가정: 로그인 없이 데모 사용자 한 명.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  Chapter,
+  Course,
+  CourseInput,
+  type PlanData,
+  ProblemSet,
+  QuestionItem,
+  recordProgress,
+  StudyUnit,
+  Task,
+  validatePlanData,
+  type ValidationIssue,
+} from "@swan/contracts";
+import { z } from "zod";
+import type { Db } from "./client";
+import { Prisma } from "./generated/prisma/client";
+import {
+  fromIsoDate,
+  taskInclude,
+  toAvailabilityWindow,
+  toChapter,
+  toCourse,
+  toExecutionSession,
+  toHoldCandidate,
+  toNumber,
+  toProblemSet,
+  toProgressRecord,
+  toQuestionItem,
+  toScheduleBlock,
+  toStudyUnit,
+  toTask,
+  toTaskPlanMeta,
+} from "./mappers";
+import { computeActiveSeconds, nextStatus } from "./timer";
+import {
+  type AvailabilityWindow,
+  type ExecutionSession,
+  ExternalSourceKind,
+  type HoldCandidate,
+  HoldReason,
+  type ProgressRecord,
+  ProgressSubmission,
+  type ScheduleBlockRecord,
+  TaskPlanMeta,
+  type TimerEventType,
+} from "./types";
+
+// ───────────────────────── 에러 ─────────────────────────
+
+export class RepositoryError extends Error {}
+export class NotFoundError extends RepositoryError {}
+export class ConflictError extends RepositoryError {}
+/** 공통 스키마 참조·소속·중복 검증 실패 (validatePlanData) */
+export class PlanValidationError extends RepositoryError {
+  constructor(public readonly issues: ValidationIssue[]) {
+    super(`계획 데이터 검증 실패: ${issues.map((i) => `${i.code}(${i.id})`).join(", ")}`);
+  }
+}
+
+export const newId = (prefix: string) => `${prefix}_${randomUUID()}`;
+
+type Tx = Prisma.TransactionClient;
+
+// ───────────────────────── 입력 스키마 ─────────────────────────
+
+/** 기존 계획에 더할 공통 스키마 데이터 (과목은 createCourse로 따로 등록) */
+export const PlanAdditions = z.object({
+  chapters: z.array(Chapter).default([]),
+  units: z.array(StudyUnit).default([]),
+  problemSets: z.array(ProblemSet).default([]),
+  questions: z.array(QuestionItem).default([]),
+  tasks: z.array(Task).default([]),
+  /** 새 Task마다 하나씩 필요 (구현 가정 테이블) */
+  taskMeta: z.array(TaskPlanMeta).default([]),
+});
+export type PlanAdditions = z.input<typeof PlanAdditions>;
+
+const WindowInput = z
+  .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
+  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
+export type WindowInput = z.input<typeof WindowInput>;
+
+const BlockInput = z.object({
+  task_id: z.string().min(1),
+  start: z.iso.datetime({ offset: true }),
+  end: z.iso.datetime({ offset: true }),
+  split_index: z.number().int().min(0),
+});
+const HoldInput = z.object({ task_id: z.string().min(1), reason: HoldReason });
+
+export interface ReplaceScheduleInput {
+  now: string;
+  blocks: z.input<typeof BlockInput>[];
+  holds: z.input<typeof HoldInput>[];
+}
+
+export interface ProgressResult {
+  task: Task;
+  record: ProgressRecord;
+  /** 같은 request_id가 이미 적용돼 있어 아무것도 바꾸지 않았음 */
+  duplicate: boolean;
+}
+
+// ───────────────────────── 저장소 ─────────────────────────
+
+export function createRepository(db: Db) {
+  const courseWhere = (ownerId: string) => ({ course: { owner_id: ownerId } });
+
+  async function assertTaskOwned(tx: Tx, ownerId: string, taskId: string) {
+    const t = await tx.task.findFirst({ where: { task_id: taskId, ...courseWhere(ownerId) }, include: taskInclude });
+    if (!t) throw new NotFoundError(`블록(${taskId})을 찾을 수 없습니다`);
+    return t;
+  }
+
+  /** 생성 순(같은 시각이면 ID 순)으로 정렬해 갱신 후에도 순서가 흔들리지 않게 함 */
+  async function loadPlanDataWith(tx: Tx, ownerId: string): Promise<PlanData> {
+    const courses = await tx.course.findMany({ where: { owner_id: ownerId }, orderBy: { created_at: "asc" } });
+    const ids = courses.map((c) => c.course_id);
+    const [chapters, units, problemSets, questions, tasks] = await Promise.all([
+      tx.chapter.findMany({ where: { course_id: { in: ids } }, orderBy: [{ created_at: "asc" }, { chapter_id: "asc" }] }),
+      tx.studyUnit.findMany({ where: { chapter: { course_id: { in: ids } } }, orderBy: [{ display_order: "asc" }, { unit_id: "asc" }] }),
+      tx.problemSet.findMany({ where: { course_id: { in: ids } }, orderBy: [{ created_at: "asc" }, { problem_set_id: "asc" }] }),
+      tx.questionItem.findMany({ where: { problem_set: { course_id: { in: ids } } }, include: { unit_links: true }, orderBy: [{ problem_set_id: "asc" }, { label: "asc" }] }),
+      tx.task.findMany({ where: { course_id: { in: ids } }, include: taskInclude, orderBy: [{ created_at: "asc" }, { task_id: "asc" }] }),
+    ]);
+    return {
+      courses: courses.map(toCourse),
+      chapters: chapters.map(toChapter),
+      units: units.map(toStudyUnit),
+      problemSets: problemSets.map(toProblemSet),
+      questions: questions.map(toQuestionItem),
+      tasks: tasks.map(toTask),
+    };
+  }
+
+  return {
+    // ── 사용자 (구현 가정: 데모 사용자) ──
+    async ensureUser(userId: string, displayName: string): Promise<void> {
+      await db.appUser.upsert({ where: { user_id: userId }, update: {}, create: { user_id: userId, display_name: displayName } });
+    },
+
+    /** 데모 초기화: 사용자의 과목·가용시간·배정을 모두 지움 (하위 데이터는 연쇄 삭제) */
+    async resetUserData(userId: string): Promise<void> {
+      await db.$transaction([
+        db.scheduleBlock.deleteMany({ where: { user_id: userId } }),
+        db.availabilityWindow.deleteMany({ where: { user_id: userId } }),
+        db.course.deleteMany({ where: { owner_id: userId } }),
+      ]);
+    },
+
+    // ── 2번 Course (F01) ──
+    async createCourse(ownerId: string, input: CourseInput): Promise<Course> {
+      const parsed = CourseInput.parse(input);
+      const row = await db.course.create({
+        data: {
+          course_id: newId("course"),
+          owner_id: ownerId,
+          name: parsed.name,
+          exam_date: fromIsoDate(parsed.exam_date),
+          priority_level: parsed.priority_level,
+        },
+      });
+      return toCourse(row);
+    },
+
+    async listCourses(ownerId: string): Promise<Course[]> {
+      const rows = await db.course.findMany({ where: { owner_id: ownerId }, orderBy: { created_at: "asc" } });
+      return rows.map(toCourse);
+    },
+
+    async getCourse(ownerId: string, courseId: string): Promise<Course> {
+      const row = await db.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+      if (!row) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+      return toCourse(row);
+    },
+
+    // ── 외부 AI 아웃풋 원문 (구현 가정) ──
+    async saveExternalSource(ownerId: string, courseId: string, kind: ExternalSourceKind, rawText: string): Promise<string> {
+      ExternalSourceKind.parse(kind);
+      const text = z.string().trim().min(1, "붙여넣은 텍스트가 비어 있습니다").parse(rawText);
+      const course = await db.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+      if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+      const row = await db.externalSource.create({ data: { source_id: newId("src"), course_id: courseId, kind, raw_text: text } });
+      return row.source_id;
+    },
+
+    // ── 3·4·7번 계획 데이터 ──
+    loadPlanData: (ownerId: string) => db.$transaction((tx) => loadPlanDataWith(tx, ownerId)),
+
+    async courseHasTasks(ownerId: string, courseId: string): Promise<boolean> {
+      return (await db.task.count({ where: { course_id: courseId, ...courseWhere(ownerId) } })) > 0;
+    },
+
+    /**
+     * 공통 스키마 데이터를 기존 계획에 더합니다.
+     * zod 검증 → (기존 + 추가)에 대한 validatePlanData → 한 트랜잭션으로 저장.
+     * 하나라도 실패하면 아무것도 저장하지 않습니다.
+     */
+    async savePlanAdditions(ownerId: string, additions: PlanAdditions): Promise<PlanData> {
+      const add = PlanAdditions.parse(additions);
+      return db.$transaction(async (tx) => {
+        const existing = await loadPlanDataWith(tx, ownerId);
+        const merged: PlanData = {
+          courses: existing.courses,
+          chapters: [...existing.chapters, ...add.chapters],
+          units: [...existing.units, ...add.units],
+          problemSets: [...existing.problemSets, ...add.problemSets],
+          questions: [...existing.questions, ...add.questions],
+          tasks: [...existing.tasks, ...add.tasks],
+        };
+        const issues = validatePlanData(merged);
+        const metaIds = new Set(add.taskMeta.map((m) => m.task_id));
+        const newTaskIds = new Set(add.tasks.map((t) => t.task_id));
+        for (const t of add.tasks) {
+          if (!metaIds.has(t.task_id)) issues.push({ code: "MISSING_REF", id: t.task_id, message: "블록의 예상시간·수행 지침(TaskPlanMeta)이 없습니다" });
+        }
+        for (const m of add.taskMeta) {
+          if (!newTaskIds.has(m.task_id)) issues.push({ code: "MISSING_REF", id: m.task_id, message: "TaskPlanMeta가 새 블록을 가리키지 않습니다" });
+        }
+        if (issues.length > 0) throw new PlanValidationError(issues);
+
+        // 한 번에 만든 행도 입력 순서를 보존하도록 created_at을 1ms씩 늘려 저장 (조회는 created_at 순)
+        const base = Date.now();
+        const at = (i: number) => new Date(base + i);
+        if (add.chapters.length) await tx.chapter.createMany({ data: add.chapters.map((c, i) => ({ ...c, created_at: at(i) })) });
+        if (add.units.length) await tx.studyUnit.createMany({ data: add.units });
+        if (add.problemSets.length) await tx.problemSet.createMany({ data: add.problemSets.map((p, i) => ({ ...p, created_at: at(i) })) });
+        if (add.questions.length) {
+          await tx.questionItem.createMany({
+            data: add.questions.map(({ unit_ids: _, ...q }) => q),
+          });
+          await tx.questionItemUnit.createMany({
+            data: add.questions.flatMap((q) => q.unit_ids.map((unit_id, position) => ({ question_id: q.question_id, unit_id, position }))),
+          });
+        }
+        if (add.tasks.length) {
+          // review_anchor_task_id가 같은 묶음의 다른 Task를 가리킬 수 있어 먼저 비운 채로 만든 뒤 채웁니다
+          await tx.task.createMany({
+            data: add.tasks.map((t, i) => ({
+              created_at: at(i),
+              task_id: t.task_id,
+              series_id: t.series_id,
+              course_id: t.course_id,
+              activity: t.activity,
+              round_no: t.round_no,
+              tier: t.tier,
+              remaining_percent: new Prisma.Decimal(t.remaining_percent),
+              resume_note: t.resume_note,
+            })),
+          });
+          for (const t of add.tasks) {
+            if (t.review_anchor_task_id) {
+              await tx.task.update({ where: { task_id: t.task_id }, data: { review_anchor_task_id: t.review_anchor_task_id } });
+            }
+          }
+          await tx.taskRequiredUnit.createMany({
+            data: add.tasks.flatMap((t) => t.required_unit_ids.map((unit_id, position) => ({ task_id: t.task_id, unit_id, position }))),
+          });
+          await tx.taskItem.createMany({
+            data: add.tasks.flatMap((t) =>
+              t.items.map((i) => ({ item_id: i.item_id, task_id: i.task_id, scope_kind: i.scope_ref.kind, scope_id: i.scope_ref.id, order: i.order })),
+            ),
+          });
+          await tx.taskPlanMeta.createMany({ data: add.taskMeta });
+        }
+        return loadPlanDataWith(tx, ownerId);
+      });
+    },
+
+    async listTaskMeta(ownerId: string): Promise<TaskPlanMeta[]> {
+      const rows = await db.taskPlanMeta.findMany({ where: { task: courseWhere(ownerId) } });
+      return rows.map(toTaskPlanMeta);
+    },
+
+    /** 메모만 수정. 잔여율·새 블록은 바뀌지 않음 (§10.2 "메모만 수정") */
+    async updateResumeNote(ownerId: string, taskId: string, note: string | null): Promise<Task> {
+      return db.$transaction(async (tx) => {
+        await assertTaskOwned(tx, ownerId, taskId);
+        const row = await tx.task.update({ where: { task_id: taskId }, data: { resume_note: note?.trim() || null }, include: taskInclude });
+        return toTask(row);
+      });
+    },
+
+    // ── 가용시간 (구현 가정: 수동 입력) ──
+    async replaceAvailability(ownerId: string, windows: WindowInput[]): Promise<AvailabilityWindow[]> {
+      const parsed = z.array(WindowInput).parse(windows);
+      return db.$transaction(async (tx) => {
+        await tx.availabilityWindow.deleteMany({ where: { user_id: ownerId } });
+        await tx.availabilityWindow.createMany({
+          data: parsed.map((w) => ({ window_id: newId("win"), user_id: ownerId, start_at: new Date(w.start), end_at: new Date(w.end) })),
+        });
+        const rows = await tx.availabilityWindow.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
+        return rows.map(toAvailabilityWindow);
+      });
+    },
+
+    async listAvailability(ownerId: string): Promise<AvailabilityWindow[]> {
+      const rows = await db.availabilityWindow.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
+      return rows.map(toAvailabilityWindow);
+    },
+
+    // ── 배정·보류 후보 (구현 가정) ──
+    async listScheduleBlocks(ownerId: string): Promise<ScheduleBlockRecord[]> {
+      const rows = await db.scheduleBlock.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
+      return rows.map(toScheduleBlock);
+    },
+
+    /**
+     * 재계획 때 지우지 않고 남겨둘 "앞으로의" 배정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정.
+     * 구현 가정: 실행 중 과업 보호 (§11 재계획 트리거 세부)
+     */
+    async listLockedBlocks(ownerId: string, now: string): Promise<ScheduleBlockRecord[]> {
+      const rows = await db.scheduleBlock.findMany({
+        where: { user_id: ownerId, end_at: { gt: new Date(now) }, sessions: { some: { status: { not: "ENDED" } } } },
+        orderBy: { start_at: "asc" },
+      });
+      return rows.map(toScheduleBlock);
+    },
+
+    /**
+     * 재계획 결과 반영.
+     * 구현 가정: 이미 끝난 배정(end ≤ now)은 기록으로 남기고, 앞으로의 배정 중 실행 중 세션이 없는 것만 새로 바꿉니다.
+     * 진행 시간 중에 세션을 일찍 끝낸 배정은 지우지 않고 종료 시각을 now로 줄여 남깁니다.
+     * 실행 기록(세션·수행률)은 배정이 지워져도 task_id로 남습니다.
+     */
+    async replaceSchedule(ownerId: string, input: ReplaceScheduleInput): Promise<{ blocks: ScheduleBlockRecord[]; holds: HoldCandidate[] }> {
+      const now = new Date(z.iso.datetime({ offset: true }).parse(input.now));
+      const blocks = z.array(BlockInput).parse(input.blocks);
+      const holds = z.array(HoldInput).parse(input.holds);
+      return db.$transaction(async (tx) => {
+        const taskIds = new Set([...blocks, ...holds].map((b) => b.task_id));
+        const owned = await tx.task.count({ where: { task_id: { in: [...taskIds] }, ...courseWhere(ownerId) } });
+        if (owned !== taskIds.size) throw new NotFoundError("다른 사용자의 블록이나 없는 블록이 포함돼 있습니다");
+
+        // 이미 시작했고 실행(세션)까지 끝난 배정은 지우지 않고 지금까지로 줄여 기록으로 남김
+        await tx.scheduleBlock.updateMany({
+          where: {
+            user_id: ownerId,
+            start_at: { lt: now },
+            end_at: { gt: now },
+            sessions: { some: {}, none: { status: { not: "ENDED" } } },
+          },
+          data: { end_at: now },
+        });
+        await tx.scheduleBlock.deleteMany({
+          where: { user_id: ownerId, end_at: { gt: now }, sessions: { none: { status: { not: "ENDED" } } } },
+        });
+        await tx.scheduleBlock.createMany({
+          data: blocks.map((b) => ({
+            block_id: newId("blk"),
+            user_id: ownerId,
+            task_id: b.task_id,
+            start_at: new Date(b.start),
+            end_at: new Date(b.end),
+            split_index: b.split_index,
+          })),
+        });
+        await tx.holdCandidate.deleteMany({ where: { task: courseWhere(ownerId) } });
+        await tx.holdCandidate.createMany({ data: holds.map((h) => ({ task_id: h.task_id, reason: h.reason, computed_at: now })) });
+
+        const [b, h] = await Promise.all([
+          tx.scheduleBlock.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } }),
+          tx.holdCandidate.findMany({ where: { task: courseWhere(ownerId) } }),
+        ]);
+        return { blocks: b.map(toScheduleBlock), holds: h.map(toHoldCandidate) };
+      });
+    },
+
+    async listHoldCandidates(ownerId: string): Promise<HoldCandidate[]> {
+      const rows = await db.holdCandidate.findMany({ where: { task: courseWhere(ownerId) } });
+      return rows.map(toHoldCandidate);
+    },
+
+    // ── 실행 세션·타이머 (F06, 구현 가정 테이블) ──
+    async getActiveSession(ownerId: string, taskId: string): Promise<ExecutionSession | null> {
+      const row = await db.executionSession.findFirst({
+        where: { task_id: taskId, status: { not: "ENDED" }, task: courseWhere(ownerId) },
+        include: { events: true },
+      });
+      return row ? toExecutionSession(row) : null;
+    },
+
+    async getSession(ownerId: string, sessionId: string): Promise<ExecutionSession> {
+      const row = await db.executionSession.findFirst({ where: { session_id: sessionId, task: courseWhere(ownerId) }, include: { events: true } });
+      if (!row) throw new NotFoundError(`세션(${sessionId})을 찾을 수 없습니다`);
+      return toExecutionSession(row);
+    },
+
+    async startSession(ownerId: string, input: { task_id: string; block_id?: string | null; at: string }): Promise<ExecutionSession> {
+      const at = new Date(z.iso.datetime({ offset: true }).parse(input.at));
+      return db.$transaction(async (tx) => {
+        const task = await assertTaskOwned(tx, ownerId, input.task_id);
+        if (toNumber(task.remaining_percent) === 0) throw new ConflictError("이미 완료된 블록입니다 (잔여율 0)");
+        const active = await tx.executionSession.count({ where: { task_id: input.task_id, status: { not: "ENDED" } } });
+        if (active > 0) throw new ConflictError("이 블록에 이미 진행 중인 세션이 있습니다");
+        if (input.block_id) {
+          const block = await tx.scheduleBlock.findFirst({ where: { block_id: input.block_id, task_id: input.task_id, user_id: ownerId } });
+          if (!block) throw new NotFoundError(`배정(${input.block_id})을 찾을 수 없습니다`);
+        }
+        const row = await tx.executionSession.create({
+          data: {
+            session_id: newId("ses"),
+            task_id: input.task_id,
+            block_id: input.block_id ?? null,
+            status: "RUNNING",
+            started_at: at,
+            events: { create: { event_id: newId("evt"), type: "START", at } },
+          },
+          include: { events: true },
+        });
+        return toExecutionSession(row);
+      });
+    },
+
+    /** PAUSE · RESUME · END. END이면 정지 시간을 뺀 실제 학습시간을 확정합니다. */
+    async applyTimerEvent(ownerId: string, sessionId: string, type: Exclude<TimerEventType, "START">, atInput: string): Promise<ExecutionSession> {
+      const at = new Date(z.iso.datetime({ offset: true }).parse(atInput));
+      return db.$transaction(async (tx) => {
+        const row = await tx.executionSession.findFirst({ where: { session_id: sessionId, task: courseWhere(ownerId) }, include: { events: true } });
+        if (!row) throw new NotFoundError(`세션(${sessionId})을 찾을 수 없습니다`);
+        const status = nextStatus(row.status, type);
+        const current = toExecutionSession(row);
+        const events = [...current.events, { type, at: at.toISOString() }];
+        const activeSeconds = computeActiveSeconds(events); // 시간 역행이면 여기서 에러
+        const updated = await tx.executionSession.update({
+          where: { session_id: sessionId },
+          data: {
+            status,
+            ended_at: status === "ENDED" ? at : null,
+            active_seconds: activeSeconds,
+            events: { create: { event_id: newId("evt"), type, at } },
+          },
+          include: { events: true },
+        });
+        return toExecutionSession(updated);
+      });
+    },
+
+    /** task_id → 종료된 세션의 실제 학습시간 합(초) */
+    async sessionTotals(ownerId: string): Promise<Record<string, number>> {
+      const rows = await db.executionSession.groupBy({
+        by: ["task_id"],
+        where: { status: "ENDED", task: courseWhere(ownerId) },
+        _sum: { active_seconds: true },
+      });
+      return Object.fromEntries(rows.map((r) => [r.task_id, r._sum.active_seconds ?? 0]));
+    },
+
+    // ── 수행률·메모 (F07) ──
+    /**
+     * 현재 잔여분 기준 수행률을 블록에 적용합니다 (recordProgress = applyProgress + 메모 유지).
+     * 같은 request_id는 한 번만 적용하고, 다시 오면 처음 결과를 돌려줍니다 (§8.7).
+     * 갱신 전 잔여율이 그사이 바뀌었으면(동시 제출) ConflictError.
+     */
+    async submitProgress(ownerId: string, submission: ProgressSubmission): Promise<ProgressResult> {
+      const s = ProgressSubmission.parse(submission);
+
+      const findDuplicate = async (): Promise<ProgressResult | null> => {
+        const prev = await db.progressRecord.findUnique({ where: { request_id: s.request_id } });
+        if (!prev) return null;
+        if (prev.task_id !== s.task_id) throw new ConflictError("같은 요청 ID가 다른 블록에 이미 쓰였습니다");
+        // 재전송이 아니라 내용을 바꾼 새 응답이면 조용히 무시하지 않고 알림
+        if (prev.progress_percent !== s.progress_percent || prev.session_id !== s.session_id || prev.note !== (s.note?.trim() || null)) {
+          throw new ConflictError("같은 요청 ID로 다른 내용이 왔습니다. 새로고침 후 다시 입력하세요");
+        }
+        const task = await db.task.findFirst({ where: { task_id: s.task_id, ...courseWhere(ownerId) }, include: taskInclude });
+        if (!task) throw new NotFoundError(`블록(${s.task_id})을 찾을 수 없습니다`);
+        return { task: toTask(task), record: toProgressRecord(prev), duplicate: true };
+      };
+
+      const dup = await findDuplicate();
+      if (dup) return dup;
+
+      try {
+        return await db.$transaction(async (tx) => {
+          const row = await assertTaskOwned(tx, ownerId, s.task_id);
+          const before = toTask(row);
+          if (before.remaining_percent === 0) throw new ConflictError("이미 완료된 블록입니다 (잔여율 0)");
+
+          if (s.session_id) {
+            const session = await tx.executionSession.findFirst({ where: { session_id: s.session_id, task_id: s.task_id } });
+            if (!session) throw new NotFoundError(`세션(${s.session_id})을 찾을 수 없습니다`);
+            if (session.status !== "ENDED") throw new ConflictError("타이머를 종료한 뒤 수행률을 입력하세요");
+          }
+
+          const after = recordProgress(before, { task_id: s.task_id, progress_percent: s.progress_percent, note: s.note });
+
+          // request_id를 먼저 기록 → 같은 요청이 동시에 오면 두 번째는 유일 제약에서 기다렸다가 P2002로 끝남
+          const record = await tx.progressRecord.create({
+            data: {
+              record_id: newId("prg"),
+              request_id: s.request_id,
+              task_id: s.task_id,
+              session_id: s.session_id,
+              progress_percent: s.progress_percent,
+              remaining_before: new Prisma.Decimal(before.remaining_percent),
+              remaining_after: new Prisma.Decimal(after.remaining_percent),
+              note: s.note?.trim() || null,
+            },
+          });
+          // 갱신 전 잔여율이 그대로일 때만 갱신 (낙관적 동시성 제어)
+          const { count } = await tx.task.updateMany({
+            where: { task_id: s.task_id, remaining_percent: new Prisma.Decimal(before.remaining_percent) },
+            data: { remaining_percent: new Prisma.Decimal(after.remaining_percent), resume_note: after.resume_note },
+          });
+          if (count !== 1) throw new ConflictError("다른 수행률 응답이 먼저 적용됐습니다. 새로고침 후 다시 입력하세요");
+
+          const fresh = await tx.task.findUniqueOrThrow({ where: { task_id: s.task_id }, include: taskInclude });
+          return { task: toTask(fresh), record: toProgressRecord(record), duplicate: false };
+        });
+      } catch (e) {
+        // 같은 요청이 동시에 두 번 들어와 request_id 유일 제약에 걸린 경우 → 먼저 적용된 결과를 돌려줌
+        if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") {
+          const again = await findDuplicate();
+          if (again) return again;
+          throw new ConflictError("이 세션에는 이미 수행률이 기록됐습니다");
+        }
+        throw e;
+      }
+    },
+
+    async listProgressRecords(ownerId: string, taskId?: string): Promise<ProgressRecord[]> {
+      const rows = await db.progressRecord.findMany({
+        where: { task: courseWhere(ownerId), ...(taskId ? { task_id: taskId } : {}) },
+        orderBy: { created_at: "asc" },
+      });
+      return rows.map(toProgressRecord);
+    },
+  };
+}
+
+export type Repository = ReturnType<typeof createRepository>;
