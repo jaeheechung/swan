@@ -79,4 +79,4 @@ if git remote get-url origin >/dev/null 2>&1; then ok "원격: $(git remote get-
 fi
 
 printf "\n\033[1;32m완료!\033[0m  새 터미널 창을 열고:  cd \"%s\" && pnpm dev   →  http://localhost:3000\n" "$REPO_DIR"
-command -v claude >/dev/null 2>&1 || warn "Claude Code CLI가 없습니다 (Orca에서 쓰려면): npm i -g @anthropic-ai/claude-code"
+command -v claude >/dev/null 2>&1 || warn "(선택) Claude Code CLI: npm i -g @anthropic-ai/claude-code"
