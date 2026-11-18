@@ -1,0 +1,51 @@
+# main에 머지되면 스테이징 DB에 마이그레이션을 적용합니다 (prisma migrate deploy).
+# 접속 정보는 GitHub Secrets의 STAGING_DIRECT_URL(직접 연결 주소)을 씁니다. 설정 방법: docs/04-deploy.md
+# 시크릿이 아직 없으면 경고만 남기고 건너뜁니다.
+name: Migrate staging DB
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/db/prisma/**"
+      - "packages/db/prisma7.config.ts"
+      - "packages/db/package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/migrate-staging.yml"
+  workflow_dispatch:
+
+# 마이그레이션이 동시에 두 번 돌지 않도록
+concurrency:
+  group: migrate-staging
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    env:
+      DIRECT_URL: ${{ secrets.STAGING_DIRECT_URL }}
+    steps:
+      - name: 접속 정보 확인
+        id: guard
+        run: |
+          if [ -z "$DIRECT_URL" ]; then
+            echo "::warning::STAGING_DIRECT_URL 시크릿이 없어 스테이징 마이그레이션을 건너뜁니다 (docs/04-deploy.md 참고)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v4
+      - if: steps.guard.outputs.skip != 'true'
+        uses: pnpm/action-setup@v4
+      - if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - if: steps.guard.outputs.skip != 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.guard.outputs.skip != 'true'
+        name: prisma migrate deploy
+        run: pnpm db:migrate:deploy
+      - if: steps.guard.outputs.skip != 'true'
+        name: 적용 결과 확인
+        run: pnpm --filter @swan/db exec prisma migrate status
