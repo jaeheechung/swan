@@ -1,0 +1,36 @@
+# AGENTS.md — SWAN 코딩 에이전트 작업 지침
+
+이 파일은 Claude Code·Codex 등 코딩 에이전트가 이 저장소에서 작업할 때 **가장 먼저 읽는 규칙**입니다.
+(Claude Code는 `CLAUDE.md`를 통해 이 파일을 읽습니다.)
+
+## 0. 먼저 읽을 것
+- 제품 명세: `docs/spec/SWAN-spec.md` — §3(확정 결정), §4(기능), §8(공통 스키마), §9(핵심 규칙), §11(미정 사항)
+- 구현 방향: `docs/01-implementation-plan.md`
+
+## 1. 절대 규칙 (명세에서 확정된 것)
+1. **공통 계약은 `packages/contracts/src/schemas.ts` 하나뿐이다.** Data 2·3·4·7번 필드를 임의로 추가·삭제·의미 변경하지 않는다. 바꿔야 하면 작업을 멈추고 사람에게 알린다.
+2. **U5 제외 필드**(`StudyUnit.priority_level`, `prior_studied`, `prior_studied_on`)를 복원하지 않는다.
+3. **수행률 처리(F07)는 코드다.** 잔여율 = 이전 잔여율 × (1 − 수행률/100), 수행률은 0~100 정수. `packages/contracts/src/progress.ts`의 `applyProgress`만 사용한다. LLM으로 수행 메모를 해석해 잔여율을 바꾸지 않는다.
+4. **LLM은 세 곳에서만 쓴다:** 외부 AI 아웃풋 텍스트 해석(F02·F03), 최초 블록 구성(F04), 추가 블록 요청(F09). 기존 블록 재배정·보류 후보·시간 배치는 `packages/scheduler`(코드).
+5. 계획 블록 최대 60분, 최초 계획 여유시간 10%. 이미 지난 시간은 가용시간이 아니다.
+6. 타이머 종료 ≠ 100% 완료. 수행률 0% ≠ 완료. 보류 ≠ 삭제.
+7. **폐기된 와이어프레임 하이퍼링크 결과물은 참고하지 않는다.**
+8. §11의 미정 값은 임의로 정해도 되지만, 코드에 `// 구현 가정:` 주석을 남긴다.
+
+## 2. 폴더와 담당
+| 경로 | 내용 | 담당 파트 |
+| --- | --- | --- |
+| `apps/web` | Next.js 화면(S01~S04) + API 라우트 | 프론트엔드 / 백엔드 |
+| `packages/contracts` | 공통 스키마(zod) + 수행률 규칙 | 전원 합의 |
+| `packages/agent` | 서비스 LLM 호출·프롬프트·출력 검증 | LLM 에이전트 |
+| `packages/scheduler` | 시간 배치·재배정·보류 후보 | 스케줄러 |
+
+자기 작업 범위 밖의 폴더는 수정하지 않는다. 필요하면 PR 설명에 요청으로 남긴다.
+
+## 3. 작업 방식
+- 작업 전 `pnpm install`, 작업 후 반드시 `pnpm check`(typecheck + test)를 통과시킨다.
+- 규칙·계산 로직에는 vitest 테스트를 함께 추가한다. 명세 §10.2 사례를 테스트 이름에 그대로 써도 좋다.
+- 커밋 메시지: `feat(web): ...`, `fix(scheduler): ...`, `test(contracts): ...` (Conventional Commits)
+- `main`에 직접 push하지 않는다. 현재 worktree 브랜치에서 커밋하고 PR로 올린다.
+- `.env*`, API 키를 커밋하지 않는다.
+- 패키지를 새로 추가할 때는 이유를 PR에 적는다.

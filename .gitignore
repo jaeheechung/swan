@@ -1,0 +1,30 @@
+# deps
+node_modules/
+.pnpm-store/
+
+# build
+.next/
+out/
+dist/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# env — 실제 키는 절대 커밋하지 않습니다. .env.example만 커밋합니다.
+.env
+.env.local
+.env.*.local
+
+# local db
+*.db
+*.db-journal
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# logs
+npm-debug.log*
+pnpm-debug.log*

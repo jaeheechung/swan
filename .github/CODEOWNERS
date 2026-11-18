@@ -1,0 +1,6 @@
+# 팀원 GitHub 아이디로 바꾸세요 (예: @jaeheechung). 해당 경로 PR에 자동으로 리뷰 요청됩니다.
+# 공통 계약은 4개 파트 모두가 리뷰합니다.
+# /packages/contracts/   FRONTEND_ID BACKEND_ID AGENT_ID SCHEDULER_ID
+# /apps/web/             FRONTEND_ID BACKEND_ID
+# /packages/agent/       AGENT_ID
+# /packages/scheduler/   SCHEDULER_ID
