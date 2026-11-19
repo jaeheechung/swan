@@ -46,7 +46,7 @@
 | 에이전트 `packages/agent` | `SwanAgent` **mock**(고정 예시 반환) + 출력 검증 래퍼 `withValidation` | 🟡 mock |
 | 스케줄러 `packages/scheduler` | 베이스라인 greedy: 지난 시간 제외, 60분 분할, 10% 여유, 선행학습, 보류 후보 반환 | 🟡 정책 미정 |
 | API `apps/web/app/api` | 과목·외부 AI 텍스트·가용시간·계획 생성·스케줄·재계획·세션/타이머·수행률(→자동 재계획)·전체 과업 | ✅ |
-| 화면 `apps/web/app` | S01~S04 최소 UI (스타일 최소) | 🟡 디자인 전 |
+| 화면 `apps/web/app` | S01~S04 + 사이드바 임시 디자인 (로컬 확인용, 최종 디자인 아님) | 🟡 최종 디자인 전 |
 | 배포 | `vercel.json`(icn1), main 머지 시 스테이징 마이그레이션 워크플로 | 설정만 (계정 없음) |
 
 가짜이거나 단순화한 곳에는 `TODO(LLM 파트)`, `TODO(스케줄러 파트)`, `TODO(프론트 파트)`, `TODO(백엔드 파트)`를 달아 두었습니다. `grep -rn "TODO(" apps packages`로 찾을 수 있습니다.

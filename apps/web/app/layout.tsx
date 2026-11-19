@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
+import SideNav from "./side-nav";
 import "./globals.css";
 
 export const metadata = {
@@ -7,23 +8,23 @@ export const metadata = {
   description: "시험기간 학습 계획 → 수행 → 기록 → 재계획",
 };
 
-const nav = [
-  { href: "/plan/new", label: "S01 계획 만들기" },
-  { href: "/schedule", label: "S02 스케줄" },
-  { href: "/tasks", label: "S03 전체 과업" },
-];
-
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="ko">
       <body>
-        <header className="nav">
-          <Link href="/"><strong>SWAN</strong></Link>
-          {nav.map((n) => (
-            <Link key={n.href} href={n.href}>{n.label}</Link>
-          ))}
-        </header>
-        <main>{children}</main>
+        <div className="shell">
+          <aside className="sidebar">
+            <Link href="/" className="brand">
+              <span className="brand-mark">S</span>
+              <span className="brand-name">
+                SWAN<span className="brand-sub">Study With AI Navigator</span>
+              </span>
+            </Link>
+            <SideNav />
+            <div className="sidebar-foot">데모 모드 · 가짜 AI 응답(mock)으로 동작 중</div>
+          </aside>
+          <main className="content">{children}</main>
+        </div>
       </body>
     </html>
   );
