@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 이슈 관리 규칙
+    url: https://github.com/jaeheechung/swan/blob/main/CONTRIBUTING.md#이슈-관리
+    about: 템플릿 고르는 법, 라벨 규칙, 이슈 크기
