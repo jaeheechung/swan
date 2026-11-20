@@ -107,4 +107,4 @@ grep -rn "구현 가정" apps packages     # 명세 §11 미정값을 임시로 
 ## 7. 팀 결정이 필요한 것
 1. **서비스 LLM 선택** — 제안은 Claude API + 구조화 출력. LLM 파트가 바로 시작하려면 먼저 필요
 2. **로그인·Google Calendar** — "Google 로그인 = 캘린더 연동"으로 묶을지, MVP 초반엔 지금처럼 가용시간 수동 입력으로 갈지. 백엔드·프론트 모두 영향
-3. **GitHub 저장소 설정** — 브랜치 보호, 팀원 초대, F01~F12 이슈 생성 (CONTRIBUTING.md "GitHub 저장소 설정")
+3. **GitHub 저장소 설정** — merge 설정, CODEOWNERS, F01~F12 이슈 생성 (CONTRIBUTING.md "GitHub 저장소 설정")
