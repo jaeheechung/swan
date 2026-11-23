@@ -6,7 +6,16 @@
  */
 import type { Course, Task } from "@swan/contracts";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { ConflictError, createRepository, LockTimeoutError, type PlanAdditions, RepositoryError } from "../src/repository";
+import {
+  ConflictError,
+  CourseNotDeletableError,
+  createRepository,
+  LockTimeoutError,
+  NotFoundError,
+  type PlanAdditions,
+  PlanValidationError,
+  RepositoryError,
+} from "../src/repository";
 import { createTestDb, deferred, testDbUrl, truncateAll, waitForLockWaiters } from "./helpers";
 
 const OWNER = "owner-lock-a";
@@ -178,6 +187,69 @@ describe.skipIf(!testDbUrl)("runExclusive — 사용자 단위 직렬화 (테스
     expect((await write).blocks).toHaveLength(1);
   });
 
+  it("과목 수정·삭제(F01)는 단독 호출 때도 소유자 잠금을 잡는다", async () => {
+    const held = holdLock();
+    await held.entered;
+    const update = repo.updateCourse(OWNER, course.course_id, { exam_date: "2026-12-02" });
+    await waitForLockWaiters(db, 1);
+    const del = repo.deleteCourse(OWNER, course.course_id);
+    await waitForLockWaiters(db, 2);
+    // 잠금을 기다리는 동안에는 아무것도 바뀌지 않음
+    expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
+    held.release();
+    await held.done;
+    const results = await Promise.allSettled([update, del]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    await expect(repo.getCourse(OWNER, course.course_id)).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it("과목 삭제와 블록 저장이 동시에 와도 블록이 생긴 과목은 지워지지 않는다 (#80)", async () => {
+    // 학습범위만 먼저 저장 (블록 없음 → 지금은 삭제 가능한 상태)
+    const { tasks, taskMeta, ...scope } = plan();
+    await repo.savePlanAdditions(OWNER, scope);
+    const held = holdLock();
+    await held.entered;
+    const save = repo.savePlanAdditions(OWNER, { tasks, taskMeta });
+    await waitForLockWaiters(db, 1);
+    const del = repo.deleteCourse(OWNER, course.course_id);
+    await waitForLockWaiters(db, 2);
+    held.release();
+    await held.done;
+    const [s, d] = await Promise.allSettled([save, del]);
+
+    // 순서에 기대지 않고 불변식만: 정확히 하나만 성공
+    expect([s.status, d.status].sort()).toEqual(["fulfilled", "rejected"]);
+    if (s.status === "fulfilled") {
+      // 블록 저장이 먼저 → 삭제는 COURSE_HAS_BLOCKS, 과목·블록 그대로
+      expect(d.status === "rejected" && d.reason).toBeInstanceOf(CourseNotDeletableError);
+      expect((d as PromiseRejectedResult).reason.code).toBe("COURSE_HAS_BLOCKS");
+      expect((await repo.loadPlanData(OWNER)).tasks.map((t) => t.task_id)).toEqual(["t1"]);
+    } else {
+      // 삭제가 먼저 → 블록 저장은 과목 없음으로 거부(validatePlanData), 고아 블록 없음
+      expect(s.reason).toBeInstanceOf(PlanValidationError);
+      await expect(repo.getCourse(OWNER, course.course_id)).rejects.toBeInstanceOf(NotFoundError);
+      expect(await db.task.count()).toBe(0);
+    }
+  });
+
+  it("원문 저장의 과목 확인 뒤 과목 삭제가 커밋되면 FK 위반을 500이 아닌 NotFoundError로 알린다 (#80)", async () => {
+    // 과목을 지웠지만 아직 커밋하지 않은 트랜잭션: 원문 저장의 findFirst는 과목을 보고, INSERT는 FK 확인에서 행 잠금을 기다림
+    const gate = deferred();
+    const deleted = deferred();
+    const deleting = db.$transaction(async (tx) => {
+      await tx.course.delete({ where: { course_id: course.course_id } });
+      deleted.resolve();
+      await gate.promise;
+    });
+    await deleted.promise;
+    const save = repo.saveExternalSource(OWNER, course.course_id, "SYLLABUS", "Ch.3 파생상품").catch((e: unknown) => e);
+    await waitForRowLockWaiter(db);
+    gate.resolve();
+    await deleting;
+    expect(await save).toBeInstanceOf(NotFoundError);
+    expect(await db.externalSource.count()).toBe(0);
+  });
+
   it("조회는 잠금을 기다리지 않는다", async () => {
     const held = holdLock();
     await held.entered;
@@ -191,3 +263,16 @@ describe.skipIf(!testDbUrl)("runExclusive — 사용자 단위 직렬화 (테스
 
 /** 잠금 대기 기본값(5초)보다 충분히 짧은 상한 — 즉시 실패를 확인할 때 사용 */
 const DEFAULT_WAIT_BOUND_MS = 2_000;
+
+/** 이 DB에서 행 잠금(advisory가 아닌 Lock 대기)을 기다리는 연결이 생길 때까지 폴링 */
+async function waitForRowLockWaiter(db: ReturnType<typeof createTestDb>, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const [row] = await db.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event <> 'advisory'`;
+    if ((row?.n ?? 0) > 0) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("행 잠금 대기자가 생기지 않았습니다");
+}
