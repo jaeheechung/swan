@@ -3,7 +3,9 @@
  */
 import { applyProgress, type Course, type Task } from "@swan/contracts";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { Prisma } from "../src/generated/prisma/client";
 import { ConflictError, createRepository, NotFoundError, PlanValidationError, type PlanAdditions } from "../src/repository";
+import { InvalidTimerTransitionError } from "../src/timer";
 import { createTestDb, testDbUrl, truncateAll } from "./helpers";
 
 const OWNER = "owner-a";
@@ -160,6 +162,17 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect(await repo.listProgressRecords(OWNER)).toHaveLength(1);
     });
 
+    it("같은 세션에 다른 request_id로 수행률을 다시 내면 ConflictError (삽입 전 확인), 잔여율은 처음 응답만 반영", async () => {
+      const s = await repo.startSession(OWNER, { task_id: "t-recall", at: "2026-12-01T10:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-12-01T10:30:00Z");
+      await repo.submitProgress(OWNER, { request_id: "req-sess-1", task_id: "t-recall", session_id: s.session_id, progress_percent: 70 });
+      await expect(
+        repo.submitProgress(OWNER, { request_id: "req-sess-2", task_id: "t-recall", session_id: s.session_id, progress_percent: 10 }),
+      ).rejects.toThrow("이 세션에는 이미 수행률이 기록됐습니다");
+      expect((await repo.loadPlanData(OWNER)).tasks.find((t) => t.task_id === "t-recall")?.remaining_percent).toBe(30);
+      expect(await repo.listProgressRecords(OWNER, "t-recall")).toHaveLength(1);
+    });
+
     it("소수 4자리 잔여율이 DB를 거쳐도 applyProgress 결과와 같다", async () => {
       let expected = 100;
       for (let i = 0; i < 6; i++) {
@@ -270,6 +283,72 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
         repo.submitProgress(OWNER, { request_id: "req-ses-2", task_id: "t-learn", session_id: s.session_id, progress_percent: 10 }),
       ).rejects.toThrow(ConflictError);
       expect(await repo.sessionTotals(OWNER)).toEqual({ "t-learn": 45 * 60 });
+    });
+
+    it("같은 블록에 타이머 시작이 동시에 2번 오면 하나만 RUNNING, 다른 하나는 ConflictError (#73)", async () => {
+      const results = await Promise.allSettled([
+        repo.startSession(OWNER, { task_id: "t-learn", at: at(0) }),
+        repo.startSession(OWNER, { task_id: "t-learn", at: at(0) }),
+      ]);
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]!.reason).toBeInstanceOf(ConflictError);
+      expect(await db.executionSession.count({ where: { task_id: "t-learn", status: { not: "ENDED" } } })).toBe(1);
+    });
+
+    it("END와 PAUSE가 동시에 와도 종료한 세션은 PAUSED로 되돌아가지 않는다 (#73)", async () => {
+      for (let i = 0; i < 10; i++) {
+        const s = await repo.startSession(OWNER, { task_id: "t-learn", at: at(0) });
+        const [end, pause] = await Promise.allSettled([
+          repo.applyTimerEvent(OWNER, s.session_id, "END", at(30)),
+          // 시각을 달리 둬 이벤트 정렬이 결정적이게 함 (PAUSE가 먼저 적용되면 START·PAUSE·END)
+          repo.applyTimerEvent(OWNER, s.session_id, "PAUSE", at(20)),
+        ]);
+        expect(end.status).toBe("fulfilled");
+        const final = await repo.getSession(OWNER, s.session_id);
+        expect(final.status).toBe("ENDED");
+        // 저장된 이벤트 = 성공한 요청과 일치 (PAUSE가 END 뒤에 오면 거부, 앞에 오면 둘 다 기록)
+        if (pause.status === "rejected") {
+          expect(pause.reason).toBeInstanceOf(InvalidTimerTransitionError);
+          expect(final.events.map((e) => e.type)).toEqual(["START", "END"]);
+        } else {
+          expect(final.events.map((e) => e.type)).toEqual(["START", "PAUSE", "END"]);
+        }
+      }
+    });
+
+    it("진행 중 세션 두 개를 끝내도 실제 학습시간이 두 번 합산되지 않는다 (§9-3, #73)", async () => {
+      for (let i = 0; i < 10; i++) {
+        const results = await Promise.allSettled([
+          repo.startSession(OWNER, { task_id: "t-learn", at: at(0) }),
+          repo.startSession(OWNER, { task_id: "t-learn", at: at(0) }),
+        ]);
+        for (const r of results) {
+          if (r.status === "fulfilled") await repo.applyTimerEvent(OWNER, r.value.session_id, "END", at(30));
+        }
+      }
+      // 시작이 10번 성공(매번 하나) → 세션당 30분씩, 같은 시간대가 두 번 들어가지 않음
+      expect(await repo.sessionTotals(OWNER)).toEqual({ "t-learn": 10 * 30 * 60 });
+      expect(await db.executionSession.count({ where: { task_id: "t-learn" } })).toBe(10);
+    });
+
+    it("DB 안전장치: 같은 Task에 ENDED가 아닌 세션을 직접 두 개 넣으면 유일 제약 위반, ENDED 세션은 여러 개 가능", async () => {
+      const row = (id: string, status: "RUNNING" | "PAUSED" | "ENDED") => ({
+        session_id: id,
+        task_id: "t-learn",
+        status,
+        started_at: new Date(at(0)),
+        ended_at: status === "ENDED" ? new Date(at(10)) : null,
+      });
+      await db.executionSession.create({ data: row("ses-end-1", "ENDED") });
+      await db.executionSession.create({ data: row("ses-end-2", "ENDED") });
+      await db.executionSession.create({ data: row("ses-run-1", "RUNNING") });
+      const err = await db.executionSession.create({ data: row("ses-pause-1", "PAUSED") }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+      expect((err as Prisma.PrismaClientKnownRequestError).code).toBe("P2002");
+      // 다른 Task에는 진행 중 세션을 따로 둘 수 있음
+      await db.executionSession.create({ data: { ...row("ses-run-2", "RUNNING"), task_id: "t-recall" } });
     });
   });
 

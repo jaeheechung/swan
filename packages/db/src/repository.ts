@@ -6,6 +6,11 @@
  * - 저장 전 검증: 공통 스키마(zod) + validatePlanData(참조·소속·중복)를 모두 통과해야 저장합니다.
  * - 수행률 처리는 recordProgress / applyProgress만 사용합니다 (LLM 사용 금지).
  * - 사용자 구분은 ownerId 하나로 합니다. 구현 가정: 로그인 없이 데모 사용자 한 명.
+ * - 동시성(#84): 같은 사용자의 쓰기는 소유자 advisory 잠금(./lock)으로 직렬화합니다.
+ *   · 재계획 입력을 바꾸는 쓰기 메서드는 바깥에서 단독으로 불려도 스스로 잠금을 잡습니다(exclusive).
+ *   · 여러 단계를 읽고 쓰는 서비스는 repo.runExclusive(ownerId, (r) => ...) 안에서 넘겨받은 r만 씁니다.
+ *     r은 같은 트랜잭션을 쓰고, 쓰기 메서드는 다시 잠그지 않습니다(재진입). 잠금 안에서 바깥 repo를 쓰면 RepositoryError.
+ *   · 메서드는 this를 쓰지 않는 클로저로 유지합니다 ({ ...r, replaceSchedule: ... }처럼 감쌀 수 있게).
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -19,10 +24,10 @@ import {
   StudyUnit,
   Task,
   validatePlanData,
-  type ValidationIssue,
 } from "@swan/contracts";
 import { z } from "zod";
 import type { Db } from "./client";
+import { ConflictError, NotFoundError, PlanValidationError, RepositoryError } from "./errors";
 import { Prisma } from "./generated/prisma/client";
 import {
   fromIsoDate,
@@ -41,6 +46,7 @@ import {
   toTask,
   toTaskPlanMeta,
 } from "./mappers";
+import { type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
 import { computeActiveSeconds, nextStatus } from "./timer";
 import {
   type AvailabilityWindow,
@@ -58,19 +64,18 @@ import {
 
 // ───────────────────────── 에러 ─────────────────────────
 
-export class RepositoryError extends Error {}
-export class NotFoundError extends RepositoryError {}
-export class ConflictError extends RepositoryError {}
-/** 공통 스키마 참조·소속·중복 검증 실패 (validatePlanData) */
-export class PlanValidationError extends RepositoryError {
-  constructor(public readonly issues: ValidationIssue[]) {
-    super(`계획 데이터 검증 실패: ${issues.map((i) => `${i.code}(${i.id})`).join(", ")}`);
-  }
-}
+export * from "./errors";
+export { type ExclusiveOptions, LOCK_NAMESPACE } from "./lock";
 
 export const newId = (prefix: string) => `${prefix}_${randomUUID()}`;
 
-type Tx = Prisma.TransactionClient;
+const ACTIVE_SESSION_EXISTS = "이 블록에 이미 진행 중인 세션이 있습니다";
+const SESSION_PROGRESS_EXISTS = "이 세션에는 이미 수행률이 기록됐습니다";
+const isUniqueViolation = (e: unknown) => e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002";
+
+type Client = Db | Tx;
+/** null = 바깥(Db) 모드, 값이 있으면 그 소유자의 잠금을 잡은 트랜잭션 안 */
+type Scope = { tx: Tx; ownerId: string } | null;
 
 // ───────────────────────── 입력 스키마 ─────────────────────────
 
@@ -114,7 +119,18 @@ export interface ProgressResult {
 
 // ───────────────────────── 저장소 ─────────────────────────
 
-export function createRepository(db: Db) {
+function buildRepository(db: Db, scope: Scope) {
+  /** 모든 조회는 c로 (잠금 안이면 같은 트랜잭션) */
+  const c: Client = scope?.tx ?? db;
+  /** 여러 문장을 원자적으로: 바깥이면 새 트랜잭션, 잠금 안이면 그 트랜잭션 그대로 */
+  const inTx = <T>(fn: (tx: Tx) => Promise<T>): Promise<T> => (scope ? fn(scope.tx) : db.$transaction(fn));
+  /** 소유자 잠금이 필요한 쓰기: 바깥이면 잠금 트랜잭션을 새로, 잠금 안이면 같은 소유자인지만 확인 */
+  const exclusive = async <T>(ownerId: string, fn: (tx: Tx) => Promise<T>): Promise<T> => {
+    if (!scope) return lockedTransaction(db, ownerId, fn);
+    if (scope.ownerId !== ownerId) throw new RepositoryError("잠금을 잡은 사용자와 다른 사용자의 데이터는 쓸 수 없습니다");
+    return fn(scope.tx);
+  };
+
   const courseWhere = (ownerId: string) => ({ course: { owner_id: ownerId } });
 
   async function assertTaskOwned(tx: Tx, ownerId: string, taskId: string) {
@@ -147,22 +163,22 @@ export function createRepository(db: Db) {
   return {
     // ── 사용자 (구현 가정: 데모 사용자) ──
     async ensureUser(userId: string, displayName: string): Promise<void> {
-      await db.appUser.upsert({ where: { user_id: userId }, update: {}, create: { user_id: userId, display_name: displayName } });
+      await c.appUser.upsert({ where: { user_id: userId }, update: {}, create: { user_id: userId, display_name: displayName } });
     },
 
-    /** 데모 초기화: 사용자의 과목·가용시간·배정을 모두 지움 (하위 데이터는 연쇄 삭제) */
+    /** 데모 초기화: 사용자의 과목·가용시간·배정을 모두 지움 (하위 데이터는 연쇄 삭제). 재계획과 겹치지 않게 소유자 잠금 */
     async resetUserData(userId: string): Promise<void> {
-      await db.$transaction([
-        db.scheduleBlock.deleteMany({ where: { user_id: userId } }),
-        db.availabilityWindow.deleteMany({ where: { user_id: userId } }),
-        db.course.deleteMany({ where: { owner_id: userId } }),
-      ]);
+      await exclusive(userId, async (tx) => {
+        await tx.scheduleBlock.deleteMany({ where: { user_id: userId } });
+        await tx.availabilityWindow.deleteMany({ where: { user_id: userId } });
+        await tx.course.deleteMany({ where: { owner_id: userId } });
+      });
     },
 
     // ── 2번 Course (F01) ──
     async createCourse(ownerId: string, input: CourseInput): Promise<Course> {
       const parsed = CourseInput.parse(input);
-      const row = await db.course.create({
+      const row = await c.course.create({
         data: {
           course_id: newId("course"),
           owner_id: ownerId,
@@ -175,12 +191,12 @@ export function createRepository(db: Db) {
     },
 
     async listCourses(ownerId: string): Promise<Course[]> {
-      const rows = await db.course.findMany({ where: { owner_id: ownerId }, orderBy: { created_at: "asc" } });
+      const rows = await c.course.findMany({ where: { owner_id: ownerId }, orderBy: { created_at: "asc" } });
       return rows.map(toCourse);
     },
 
     async getCourse(ownerId: string, courseId: string): Promise<Course> {
-      const row = await db.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+      const row = await c.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
       if (!row) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
       return toCourse(row);
     },
@@ -189,17 +205,17 @@ export function createRepository(db: Db) {
     async saveExternalSource(ownerId: string, courseId: string, kind: ExternalSourceKind, rawText: string): Promise<string> {
       ExternalSourceKind.parse(kind);
       const text = z.string().trim().min(1, "붙여넣은 텍스트가 비어 있습니다").parse(rawText);
-      const course = await db.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+      const course = await c.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
       if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
-      const row = await db.externalSource.create({ data: { source_id: newId("src"), course_id: courseId, kind, raw_text: text } });
+      const row = await c.externalSource.create({ data: { source_id: newId("src"), course_id: courseId, kind, raw_text: text } });
       return row.source_id;
     },
 
     // ── 3·4·7번 계획 데이터 ──
-    loadPlanData: (ownerId: string) => db.$transaction((tx) => loadPlanDataWith(tx, ownerId)),
+    loadPlanData: (ownerId: string) => inTx((tx) => loadPlanDataWith(tx, ownerId)),
 
     async courseHasTasks(ownerId: string, courseId: string): Promise<boolean> {
-      return (await db.task.count({ where: { course_id: courseId, ...courseWhere(ownerId) } })) > 0;
+      return (await c.task.count({ where: { course_id: courseId, ...courseWhere(ownerId) } })) > 0;
     },
 
     /**
@@ -209,7 +225,7 @@ export function createRepository(db: Db) {
      */
     async savePlanAdditions(ownerId: string, additions: PlanAdditions): Promise<PlanData> {
       const add = PlanAdditions.parse(additions);
-      return db.$transaction(async (tx) => {
+      return exclusive(ownerId, async (tx) => {
         const existing = await loadPlanDataWith(tx, ownerId);
         const merged: PlanData = {
           courses: existing.courses,
@@ -279,18 +295,19 @@ export function createRepository(db: Db) {
     },
 
     async listTaskMeta(ownerId: string): Promise<TaskPlanMeta[]> {
-      const rows = await db.taskPlanMeta.findMany({ where: { task: courseWhere(ownerId) } });
+      const rows = await c.taskPlanMeta.findMany({ where: { task: courseWhere(ownerId) } });
       return rows.map(toTaskPlanMeta);
     },
 
     /**
      * 메모만 수정. 잔여율·수행률 기록·배정·새 블록은 바뀌지 않음 (§10.2 "메모만 수정").
-     * 실행 중 세션이 있어도 수정 가능. 한 행 UPDATE(행 잠금으로 충분)라 의도적으로 runExclusive 밖(#84).
+     * 실행 중 세션이 있어도 수정 가능. 한 행 UPDATE(행 잠금으로 충분)라 의도적으로 소유자 잠금 밖(#84) —
+     * 메모 저장이 재계획 대기열 뒤에서 409를 받지 않게 함. 재계획은 resume_note를 쓰지 않음.
      */
     async updateResumeNote(ownerId: string, taskId: string, note: string | null): Promise<Task> {
       // 라우트 밖에서 불려도 상한(2,000자)을 지키도록 다시 검사
       ResumeNoteUpdate.shape.note.parse(note);
-      return db.$transaction(async (tx) => {
+      return inTx(async (tx) => {
         await assertTaskOwned(tx, ownerId, taskId);
         const row = await tx.task.update({ where: { task_id: taskId }, data: { resume_note: note?.trim() || null }, include: taskInclude });
         return toTask(row);
@@ -300,7 +317,7 @@ export function createRepository(db: Db) {
     // ── 가용시간 (구현 가정: 수동 입력) ──
     async replaceAvailability(ownerId: string, windows: WindowInput[]): Promise<AvailabilityWindow[]> {
       const parsed = z.array(WindowInput).parse(windows);
-      return db.$transaction(async (tx) => {
+      return exclusive(ownerId, async (tx) => {
         await tx.availabilityWindow.deleteMany({ where: { user_id: ownerId } });
         await tx.availabilityWindow.createMany({
           data: parsed.map((w) => ({ window_id: newId("win"), user_id: ownerId, start_at: new Date(w.start), end_at: new Date(w.end) })),
@@ -311,13 +328,13 @@ export function createRepository(db: Db) {
     },
 
     async listAvailability(ownerId: string): Promise<AvailabilityWindow[]> {
-      const rows = await db.availabilityWindow.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
+      const rows = await c.availabilityWindow.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
       return rows.map(toAvailabilityWindow);
     },
 
     // ── 배정·보류 후보 (구현 가정) ──
     async listScheduleBlocks(ownerId: string): Promise<ScheduleBlockRecord[]> {
-      const rows = await db.scheduleBlock.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
+      const rows = await c.scheduleBlock.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
       return rows.map(toScheduleBlock);
     },
 
@@ -326,7 +343,7 @@ export function createRepository(db: Db) {
      * 구현 가정: 실행 중 과업 보호 (§11 재계획 트리거 세부)
      */
     async listLockedBlocks(ownerId: string, now: string): Promise<ScheduleBlockRecord[]> {
-      const rows = await db.scheduleBlock.findMany({
+      const rows = await c.scheduleBlock.findMany({
         where: { user_id: ownerId, end_at: { gt: new Date(now) }, sessions: { some: { status: { not: "ENDED" } } } },
         orderBy: { start_at: "asc" },
       });
@@ -343,7 +360,7 @@ export function createRepository(db: Db) {
       const now = new Date(z.iso.datetime({ offset: true }).parse(input.now));
       const blocks = z.array(BlockInput).parse(input.blocks);
       const holds = z.array(HoldInput).parse(input.holds);
-      return db.$transaction(async (tx) => {
+      return exclusive(ownerId, async (tx) => {
         const taskIds = new Set([...blocks, ...holds].map((b) => b.task_id));
         const owned = await tx.task.count({ where: { task_id: { in: [...taskIds] }, ...courseWhere(ownerId) } });
         if (owned !== taskIds.size) throw new NotFoundError("다른 사용자의 블록이나 없는 블록이 포함돼 있습니다");
@@ -383,13 +400,13 @@ export function createRepository(db: Db) {
     },
 
     async listHoldCandidates(ownerId: string): Promise<HoldCandidate[]> {
-      const rows = await db.holdCandidate.findMany({ where: { task: courseWhere(ownerId) } });
+      const rows = await c.holdCandidate.findMany({ where: { task: courseWhere(ownerId) } });
       return rows.map(toHoldCandidate);
     },
 
     // ── 실행 세션·타이머 (F06, 구현 가정 테이블) ──
     async getActiveSession(ownerId: string, taskId: string): Promise<ExecutionSession | null> {
-      const row = await db.executionSession.findFirst({
+      const row = await c.executionSession.findFirst({
         where: { task_id: taskId, status: { not: "ENDED" }, task: courseWhere(ownerId) },
         include: { events: true },
       });
@@ -397,41 +414,52 @@ export function createRepository(db: Db) {
     },
 
     async getSession(ownerId: string, sessionId: string): Promise<ExecutionSession> {
-      const row = await db.executionSession.findFirst({ where: { session_id: sessionId, task: courseWhere(ownerId) }, include: { events: true } });
+      const row = await c.executionSession.findFirst({ where: { session_id: sessionId, task: courseWhere(ownerId) }, include: { events: true } });
       if (!row) throw new NotFoundError(`세션(${sessionId})을 찾을 수 없습니다`);
       return toExecutionSession(row);
     },
 
+    /**
+     * 타이머 시작. 확인~생성 사이에 같은 요청이 끼어들지 않게 소유자 잠금 안에서 처리(#73).
+     * 안전장치: DB 부분 유일 인덱스 execution_session_one_active (Task당 ENDED가 아닌 세션 하나)
+     */
     async startSession(ownerId: string, input: { task_id: string; block_id?: string | null; at: string }): Promise<ExecutionSession> {
       const at = new Date(z.iso.datetime({ offset: true }).parse(input.at));
-      return db.$transaction(async (tx) => {
-        const task = await assertTaskOwned(tx, ownerId, input.task_id);
-        if (toNumber(task.remaining_percent) === 0) throw new ConflictError("이미 완료된 블록입니다 (잔여율 0)");
-        const active = await tx.executionSession.count({ where: { task_id: input.task_id, status: { not: "ENDED" } } });
-        if (active > 0) throw new ConflictError("이 블록에 이미 진행 중인 세션이 있습니다");
-        if (input.block_id) {
-          const block = await tx.scheduleBlock.findFirst({ where: { block_id: input.block_id, task_id: input.task_id, user_id: ownerId } });
-          if (!block) throw new NotFoundError(`배정(${input.block_id})을 찾을 수 없습니다`);
-        }
-        const row = await tx.executionSession.create({
-          data: {
-            session_id: newId("ses"),
-            task_id: input.task_id,
-            block_id: input.block_id ?? null,
-            status: "RUNNING",
-            started_at: at,
-            events: { create: { event_id: newId("evt"), type: "START", at } },
-          },
-          include: { events: true },
+      try {
+        return await exclusive(ownerId, async (tx) => {
+          const task = await assertTaskOwned(tx, ownerId, input.task_id);
+          if (toNumber(task.remaining_percent) === 0) throw new ConflictError("이미 완료된 블록입니다 (잔여율 0)");
+          const active = await tx.executionSession.count({ where: { task_id: input.task_id, status: { not: "ENDED" } } });
+          if (active > 0) throw new ConflictError(ACTIVE_SESSION_EXISTS);
+          if (input.block_id) {
+            const block = await tx.scheduleBlock.findFirst({ where: { block_id: input.block_id, task_id: input.task_id, user_id: ownerId } });
+            if (!block) throw new NotFoundError(`배정(${input.block_id})을 찾을 수 없습니다`);
+          }
+          const row = await tx.executionSession.create({
+            data: {
+              session_id: newId("ses"),
+              task_id: input.task_id,
+              block_id: input.block_id ?? null,
+              status: "RUNNING",
+              started_at: at,
+              events: { create: { event_id: newId("evt"), type: "START", at } },
+            },
+            include: { events: true },
+          });
+          return toExecutionSession(row);
         });
-        return toExecutionSession(row);
-      });
+      } catch (e) {
+        // 잠금을 거치지 않은 경로와 겹쳐 부분 유일 인덱스에 걸린 경우
+        if (isUniqueViolation(e)) throw new ConflictError(ACTIVE_SESSION_EXISTS);
+        throw e;
+      }
     },
 
     /** PAUSE · RESUME · END. END이면 정지 시간을 뺀 실제 학습시간을 확정합니다. */
     async applyTimerEvent(ownerId: string, sessionId: string, type: Exclude<TimerEventType, "START">, atInput: string): Promise<ExecutionSession> {
       const at = new Date(z.iso.datetime({ offset: true }).parse(atInput));
-      return db.$transaction(async (tx) => {
+      // 읽은 상태로 전이를 판단하므로 소유자 잠금 안에서 처리 — END와 PAUSE가 동시에 와도 ENDED가 되돌아가지 않음(#73)
+      return exclusive(ownerId, async (tx) => {
         const row = await tx.executionSession.findFirst({ where: { session_id: sessionId, task: courseWhere(ownerId) }, include: { events: true } });
         if (!row) throw new NotFoundError(`세션(${sessionId})을 찾을 수 없습니다`);
         const status = nextStatus(row.status, type);
@@ -454,7 +482,7 @@ export function createRepository(db: Db) {
 
     /** task_id → 종료된 세션의 실제 학습시간 합(초) */
     async sessionTotals(ownerId: string): Promise<Record<string, number>> {
-      const rows = await db.executionSession.groupBy({
+      const rows = await c.executionSession.groupBy({
         by: ["task_id"],
         where: { status: "ENDED", task: courseWhere(ownerId) },
         _sum: { active_seconds: true },
@@ -471,24 +499,21 @@ export function createRepository(db: Db) {
     async submitProgress(ownerId: string, submission: ProgressSubmission): Promise<ProgressResult> {
       const s = ProgressSubmission.parse(submission);
 
-      const findDuplicate = async (): Promise<ProgressResult | null> => {
-        const prev = await db.progressRecord.findUnique({ where: { request_id: s.request_id } });
-        if (!prev) return null;
-        if (prev.task_id !== s.task_id) throw new ConflictError("같은 요청 ID가 다른 블록에 이미 쓰였습니다");
-        // 재전송이 아니라 내용을 바꾼 새 응답이면 조용히 무시하지 않고 알림
-        if (prev.progress_percent !== s.progress_percent || prev.session_id !== s.session_id || prev.note !== (s.note?.trim() || null)) {
-          throw new ConflictError("같은 요청 ID로 다른 내용이 왔습니다. 새로고침 후 다시 입력하세요");
-        }
-        const task = await db.task.findFirst({ where: { task_id: s.task_id, ...courseWhere(ownerId) }, include: taskInclude });
-        if (!task) throw new NotFoundError(`블록(${s.task_id})을 찾을 수 없습니다`);
-        return { task: toTask(task), record: toProgressRecord(prev), duplicate: true };
-      };
-
-      const dup = await findDuplicate();
-      if (dup) return dup;
-
       try {
-        return await db.$transaction(async (tx) => {
+        // 소유자 잠금 안에서 처리 — 같은 요청이 동시에 오면 두 번째는 잠금에서 기다렸다가 먼저 커밋된 기록을 보고 duplicate
+        return await exclusive(ownerId, async (tx) => {
+          const prev = await tx.progressRecord.findUnique({ where: { request_id: s.request_id } });
+          if (prev) {
+            if (prev.task_id !== s.task_id) throw new ConflictError("같은 요청 ID가 다른 블록에 이미 쓰였습니다");
+            // 재전송이 아니라 내용을 바꾼 새 응답이면 조용히 무시하지 않고 알림
+            if (prev.progress_percent !== s.progress_percent || prev.session_id !== s.session_id || prev.note !== (s.note?.trim() || null)) {
+              throw new ConflictError("같은 요청 ID로 다른 내용이 왔습니다. 새로고침 후 다시 입력하세요");
+            }
+            const task = await tx.task.findFirst({ where: { task_id: s.task_id, ...courseWhere(ownerId) }, include: taskInclude });
+            if (!task) throw new NotFoundError(`블록(${s.task_id})을 찾을 수 없습니다`);
+            return { task: toTask(task), record: toProgressRecord(prev), duplicate: true };
+          }
+
           const row = await assertTaskOwned(tx, ownerId, s.task_id);
           const before = toTask(row);
           if (before.remaining_percent === 0) throw new ConflictError("이미 완료된 블록입니다 (잔여율 0)");
@@ -497,11 +522,13 @@ export function createRepository(db: Db) {
             const session = await tx.executionSession.findFirst({ where: { session_id: s.session_id, task_id: s.task_id } });
             if (!session) throw new NotFoundError(`세션(${s.session_id})을 찾을 수 없습니다`);
             if (session.status !== "ENDED") throw new ConflictError("타이머를 종료한 뒤 수행률을 입력하세요");
+            // 트랜잭션 안에서는 유일 제약 위반(P2002) 뒤 다시 조회할 수 없으므로(트랜잭션 abort) 삽입 전에 확인
+            const recorded = await tx.progressRecord.findUnique({ where: { session_id: s.session_id } });
+            if (recorded) throw new ConflictError(SESSION_PROGRESS_EXISTS);
           }
 
           const after = recordProgress(before, { task_id: s.task_id, progress_percent: s.progress_percent, note: s.note });
 
-          // request_id를 먼저 기록 → 같은 요청이 동시에 오면 두 번째는 유일 제약에서 기다렸다가 P2002로 끝남
           const record = await tx.progressRecord.create({
             data: {
               record_id: newId("prg"),
@@ -514,7 +541,7 @@ export function createRepository(db: Db) {
               note: s.note?.trim() || null,
             },
           });
-          // 갱신 전 잔여율이 그대로일 때만 갱신 (낙관적 동시성 제어)
+          // 갱신 전 잔여율이 그대로일 때만 갱신 (낙관적 동시성 제어 — 잠금을 거치지 않는 경로 대비)
           const { count } = await tx.task.updateMany({
             where: { task_id: s.task_id, remaining_percent: new Prisma.Decimal(before.remaining_percent) },
             // 메모가 있는 응답일 때만 resume_note를 씀. 메모 없는 응답이 트랜잭션 시작 때 읽은 옛 메모를 다시 써서
@@ -531,18 +558,14 @@ export function createRepository(db: Db) {
           return { task: toTask(fresh), record: toProgressRecord(record), duplicate: false };
         });
       } catch (e) {
-        // 같은 요청이 동시에 두 번 들어와 request_id 유일 제약에 걸린 경우 → 먼저 적용된 결과를 돌려줌
-        if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") {
-          const again = await findDuplicate();
-          if (again) return again;
-          throw new ConflictError("이 세션에는 이미 수행률이 기록됐습니다");
-        }
+        // 정상 경로에서는 잠금 안 확인이 먼저 걸러 냄. 남는 경우(다른 사용자가 같은 request_id를 동시에 쓰는 등)는 충돌로만 알림
+        if (isUniqueViolation(e)) throw new ConflictError("같은 요청 ID나 세션의 수행률이 이미 기록됐습니다. 새로고침 후 다시 확인하세요");
         throw e;
       }
     },
 
     async listProgressRecords(ownerId: string, taskId?: string): Promise<ProgressRecord[]> {
-      const rows = await db.progressRecord.findMany({
+      const rows = await c.progressRecord.findMany({
         where: { task: courseWhere(ownerId), ...(taskId ? { task_id: taskId } : {}) },
         orderBy: { created_at: "asc" },
       });
@@ -551,4 +574,35 @@ export function createRepository(db: Db) {
   };
 }
 
-export type Repository = ReturnType<typeof createRepository>;
+type RepositoryMethods = ReturnType<typeof buildRepository>;
+
+/** runExclusive 안에서 넘겨받는 저장소: 잠금을 잡은 트랜잭션을 쓰고, 다시 잠그는 runExclusive는 없음 */
+export type LockedRepository = RepositoryMethods & { readonly lockedOwnerId: string };
+
+export type Repository = RepositoryMethods & {
+  readonly lockedOwnerId: null;
+  /**
+   * ownerId 잠금을 잡은 한 트랜잭션 안에서 fn을 실행합니다. fn에는 같은 트랜잭션을 쓰는 저장소(r)를 넘깁니다.
+   * fn이 실패하면 안에서 쓴 것은 모두 롤백됩니다. 잠금 대기가 길면 LockTimeoutError(409).
+   * LLM 호출처럼 오래 걸리는 일은 fn 밖에서 하세요.
+   */
+  runExclusive<T>(ownerId: string, fn: (r: LockedRepository) => Promise<T>, opts?: ExclusiveOptions): Promise<T>;
+};
+
+export function createRepository(db: Db): Repository {
+  const outer = buildRepository(db, null);
+  // 잠금 안에서 바깥 저장소를 실수로 쓰면(조회 포함) 자기 교착·낡은 읽기·두 번째 연결 사용이 되므로 즉시 알림
+  const guarded = Object.fromEntries(
+    Object.entries(outer).map(([name, fn]) => [
+      name,
+      (...args: unknown[]) =>
+        lockContext.getStore() ? Promise.reject(new RepositoryError(`${NESTED_LOCK_MESSAGE} (${name})`)) : (fn as (...a: unknown[]) => unknown)(...args),
+    ]),
+  ) as RepositoryMethods;
+  return {
+    ...guarded,
+    lockedOwnerId: null,
+    runExclusive: (ownerId, fn, opts) =>
+      lockedTransaction(db, ownerId, (tx) => fn({ ...buildRepository(db, { tx, ownerId }), lockedOwnerId: ownerId }), opts),
+  };
+}

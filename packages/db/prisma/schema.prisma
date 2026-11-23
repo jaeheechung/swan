@@ -327,6 +327,8 @@ model ExecutionSession {
   events   TimerEvent[]
   progress ProgressRecord?
 
+  /// Task당 ENDED가 아닌(RUNNING·PAUSED) 세션은 하나 — 부분 유일 인덱스는 Prisma 스키마로 표현할 수 없어
+  /// 마이그레이션 20261124000000_execution_session_one_active에 수동 작성 (#73)
   @@index([task_id])
   @@map("execution_session")
 }
