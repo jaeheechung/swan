@@ -1,6 +1,6 @@
 // F07 수행률·메모: POST /api/tasks/:taskId/progress {request_id, session_id?, progress_percent, note?}
 // 잔여율 = 이전 잔여율 × (1 − 수행률/100) — 코드(applyProgress)로만 계산. 메모는 잔여율을 바꾸지 않음
-// TODO(백엔드 파트): 메모만 고치는 API 없음 (저장소의 updateResumeNote는 있음, §10.2 "메모만 수정")
+// 메모만 수정(수행률·재계획 없음)은 PATCH /api/tasks/:taskId/note
 import { ProgressSubmission } from "@swan/db";
 import { handler, PathId, readJson } from "@/lib/server/http";
 import { submitProgressAndReplan } from "@/lib/server/planning";

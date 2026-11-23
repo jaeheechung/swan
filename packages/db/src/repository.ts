@@ -50,6 +50,7 @@ import {
   HoldReason,
   type ProgressRecord,
   ProgressSubmission,
+  ResumeNoteUpdate,
   type ScheduleBlockRecord,
   TaskPlanMeta,
   type TimerEventType,
@@ -282,8 +283,13 @@ export function createRepository(db: Db) {
       return rows.map(toTaskPlanMeta);
     },
 
-    /** 메모만 수정. 잔여율·새 블록은 바뀌지 않음 (§10.2 "메모만 수정") */
+    /**
+     * 메모만 수정. 잔여율·수행률 기록·배정·새 블록은 바뀌지 않음 (§10.2 "메모만 수정").
+     * 실행 중 세션이 있어도 수정 가능. 한 행 UPDATE(행 잠금으로 충분)라 의도적으로 runExclusive 밖(#84).
+     */
     async updateResumeNote(ownerId: string, taskId: string, note: string | null): Promise<Task> {
+      // 라우트 밖에서 불려도 상한(2,000자)을 지키도록 다시 검사
+      ResumeNoteUpdate.shape.note.parse(note);
       return db.$transaction(async (tx) => {
         await assertTaskOwned(tx, ownerId, taskId);
         const row = await tx.task.update({ where: { task_id: taskId }, data: { resume_note: note?.trim() || null }, include: taskInclude });
@@ -511,7 +517,13 @@ export function createRepository(db: Db) {
           // 갱신 전 잔여율이 그대로일 때만 갱신 (낙관적 동시성 제어)
           const { count } = await tx.task.updateMany({
             where: { task_id: s.task_id, remaining_percent: new Prisma.Decimal(before.remaining_percent) },
-            data: { remaining_percent: new Prisma.Decimal(after.remaining_percent), resume_note: after.resume_note },
+            // 메모가 있는 응답일 때만 resume_note를 씀. 메모 없는 응답이 트랜잭션 시작 때 읽은 옛 메모를 다시 써서
+            // 그사이 메모 수정 API(updateResumeNote)로 저장한 메모를 덮어쓰지 않게 함 (결정적 재현이 어려워 경합 테스트는 생략).
+            // 구현 가정: 메모가 있는 응답과 메모 수정이 동시에 오면 나중 커밋이 이김 (둘 다 사용자가 명시한 메모)
+            data: {
+              remaining_percent: new Prisma.Decimal(after.remaining_percent),
+              ...(s.note?.trim() ? { resume_note: after.resume_note } : {}),
+            },
           });
           if (count !== 1) throw new ConflictError("다른 수행률 응답이 먼저 적용됐습니다. 새로고침 후 다시 입력하세요");
 
