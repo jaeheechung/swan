@@ -41,7 +41,7 @@ pnpm check             # 타입체크 + 테스트
 `packages/contracts`(공통 스키마)는 4개 파트 합의로만 바꾸고, 그런 PR은 제목에 `[contract]`를 붙입니다.
 
 **4. 작업 흐름**
-- `main`에서 브랜치 → 작업 → `pnpm check` 통과 → PR → 리뷰 1명 승인 후 Squash merge. `main`에 직접 push하지 않습니다.
+- `main`에서 브랜치 → 작업 → `pnpm check` 통과 → PR → 리뷰 1명 승인 후 머지. `main`에 직접 push하지 않습니다.
 - 커밋 메시지: `feat(web): ...`, `fix(scheduler): ...` ([규칙](CONTRIBUTING.md#커밋-메시지-conventional-commits))
 - 명세에 없는 값을 임시로 정했으면 코드에 `// 구현 가정:` 주석을 남기고, 팀이 정해야 할 일이면 `[결정]` 이슈로 올립니다.
 - 할 일·버그·결정은 [Issues](https://github.com/jaeheechung/swan/issues)와 [개발 보드](https://github.com/users/jaeheechung/projects/2)에서 봅니다. 세부 작업은 진행하면서 필요할 때 이슈로 만들고, PR 본문에 `closes #번호`를 적습니다.
