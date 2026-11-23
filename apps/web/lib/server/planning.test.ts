@@ -32,6 +32,7 @@ import {
   replan,
   requestExtraBlocks,
   saveAvailabilityAndReplan,
+  submitDailyReview,
   submitExternalSource,
   submitProgressAndReplan,
   updateCourseAndReplan,
@@ -943,6 +944,173 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect((err as Error).message).toContain("지워졌습니다");
       expect(await taskCount()).toBe(0);
       expect(await repo.getExtraRequest(OWNER, "extra-req-0017")).toBeNull();
+    });
+  });
+
+  describe("하루 정리 (F07·§4.7, #88)", () => {
+    const NOW = at("11:30");
+    const pastBlocks = () => initial.blocks.filter((b) => new Date(b.end).getTime() <= NOW.getTime());
+    const remainingOf = async (taskId: string) => (await repo.loadPlanData(OWNER)).tasks.find((t) => t.task_id === taskId)!.remaining_percent;
+    /** 잠금 안 replaceSchedule 호출 수를 세는 저장소 (재계획 횟수 확인) */
+    const countingReplan = (base: Repository) => {
+      const calls = { n: 0 };
+      const wrapped: Repository = {
+        ...base,
+        runExclusive: (ownerId, fn, opts) =>
+          base.runExclusive(
+            ownerId,
+            (r) =>
+              fn({
+                ...r,
+                replaceSchedule: async (...args) => {
+                  calls.n++;
+                  return r.replaceSchedule(...args);
+                },
+              }),
+            opts,
+          ),
+      };
+      return { repo: wrapped, calls };
+    };
+
+    it("기록 없는 지난 배정은 UNRECORDED, 잔여율 그대로 — 앞으로의 배정은 review_status null", async () => {
+      expect(pastBlocks().length).toBeGreaterThanOrEqual(2);
+      const v = await getScheduleView(repo, OWNER, NOW);
+      for (const b of v.blocks) expect(b.review_status).toBe(b.is_past ? "UNRECORDED" : null);
+      expect(v.blocks.some((b) => !b.is_past)).toBe(true);
+      for (const b of pastBlocks()) expect(await remainingOf(b.task_id)).toBe(100);
+    });
+
+    it("예정 시각이 지난 뒤 미수행을 확인 → 0% 확인 시 CONFIRMED_ZERO, 잔여율 유지된 채 재배치(완료로 바뀌지 않음), 과거 시간 구간에는 다시 배정되지 않음", async () => {
+      const first = initial.blocks[0]!; // 12-01 09:00 시작
+      const res = await submitDailyReview(repo, OWNER, { request_id: "review-zero-0001", items: [{ block_id: first.block_id, progress_percent: 0 }] }, NOW);
+      expect(res.duplicate).toBe(false);
+      expect(res.items).toEqual([
+        expect.objectContaining({ block_id: first.block_id, task_id: first.task_id, review_status: "CONFIRMED_ZERO", record: expect.objectContaining({ progress_percent: 0, remaining_before: 100, remaining_after: 100 }) }),
+      ]);
+      expect(await remainingOf(first.task_id)).toBe(100);
+
+      // 지난 배정은 그대로 남아 CONFIRMED_ZERO로 보임
+      const kept = res.schedule.blocks.find((b) => b.block_id === first.block_id);
+      expect(kept).toMatchObject({ is_past: true, review_status: "CONFIRMED_ZERO", task: { remaining_percent: 100, completion_percent: 0 } });
+      // 앞으로의 배정은 모두 now 이후, 잔여 100 기준 분량(60분 + 여유 10% = 66분)으로 다시 배치
+      const future = res.schedule.blocks.filter((b) => !b.is_past);
+      expect(future.length).toBeGreaterThan(0);
+      for (const b of future) {
+        expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(NOW.getTime());
+        expect(b.review_status).toBeNull();
+      }
+      expect(blocksOf(res.schedule, first.task_id).filter((b) => !b.is_past).reduce((sum, b) => sum + minutes(b), 0)).toBe(66);
+      // 정리하지 않은 다른 지난 배정은 여전히 UNRECORDED
+      for (const b of res.schedule.blocks.filter((x) => x.is_past && x.block_id !== first.block_id)) expect(b.review_status).toBe("UNRECORDED");
+      // 다시 조회해도 같음
+      expect((await getScheduleView(repo, OWNER, NOW)).blocks.find((b) => b.block_id === first.block_id)?.review_status).toBe("CONFIRMED_ZERO");
+    });
+
+    it("타이머로 수행하고 응답한 지난 배정은 RECORDED", async () => {
+      const first = initial.blocks[0]!;
+      const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("09:40").toISOString());
+      const r = await submitProgressAndReplan(repo, OWNER, { request_id: "req-timer-rec1", task_id: first.task_id, session_id: s.session_id, progress_percent: 70 }, at("09:41"));
+      expect(r.record.block_id).toBe(first.block_id);
+      // 재계획이 세션을 끝낸 배정을 지금까지로 줄여 남김 → 지난 배정, 기록 있음
+      expect(r.schedule.blocks.find((b) => b.block_id === first.block_id)).toMatchObject({ is_past: true, review_status: "RECORDED" });
+      const later = await getScheduleView(repo, OWNER, NOW);
+      expect(later.blocks.find((b) => b.block_id === first.block_id)?.review_status).toBe("RECORDED");
+      // 이미 기록된 배정을 하루 정리로 다시 보내면 409, 이중 적용 없음
+      await expect(
+        submitDailyReview(repo, OWNER, { request_id: "review-again-01", items: [{ block_id: first.block_id, progress_percent: 70 }] }, NOW),
+      ).rejects.toMatchObject({ code: "BLOCK_ALREADY_REVIEWED" });
+      expect(await remainingOf(first.task_id)).toBe(30);
+    });
+
+    it("여러 건을 한 번에 정리해도 재계획은 한 번", async () => {
+      const past = pastBlocks();
+      const { repo: counted, calls } = countingReplan(repo);
+      const res = await submitDailyReview(
+        counted,
+        OWNER,
+        { request_id: "review-many-001", items: past.map((b, i) => ({ block_id: b.block_id, progress_percent: i === 0 ? 50 : 0 })) },
+        NOW,
+      );
+      expect(calls.n).toBe(1);
+      expect(res.items.map((i) => i.review_status)).toEqual(past.map((_, i) => (i === 0 ? "RECORDED" : "CONFIRMED_ZERO")));
+      for (const b of res.schedule.blocks.filter((x) => x.is_past)) {
+        expect(b.review_status).not.toBe("UNRECORDED");
+      }
+    });
+
+    it("같은 request_id 재전송 → duplicate, 재계획 없음, 기록·잔여율 그대로", async () => {
+      const first = initial.blocks[0]!;
+      const body = { request_id: "review-dup-0001", items: [{ block_id: first.block_id, progress_percent: 70, note: "3번까지" }] };
+      const a = await submitDailyReview(repo, OWNER, body, NOW);
+      const { repo: counted, calls } = countingReplan(repo);
+      const b = await submitDailyReview(counted, OWNER, body, at("11:35"));
+      expect(a.duplicate).toBe(false);
+      expect(b.duplicate).toBe(true);
+      expect(calls.n).toBe(0);
+      expect(b.items[0]!.record.record_id).toBe(a.items[0]!.record.record_id);
+      expect(b.schedule.blocks.map((x) => x.block_id).sort()).toEqual(a.schedule.blocks.map((x) => x.block_id).sort());
+      expect(await remainingOf(first.task_id)).toBe(30);
+      expect(await repo.listProgressRecords(OWNER, first.task_id)).toHaveLength(1);
+      await expect(submitDailyReview(repo, OWNER, { ...body, items: [{ ...body.items[0]!, progress_percent: 50 }] }, NOW)).rejects.toBeInstanceOf(RequestIdReusedError);
+    });
+
+    it("재계획이 실패하면 정리도 롤백되고 같은 request_id로 다시 보내면 적용된다", async () => {
+      const first = initial.blocks[0]!;
+      const body = { request_id: "review-fail-001", items: [{ block_id: first.block_id, progress_percent: 70 }] };
+      await expect(submitDailyReview(failingReplanOnce(repo), OWNER, body, NOW)).rejects.toThrow("재계획 실패 주입");
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(0);
+      expect(await remainingOf(first.task_id)).toBe(100);
+      expect((await getScheduleView(repo, OWNER, NOW)).blocks.find((b) => b.block_id === first.block_id)?.review_status).toBe("UNRECORDED");
+
+      const again = await submitDailyReview(repo, OWNER, body, NOW);
+      expect(again.duplicate).toBe(false);
+      expect(await remainingOf(first.task_id)).toBe(30);
+    });
+
+    it("같은 정리 요청이 동시에 2번 와도 한 번만 적용된다", async () => {
+      const body = { request_id: "review-race-001", items: pastBlocks().map((b) => ({ block_id: b.block_id, progress_percent: 40 })) };
+      const results = await Promise.all([submitDailyReview(repo, OWNER, body, NOW), submitDailyReview(repo, OWNER, body, NOW)]);
+      expect(results.map((r) => r.duplicate).sort()).toEqual([false, true]);
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(body.items.length);
+    });
+
+    it("지난 과업의 기록만 누락 — 정리 전에는 UNRECORDED로만 보이고 0%로 확정되지 않는다 (시간이 지나 재계획해도 기록 없음)", async () => {
+      const past = pastBlocks().map((b) => b.block_id);
+      // 다음 날 재계획(§4.5 전날 미처리 과업 정리 트리거)해도 자동 0%가 생기지 않음
+      const v = await replan(repo, OWNER, at("08:00", "02"));
+      for (const id of past) expect(v.blocks.find((b) => b.block_id === id)?.review_status).toBe("UNRECORDED");
+      const later = await getScheduleView(repo, OWNER, at("20:00", "03"));
+      for (const id of past) expect(later.blocks.find((b) => b.block_id === id)?.review_status).toBe("UNRECORDED");
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(0);
+      for (const t of (await repo.loadPlanData(OWNER)).tasks) expect(t.remaining_percent).toBe(100);
+    });
+
+    it("완료된 과업이 있는 상태에서 정리·재계획 → 과거 기록(RECORDED)이 그대로 남는다", async () => {
+      // 픽스처: 12-01 09:00~10:00·10:00~10:06은 같은 블록 A, 10:06~11:06·11:06~11:12는 블록 B (11:30 기준 모두 지난 배정)
+      const [done, sameTask, target] = pastBlocks();
+      expect(sameTask!.task_id).toBe(done!.task_id);
+      expect(target!.task_id).not.toBe(done!.task_id);
+      // A의 첫 배정은 타이머로 100% 완료 (응답은 지금 — 재계획이 지난 배정을 지우지 않음)
+      const s = await repo.startSession(OWNER, { task_id: done!.task_id, block_id: done!.block_id, at: done!.start });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", done!.end);
+      await submitProgressAndReplan(repo, OWNER, { request_id: "req-done-full", task_id: done!.task_id, session_id: s.session_id, progress_percent: 100 }, NOW);
+      // 같은 블록의 다른 지난 배정은 완료 블록이라 정리 대상이 아님 (409 TASK_COMPLETED), UNRECORDED로 정직하게 남음
+      await expect(
+        submitDailyReview(repo, OWNER, { request_id: "review-done-x01", items: [{ block_id: sameTask!.block_id, progress_percent: 0 }] }, NOW),
+      ).rejects.toMatchObject({ code: "TASK_COMPLETED" });
+      expect((await getScheduleView(repo, OWNER, NOW)).blocks.find((b) => b.block_id === sameTask!.block_id)).toMatchObject({
+        review_status: "UNRECORDED",
+        task: { remaining_percent: 0 },
+      });
+
+      const res = await submitDailyReview(repo, OWNER, { request_id: "review-done-001", items: [{ block_id: target!.block_id, progress_percent: 0 }] }, NOW);
+      expect(res.schedule.blocks.find((b) => b.block_id === done!.block_id)).toMatchObject({ is_past: true, review_status: "RECORDED", task: { remaining_percent: 0 } });
+      expect(res.schedule.blocks.find((b) => b.block_id === target!.block_id)?.review_status).toBe("CONFIRMED_ZERO");
+      // 완료된 블록은 앞으로 다시 배정되지 않음
+      expect(blocksOf(res.schedule, done!.task_id).filter((b) => !b.is_past)).toHaveLength(0);
+      expect(await repo.listProgressRecords(OWNER, done!.task_id)).toHaveLength(1);
     });
   });
 

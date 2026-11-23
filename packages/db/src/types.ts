@@ -90,6 +90,11 @@ export const ProgressSubmission = z.object({
   request_id: z.string().min(8).max(100),
   task_id: Id,
   session_id: Id.nullable().default(null),
+  /**
+   * 이 응답이 어느 시각별 배정에 대한 것인지 (선택, #88). 타이머 없이 낸 수행률도 배정에 연결해 하루 정리에서
+   * 같은 배정을 다시 적용하지 않게 함. 세션에 배정이 있으면 그 값과 같아야 함(다르면 409). 생략하면 세션의 배정을 씀
+   */
+  block_id: Id.nullable().default(null),
   /** 현재 잔여분 기준 0~100 정수 (1%p 단위) */
   progress_percent: z.number().int().min(0).max(100),
   note: z.string().max(2000).nullable().default(null),
@@ -111,6 +116,8 @@ export const ProgressRecord = z.object({
   request_id: z.string(),
   task_id: Id,
   session_id: Id.nullable(),
+  /** 이 응답이 가리키는 시각별 배정 (#88). 배정이 지워졌거나 task 단위 응답이면 null */
+  block_id: Id.nullable(),
   progress_percent: z.number().int().min(0).max(100),
   remaining_before: RemainingPercent,
   remaining_after: RemainingPercent,
@@ -160,3 +167,41 @@ export const ExtraRequestRecord = z.object({
   created_at: IsoDateTime,
 });
 export type ExtraRequestRecord = z.infer<typeof ExtraRequestRecord>;
+
+// ───────────────────────── 하루 정리 (F07·§4.7, #88) ─────────────────────────
+
+/**
+ * 지난 배정(end ≤ now)의 기록 상태. 그 배정에 연결된(progress_record.block_id) 수행률 기록으로만 판정.
+ *  - RECORDED: 수행률이 0보다 큰 기록이 하나라도 있음
+ *  - CONFIRMED_ZERO: 기록이 있고 모두 0% — 사용자가 명시적으로 "안 했음"을 확인 (잔여율 유지, 완료 아님)
+ *  - UNRECORDED: 연결된 기록 없음 = 결과 미확인 (확인된 미수행 아님, §4.7). 구현 가정: 자동 0%·잠금·알림 없음
+ */
+export const ReviewStatus = z.enum(["RECORDED", "CONFIRMED_ZERO", "UNRECORDED"]);
+export type ReviewStatus = z.infer<typeof ReviewStatus>;
+
+/** 구현 가정(#88): 한 번의 하루 정리로 보낼 수 있는 배정 수 상한 (하루 배정 수보다 충분히 큼, 과도한 트랜잭션 방지) */
+export const REVIEW_ITEMS_MAX = 50;
+
+export const ReviewItem = z.strictObject({
+  block_id: Id,
+  /** 그 배정에서 한 이번 수행률 — 현재 잔여분 기준 0~100 정수. 안 했으면 0 (잔여율 유지) */
+  progress_percent: z.number().int().min(0).max(100),
+  /** 비거나 생략하면 기존 메모 유지 (recordProgress 규칙) */
+  note: z.string().max(2000).nullish().transform((v) => v ?? null),
+});
+
+/**
+ * 하루 정리 요청 (POST /api/review). 지난 배정마다 명시적으로 이번 수행률을 응답(했으면 n%, 안 했으면 0%).
+ * 구현 가정: request_id는 사용자별(같은 사용자 안에서만 유일, #82와 같은 원칙), 8~100자. 다른 키는 거부(400).
+ */
+export const ReviewInput = z
+  .strictObject({
+    request_id: z.string().min(8).max(100),
+    items: z.array(ReviewItem).min(1, "정리할 배정을 하나 이상 보내세요").max(REVIEW_ITEMS_MAX),
+  })
+  .refine((v) => new Set(v.items.map((i) => i.block_id)).size === v.items.length, {
+    message: "같은 배정(block_id)이 두 번 들어 있습니다",
+    path: ["items"],
+  });
+export type ReviewInput = z.input<typeof ReviewInput>;
+export type ParsedReviewInput = z.output<typeof ReviewInput>;

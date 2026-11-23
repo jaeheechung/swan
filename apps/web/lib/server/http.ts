@@ -13,6 +13,7 @@ import {
   NotFoundError,
   PlanValidationError,
   RequestIdReusedError,
+  ReviewBlockError,
   SourceNotReplaceableError,
 } from "@swan/db";
 import { z } from "zod";
@@ -49,6 +50,8 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof CourseNotDeletableError || e instanceof SourceNotReplaceableError) return fail(409, e.code, e.message);
   // 추가 요청(#82): 처리 중(같은 ID로 잠시 뒤 다시) / ID 재사용(새 ID로)을 code로 구분
   if (e instanceof ExtraRequestInProgressError || e instanceof RequestIdReusedError) return fail(409, e.code, e.message);
+  // 하루 정리(#88): 어느 배정 때문에 전체가 거부됐는지 issues로 알림
+  if (e instanceof ReviewBlockError) return fail(409, e.code, e.message, [{ block_id: e.blockId }]);
   if (e instanceof ConflictError) return fail(409, "CONFLICT", e.message);
   if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
   if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);

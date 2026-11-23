@@ -72,3 +72,26 @@ export class RequestIdReusedError extends ConflictError {
     super("같은 요청 ID로 다른 내용이 왔습니다. 새 요청이면 새 요청 ID를 쓰세요");
   }
 }
+/**
+ * 하루 정리 항목 거부 (#88) → API는 409, code를 그대로 응답 코드로, issues에 어느 배정인지(block_id).
+ * 하나라도 걸리면 요청 전체를 적용하지 않음.
+ *  - BLOCK_NOT_PAST: 배정이 아직 끝나지 않음(end > now) — 진행 중·앞으로의 배정은 타이머·수행률 경로
+ *  - BLOCK_ALREADY_REVIEWED: 그 배정에 이미 연결된 수행률 기록이 있음 (이중 적용 방지, 정정 UX는 §11 미정)
+ *  - TASK_COMPLETED: 적용 시점에 그 블록의 잔여율이 0 (같은 요청의 앞 항목으로 완료된 경우 포함)
+ *  - SESSION_ACTIVE: 그 배정에 실행 중(RUNNING·PAUSED) 세션이 있음 — 타이머를 종료한 뒤
+ */
+export type ReviewBlockErrorCode = "BLOCK_NOT_PAST" | "BLOCK_ALREADY_REVIEWED" | "TASK_COMPLETED" | "SESSION_ACTIVE";
+const REVIEW_BLOCK_MESSAGES: Record<ReviewBlockErrorCode, string> = {
+  BLOCK_NOT_PAST: "아직 끝나지 않은 배정은 하루 정리로 기록할 수 없습니다. 타이머·수행률 입력을 쓰세요",
+  BLOCK_ALREADY_REVIEWED: "이미 수행률이 기록된 배정입니다",
+  TASK_COMPLETED: "이미 완료된 블록입니다 (잔여율 0)",
+  SESSION_ACTIVE: "실행 중인 타이머가 있는 배정입니다. 타이머를 종료한 뒤 수행률을 입력하세요",
+};
+export class ReviewBlockError extends ConflictError {
+  constructor(
+    public readonly code: ReviewBlockErrorCode,
+    public readonly blockId: string,
+  ) {
+    super(`${REVIEW_BLOCK_MESSAGES[code]} (배정 ${blockId})`);
+  }
+}

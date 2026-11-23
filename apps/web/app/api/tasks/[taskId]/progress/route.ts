@@ -1,4 +1,5 @@
-// F07 수행률·메모: POST /api/tasks/:taskId/progress {request_id, session_id?, progress_percent, note?}
+// F07 수행률·메모: POST /api/tasks/:taskId/progress {request_id, session_id?, block_id?, progress_percent, note?}
+// block_id(#88, 선택): 이 응답이 어느 배정에 대한 것인지 — 하루 정리(review_status) 판정에 씀. 생략하면 세션의 배정, 둘 다 없으면 연결 안 함
 // 잔여율 = 이전 잔여율 × (1 − 수행률/100) — 코드(applyProgress)로만 계산. 메모는 잔여율을 바꾸지 않음
 // 메모만 수정(수행률·재계획 없음)은 PATCH /api/tasks/:taskId/note
 import { ProgressSubmission } from "@swan/db";

@@ -14,6 +14,7 @@ import {
   PlanValidationError,
   type PlanAdditions,
   RequestIdReusedError,
+  ReviewBlockError,
   SourceNotReplaceableError,
 } from "../src/repository";
 import { CourseUpdate } from "../src/types";
@@ -874,6 +875,267 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       await repo.resetUserData(OWNER);
       expect(await repo.getExtraRequest(OWNER, "extra-req-0001")).toBeNull();
       expect(await repo.getExtraRequest(OTHER, "extra-req-0001")).not.toBeNull();
+    });
+  });
+
+  describe("하루 정리 (F07·§4.7, #88)", () => {
+    const NOW = "2026-12-01T13:00:00.000Z";
+    let blk: Record<"a" | "b" | "c" | "f", string>;
+
+    beforeEach(async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      const { blocks } = await repo.replaceSchedule(OWNER, {
+        now: "2026-12-01T00:00:00Z",
+        blocks: [
+          { task_id: "t-recall", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 },
+          { task_id: "t-learn", start: "2026-12-01T10:00:00Z", end: "2026-12-01T11:00:00Z", split_index: 0 },
+          { task_id: "t-recall", start: "2026-12-01T11:00:00Z", end: "2026-12-01T12:00:00Z", split_index: 1 },
+          { task_id: "t-learn", start: "2026-12-02T09:00:00Z", end: "2026-12-02T10:00:00Z", split_index: 1 },
+        ],
+        holds: [],
+      });
+      const at = (start: string) => blocks.find((b) => b.start === start)!.block_id;
+      blk = {
+        a: at("2026-12-01T09:00:00.000Z"),
+        c: at("2026-12-01T10:00:00.000Z"),
+        b: at("2026-12-01T11:00:00.000Z"),
+        f: at("2026-12-02T09:00:00.000Z"),
+      };
+    });
+
+    const remaining = async (taskId: string) => (await repo.loadPlanData(OWNER)).tasks.find((t) => t.task_id === taskId)!.remaining_percent;
+    const review = (request_id: string, items: { block_id: string; progress_percent: number; note?: string | null }[], owner = OWNER, now = NOW) =>
+      repo.submitReview(owner, { request_id, items }, now);
+    const rejectCode = async (p: Promise<unknown>) => {
+      const e = await p.then(
+        () => null,
+        (err: unknown) => err,
+      );
+      expect(e).toBeInstanceOf(ReviewBlockError);
+      return { code: (e as ReviewBlockError).code, block: (e as ReviewBlockError).blockId };
+    };
+
+    it("세션에 배정이 있으면 수행률 기록에 block_id가 복사되고, 세션 없이 낸 수행률은 block_id null", async () => {
+      const s = await repo.startSession(OWNER, { task_id: "t-recall", block_id: blk.a, at: "2026-12-01T09:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-12-01T09:40:00Z");
+      const viaSession = await repo.submitProgress(OWNER, { request_id: "req-copy-1", task_id: "t-recall", session_id: s.session_id, progress_percent: 70 });
+      expect(viaSession.record.block_id).toBe(blk.a);
+      const plain = await repo.submitProgress(OWNER, { request_id: "req-copy-2", task_id: "t-learn", progress_percent: 30 });
+      expect(plain.record.block_id).toBeNull();
+      expect(await repo.listReviewMarks(OWNER)).toEqual([{ block_id: blk.a, progress_percent: 70 }]);
+    });
+
+    it("타이머 없이 block_id를 붙여 낸 수행률은 그 배정에 연결되고, 다른 Task·다른 사용자의 배정이면 NotFoundError, 세션 배정과 다르면 ConflictError", async () => {
+      const r = await repo.submitProgress(OWNER, { request_id: "req-blk-01", task_id: "t-recall", block_id: blk.a, progress_percent: 40 });
+      expect(r.record).toMatchObject({ block_id: blk.a, session_id: null, remaining_before: 100, remaining_after: 60 });
+      // block_id를 생략한 재전송도 같은 응답 (duplicate)
+      expect((await repo.submitProgress(OWNER, { request_id: "req-blk-01", task_id: "t-recall", progress_percent: 40 })).duplicate).toBe(true);
+      // 같은 request_id에 다른 배정이면 내용이 다른 응답
+      await expect(repo.submitProgress(OWNER, { request_id: "req-blk-01", task_id: "t-recall", block_id: blk.b, progress_percent: 40 })).rejects.toThrow(ConflictError);
+
+      // t-learn의 배정을 t-recall 수행률에 붙임 → 404
+      await expect(repo.submitProgress(OWNER, { request_id: "req-blk-02", task_id: "t-recall", block_id: blk.c, progress_percent: 10 })).rejects.toThrow(NotFoundError);
+      await expect(repo.submitProgress(OTHER, { request_id: "req-blk-03", task_id: "t-recall", block_id: blk.a, progress_percent: 10 })).rejects.toThrow(NotFoundError);
+
+      const s = await repo.startSession(OWNER, { task_id: "t-recall", block_id: blk.b, at: "2026-12-01T11:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-12-01T11:30:00Z");
+      await expect(
+        repo.submitProgress(OWNER, { request_id: "req-blk-04", task_id: "t-recall", session_id: s.session_id, block_id: blk.a, progress_percent: 10 }),
+      ).rejects.toThrow(ConflictError);
+      expect(await remaining("t-recall")).toBe(60);
+      expect(await repo.listProgressRecords(OWNER, "t-recall")).toHaveLength(1);
+    });
+
+    it("지난 배정을 0%로 정리 → 잔여율 그대로(완료 아님), 기록에 block_id·0%·전후 잔여율 같음", async () => {
+      const res = await review("review-zero-01", [{ block_id: blk.a, progress_percent: 0 }]);
+      expect(res.duplicate).toBe(false);
+      expect(res.items).toEqual([
+        {
+          block_id: blk.a,
+          task_id: "t-recall",
+          record: expect.objectContaining({
+            request_id: `review-zero-01#${blk.a}`,
+            block_id: blk.a,
+            session_id: null,
+            progress_percent: 0,
+            remaining_before: 100,
+            remaining_after: 100,
+            note: null,
+          }),
+        },
+      ]);
+      expect(await remaining("t-recall")).toBe(100);
+    });
+
+    it("같은 Task의 지난 배정 두 개를 70%·50%로 한 번에 정리 — 늦은 것부터 보내도 시작 시각 순으로 100→30→15, listProgressRecords도 그 순서", async () => {
+      const res = await review("review-order-1", [
+        { block_id: blk.b, progress_percent: 50 },
+        { block_id: blk.a, progress_percent: 70, note: "5번 마지막 계산 다시" },
+      ]);
+      // 응답은 요청 순서, 적용은 시작 시각 순
+      expect(res.items.map((i) => [i.block_id, i.record.remaining_before, i.record.remaining_after])).toEqual([
+        [blk.b, 30, 15],
+        [blk.a, 100, 30],
+      ]);
+      expect(await remaining("t-recall")).toBe(15);
+      const t = (await repo.loadPlanData(OWNER)).tasks.find((x) => x.task_id === "t-recall")!;
+      expect(t.resume_note).toBe("5번 마지막 계산 다시");
+      const records = await repo.listProgressRecords(OWNER, "t-recall");
+      expect(records.map((r) => [r.block_id, r.remaining_before, r.remaining_after])).toEqual([
+        [blk.a, 100, 30],
+        [blk.b, 30, 15],
+      ]);
+    });
+
+    it("같은 request_id 재전송은 duplicate: true, 기록 수·잔여율 그대로", async () => {
+      const items = [
+        { block_id: blk.a, progress_percent: 70, note: "메모" },
+        { block_id: blk.c, progress_percent: 0 },
+      ];
+      const first = await review("review-dup-01", items);
+      const again = await review("review-dup-01", items);
+      expect(again.duplicate).toBe(true);
+      expect(again.items.map((i) => i.record.record_id)).toEqual(first.items.map((i) => i.record.record_id));
+      // 순서를 바꿔 보내도 같은 내용이면 재전송 (응답은 이번 요청 순서)
+      const reordered = await review("review-dup-01", [...items].reverse());
+      expect(reordered.duplicate).toBe(true);
+      expect(reordered.items.map((i) => i.block_id)).toEqual([blk.c, blk.a]);
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(2);
+      expect(await remaining("t-recall")).toBe(30);
+      expect(await remaining("t-learn")).toBe(100);
+    });
+
+    it("같은 request_id에 다른 내용이면 RequestIdReusedError, 아무것도 바뀌지 않음", async () => {
+      await review("review-reuse-1", [{ block_id: blk.a, progress_percent: 70 }]);
+      await expect(review("review-reuse-1", [{ block_id: blk.a, progress_percent: 50 }])).rejects.toThrow(RequestIdReusedError);
+      await expect(review("review-reuse-1", [{ block_id: blk.a, progress_percent: 70, note: "다른 메모" }])).rejects.toThrow(RequestIdReusedError);
+      await expect(
+        review("review-reuse-1", [
+          { block_id: blk.a, progress_percent: 70 },
+          { block_id: blk.c, progress_percent: 0 },
+        ]),
+      ).rejects.toThrow(RequestIdReusedError);
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(1);
+      expect(await remaining("t-recall")).toBe(30);
+      expect(await remaining("t-learn")).toBe(100);
+    });
+
+    it("아직 끝나지 않은 배정이 섞이면 BLOCK_NOT_PAST이고 다른 항목도 기록되지 않음 (전체 롤백)", async () => {
+      expect(
+        await rejectCode(
+          review("review-past-01", [
+            { block_id: blk.a, progress_percent: 70 },
+            { block_id: blk.f, progress_percent: 0 },
+          ]),
+        ),
+      ).toEqual({ code: "BLOCK_NOT_PAST", block: blk.f });
+      // 진행 중 구간(시작했지만 끝나지 않음)도 정리 대상 아님
+      expect(await rejectCode(review("review-past-02", [{ block_id: blk.a, progress_percent: 0 }], OWNER, "2026-12-01T09:30:00Z"))).toEqual({
+        code: "BLOCK_NOT_PAST",
+        block: blk.a,
+      });
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(0);
+      expect(await remaining("t-recall")).toBe(100);
+    });
+
+    it("이미 기록이 연결된 배정은 BLOCK_ALREADY_REVIEWED (다른 request_id로 다시 보내도 이중 적용 없음)", async () => {
+      await review("review-twice-1", [{ block_id: blk.a, progress_percent: 70 }]);
+      expect(await rejectCode(review("review-twice-2", [{ block_id: blk.a, progress_percent: 70 }]))).toEqual({ code: "BLOCK_ALREADY_REVIEWED", block: blk.a });
+      // 타이머 없이 block_id를 붙여 낸 수행률도 그 배정의 기록
+      await repo.submitProgress(OWNER, { request_id: "req-blk-twice", task_id: "t-learn", block_id: blk.c, progress_percent: 0 });
+      expect(await rejectCode(review("review-twice-3", [{ block_id: blk.c, progress_percent: 50 }]))).toEqual({ code: "BLOCK_ALREADY_REVIEWED", block: blk.c });
+      expect(await remaining("t-recall")).toBe(30);
+      expect(await remaining("t-learn")).toBe(100);
+    });
+
+    it("잔여율 0인 Task의 배정은 TASK_COMPLETED (같은 요청의 앞 항목으로 완료된 경우 포함)", async () => {
+      expect(
+        await rejectCode(
+          review("review-done-01", [
+            { block_id: blk.a, progress_percent: 100 },
+            { block_id: blk.b, progress_percent: 0 },
+          ]),
+        ),
+      ).toEqual({ code: "TASK_COMPLETED", block: blk.b });
+      expect(await remaining("t-recall")).toBe(100);
+      await repo.submitProgress(OWNER, { request_id: "req-done-0001", task_id: "t-recall", progress_percent: 100 });
+      expect(await rejectCode(review("review-done-02", [{ block_id: blk.a, progress_percent: 0 }]))).toEqual({ code: "TASK_COMPLETED", block: blk.a });
+    });
+
+    it("실행 중 세션이 붙은 지난 배정은 SESSION_ACTIVE", async () => {
+      await repo.startSession(OWNER, { task_id: "t-learn", block_id: blk.c, at: "2026-12-01T10:00:00Z" });
+      expect(await rejectCode(review("review-sess-01", [{ block_id: blk.c, progress_percent: 0 }]))).toEqual({ code: "SESSION_ACTIVE", block: blk.c });
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(0);
+    });
+
+    it("수행률 없이 끝난 세션이 있는 배정을 정리하면 그 세션(가장 늦게 끝난 것)에 연결되고, 그 세션으로 다시 수행률을 내면 409", async () => {
+      const s1 = await repo.startSession(OWNER, { task_id: "t-learn", block_id: blk.c, at: "2026-12-01T10:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s1.session_id, "END", "2026-12-01T10:10:00Z");
+      const s2 = await repo.startSession(OWNER, { task_id: "t-learn", block_id: blk.c, at: "2026-12-01T10:20:00Z" });
+      await repo.applyTimerEvent(OWNER, s2.session_id, "END", "2026-12-01T10:50:00Z");
+      const res = await review("review-ended-1", [{ block_id: blk.c, progress_percent: 60 }]);
+      expect(res.items[0]!.record).toMatchObject({ session_id: s2.session_id, block_id: blk.c, remaining_after: 40 });
+      await expect(
+        repo.submitProgress(OWNER, { request_id: "req-ended-again", task_id: "t-learn", session_id: s2.session_id, progress_percent: 10 }),
+      ).rejects.toThrow("이 세션에는 이미 수행률이 기록됐습니다");
+      expect(await remaining("t-learn")).toBe(40);
+    });
+
+    it("다른 사용자의 배정은 NotFoundError, 다른 사용자가 같은 request_id를 써도 각자 적용", async () => {
+      await expect(review("review-users-1", [{ block_id: blk.a, progress_percent: 0 }], OTHER)).rejects.toThrow(NotFoundError);
+      await expect(review("review-users-1", [{ block_id: "blk_missing", progress_percent: 0 }])).rejects.toThrow(NotFoundError);
+
+      const oc = await repo.createCourse(OTHER, { name: "선형대수", exam_date: "2026-12-12" });
+      await repo.savePlanAdditions(OTHER, {
+        chapters: [{ chapter_id: "och", course_id: oc.course_id, name: "Ch.1" }],
+        units: [{ unit_id: "ou1", chapter_id: "och", name: "행렬", display_order: 1 }],
+        tasks: [{ ...task("o-learn"), course_id: oc.course_id, items: [{ item_id: "i-o", task_id: "o-learn", scope_ref: { kind: "UNIT", id: "ou1" }, order: 0 }] }],
+        taskMeta: [{ task_id: "o-learn", estimated_minutes: 60, instruction_text: "x" }],
+      });
+      const { blocks } = await repo.replaceSchedule(OTHER, {
+        now: "2026-12-01T00:00:00Z",
+        blocks: [{ task_id: "o-learn", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 }],
+        holds: [],
+      });
+      const mine = await review("review-users-1", [{ block_id: blk.a, progress_percent: 70 }]);
+      const theirs = await review("review-users-1", [{ block_id: blocks[0]!.block_id, progress_percent: 20 }], OTHER);
+      expect(mine.duplicate).toBe(false);
+      expect(theirs.duplicate).toBe(false);
+      expect(await repo.listProgressRecords(OTHER)).toHaveLength(1);
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(1);
+    });
+
+    it("listReviewMarks는 소유자 범위이고 block_id 있는 기록만 돌려준다", async () => {
+      await review("review-marks-1", [
+        { block_id: blk.a, progress_percent: 0 },
+        { block_id: blk.c, progress_percent: 30 },
+      ]);
+      await repo.submitProgress(OWNER, { request_id: "req-marks-plain", task_id: "t-review", progress_percent: 10 });
+      const marks = await repo.listReviewMarks(OWNER);
+      expect(marks).toHaveLength(2);
+      expect(marks).toEqual(
+        expect.arrayContaining([
+          { block_id: blk.a, progress_percent: 0 },
+          { block_id: blk.c, progress_percent: 30 },
+        ]),
+      );
+      expect(await repo.listReviewMarks(OTHER)).toEqual([]);
+    });
+
+    it("ReviewInput: 빈 items·50개 초과·block_id 중복·다른 키·범위 밖 수행률·짧은 request_id는 거부", async () => {
+      await expect(review("review-bad-01", [])).rejects.toThrow();
+      await expect(review("review-bad-02", Array.from({ length: 51 }, (_, i) => ({ block_id: `b${i}`, progress_percent: 0 })))).rejects.toThrow();
+      await expect(
+        review("review-bad-03", [
+          { block_id: blk.a, progress_percent: 0 },
+          { block_id: blk.a, progress_percent: 10 },
+        ]),
+      ).rejects.toThrow();
+      await expect(repo.submitReview(OWNER, { request_id: "review-bad-04", items: [{ block_id: blk.a, progress_percent: 0, extra: 1 }] } as never, NOW)).rejects.toThrow();
+      await expect(review("review-bad-05", [{ block_id: blk.a, progress_percent: 101 }])).rejects.toThrow();
+      await expect(review("review-bad-06", [{ block_id: blk.a, progress_percent: 10.5 }])).rejects.toThrow();
+      await expect(review("short", [{ block_id: blk.a, progress_percent: 0 }])).rejects.toThrow();
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(0);
     });
   });
 });

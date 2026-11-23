@@ -5,7 +5,9 @@
  * 한 Task가 여러 배정으로 나뉘어도 Task는 한 번만 집계합니다 (§10.2 "하나의 과업이 여러 실행 블록으로 분할").
  */
 import { type Activity, cumulativeCompletion, isCompleted, type PlanData, type Task } from "@swan/contracts";
-import type { AvailabilityWindow, HoldCandidate, HoldReason, ScheduleBlockRecord, TaskPlanMeta } from "@swan/db";
+import type { AvailabilityWindow, HoldCandidate, HoldReason, ReviewMark, ReviewStatus, ScheduleBlockRecord, TaskPlanMeta } from "@swan/db";
+
+export type { ReviewStatus } from "@swan/db";
 
 export interface TaskSummary {
   task_id: string;
@@ -70,23 +72,45 @@ export interface ScheduleViewInput {
   availability: AvailabilityWindow[];
   blocks: ScheduleBlockRecord[];
   holds: HoldCandidate[];
+  /** 배정에 연결된 수행률 기록 (repo.listReviewMarks) — 지난 배정의 review_status 판정용 */
+  marks: ReviewMark[];
 }
 
 export interface ScheduleView {
   now: string;
   windows: AvailabilityWindow[];
-  blocks: (ScheduleBlockRecord & { is_past: boolean; task: TaskSummary })[];
+  /**
+   * review_status(#88): 지난 배정(is_past)이면 그 배정에 연결된 수행률 기록으로 판정, 앞으로의·진행 중 배정은 null.
+   * 화면의 "정리 필요" = UNRECORDED && task.remaining_percent > 0 (완료된 블록은 정리 대상 아님)
+   */
+  blocks: (ScheduleBlockRecord & { is_past: boolean; review_status: ReviewStatus | null; task: TaskSummary })[];
   holds: { task_id: string; reason: HoldReason; computed_at: string; task: TaskSummary }[];
 }
 
-/** S02: 시각별 배정 + 보류 후보. 지난 배정도 기록으로 함께 보여줍니다 (is_past). */
+/**
+ * 지난 배정 하나의 기록 상태 (순수 함수). percents = 그 배정에 연결된 수행률 기록들의 수행률.
+ * 구현 가정(#88): 기록 없음 → UNRECORDED(결과 미확인 — 자동 0% 없음), 양수가 하나라도 있으면 RECORDED(실제 수행 사실 우선),
+ * 모두 0이면 CONFIRMED_ZERO(사용자가 명시적으로 0% 확인)
+ */
+export function reviewStatusOf(percents: number[]): ReviewStatus {
+  if (percents.length === 0) return "UNRECORDED";
+  return percents.some((p) => p > 0) ? "RECORDED" : "CONFIRMED_ZERO";
+}
+
+/** S02: 시각별 배정 + 보류 후보. 지난 배정도 기록으로 함께 보여줍니다 (is_past, review_status). */
 export function buildScheduleView(input: ScheduleViewInput): ScheduleView {
   const summaries = summarizeTasks(input.plan, input.meta);
   const now = new Date(input.now).getTime();
+  const percentsByBlock = new Map<string, number[]>();
+  for (const m of input.marks) percentsByBlock.set(m.block_id, [...(percentsByBlock.get(m.block_id) ?? []), m.progress_percent]);
   const blocks = input.blocks
     .flatMap((b) => {
       const task = summaries.get(b.task_id);
-      return task ? [{ ...b, is_past: new Date(b.end).getTime() <= now, task }] : [];
+      if (!task) return [];
+      const is_past = new Date(b.end).getTime() <= now;
+      // 구현 가정(#88): 정리 대상은 끝난 배정(end ≤ now)만 — 진행 중 구간은 아직 null (§4.7 "예정 시각이 지났는데")
+      const review_status = is_past ? reviewStatusOf(percentsByBlock.get(b.block_id) ?? []) : null;
+      return [{ ...b, is_past, review_status, task }];
     })
     .sort((a, b) => a.start.localeCompare(b.start) || a.split_index - b.split_index);
   const holds = input.holds.flatMap((h) => {

@@ -132,6 +132,7 @@ export const toProgressRecord = (row: P.ProgressRecord): ProgressRecord =>
     request_id: row.request_id,
     task_id: row.task_id,
     session_id: row.session_id,
+    block_id: row.block_id,
     progress_percent: row.progress_percent,
     remaining_before: toNumber(row.remaining_before),
     remaining_after: toNumber(row.remaining_after),
