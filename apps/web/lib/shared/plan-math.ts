@@ -58,3 +58,32 @@ export function completedUnitIds(tasks: Task[]): string[] {
   }
   return [...ids];
 }
+
+/**
+ * 단원별 실제 학습 완료 시각 (#96, 재계획 입력 unitCompletedAt). unit_id → UTC ISO 8601.
+ * completions는 저장소의 listTaskCompletions 결과 (Task를 처음 잔여율 0으로 만든 수행률 기록의 생성 시각).
+ *
+ * - completedUnitIds와 같은 규칙(잔여율 0인 LEARN의 UNIT 범위)만 보므로 키는 항상 completedUnitIds의 부분집합.
+ *   tasks는 실행 중 배정을 빼기 전의 전체 plan.tasks를 넘긴다 (completedUnitIds와 같게).
+ * - 구현 가정(#96): 한 단원을 덮는 LEARN이 여럿이면 가장 이른 완료 시각 — 단원의 완료는 그 학습을 처음 끝낸 때
+ *   (선행조건 충족 시점)이고, 이후 F09로 추가한 LEARN은 보강이라 완료 시각을 옮기지 않음.
+ * - 구현 가정(#96): 잔여율 0인데 완료 기록이 없는 LEARN(정상 경로에서는 없음)은 키를 만들지 않음 — 완료 단원으로는
+ *   남지만(completedUnitIds) now 등으로 시각을 지어내지 않음.
+ * - 구현 가정(#96): 완료 기록을 고치는 기능이 생기면 이 규칙을 다시 봐야 함 (지금 기록은 수정되지 않음).
+ */
+export function unitCompletedAt(tasks: Task[], completions: { task_id: string; completed_at: string }[]): Record<string, string> {
+  const byTask = new Map(completions.map((c) => [c.task_id, c.completed_at]));
+  const out: Record<string, string> = {};
+  for (const t of tasks) {
+    if (t.activity !== "LEARN" || t.remaining_percent !== 0) continue;
+    const at = byTask.get(t.task_id);
+    if (at === undefined) continue;
+    for (const item of t.items) {
+      if (item.scope_ref.kind !== "UNIT") continue;
+      const id = item.scope_ref.id;
+      const prev = out[id];
+      if (prev === undefined || new Date(at).getTime() < new Date(prev).getTime()) out[id] = at;
+    }
+  }
+  return out;
+}

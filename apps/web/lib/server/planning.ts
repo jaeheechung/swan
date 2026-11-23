@@ -37,10 +37,11 @@ import {
   hasReplacementTargets,
   type SourceRemovedCounts,
   splitForReplacement,
+  type TaskPlanMeta,
   type WindowInput,
 } from "@swan/db";
-import { schedule } from "@swan/scheduler";
-import { completedUnitIds, remainingEstimate, subtractIntervals } from "@/lib/shared/plan-math";
+import { type ScheduleInput, schedule } from "@swan/scheduler";
+import { completedUnitIds, remainingEstimate, subtractIntervals, unitCompletedAt } from "@/lib/shared/plan-math";
 import {
   type AddedTask,
   buildOverview,
@@ -83,6 +84,7 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  *
  * - 잔여율 > 0 인 같은 블록을 메모와 함께 다시 배치, 잔여율 0은 제외 (스케줄러가 거름)
  * - 이미 지난 시간은 가용시간이 아님 (스케줄러가 now로 자름)
+ * - 완료 단원과 그 실제 학습 완료 시각(#96, unitCompletedAt)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
  * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
  *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
  *
@@ -92,19 +94,39 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음 (보호 대상은 db의 listLockedBlocks가 정함)
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
+ * TODO(스케줄러 파트): unitCompletedAt은 아직 배치에 쓰지 않음 (#96) — 복습 간격·최근성에 쓸지와 출처
+ *   (구현 가정: 수행률 기록 생성 시각, 세션 종료 시각 아님)를 확정
  */
 export async function replan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
   return repo.runExclusive(ownerId, (r) => replanLocked(r, ownerId, now));
 }
 
-/** 이미 소유자 잠금을 잡은 흐름(runExclusive 안)에서 쓰는 재계획. 다른 쓰기와 같은 트랜잭션으로 묶을 때 사용 */
-export async function replanLocked(r: LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+/** 재계획 입력과, 저장 뒤 화면 응답에 다시 쓰는 조회 결과 */
+export interface ReplanInput {
+  input: ScheduleInput;
+  plan: PlanData;
+  meta: TaskPlanMeta[];
+  availability: AvailabilityWindow[];
+}
+
+/**
+ * 재계획 엔진 입력을 만듦. 조회만 하므로 잠금 없음 (replanLocked는 잠금 안에서 r로 부름 — 같은 트랜잭션이라
+ * 방금 쓴 수행률 기록도 보임).
+ * 운영 경로는 항상 replanLocked를 거침(잠금 트랜잭션 하나에서 읽어 일관된 스냅샷). 일반 Repository를 넘기면 조회가
+ * 따로따로(병렬) 실행돼 같은 스냅샷이 보장되지 않으므로 테스트·조회 확인용으로만 씀.
+ *
+ * - completedUnitIds·unitCompletedAt(#96)은 실행 중 배정을 빼기 전의 전체 plan.tasks로 계산
+ * - unitCompletedAt: 단원 → 실제 학습 완료 시각 (잔여율을 처음 0으로 만든 수행률 기록의 생성 시각).
+ *   계획상 종료 시각(배정 end_at)·now와 구분 — 0%·70% 응답·타이머만 끝낸 학습에는 생기지 않음
+ */
+export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, availability, locked] = await Promise.all([
+  const [plan, meta, availability, locked, completions] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
     r.listLockedBlocks(ownerId, nowIso),
+    r.listTaskCompletions(ownerId),
   ]);
 
   const lockedTaskIds = new Set(locked.map((b) => b.task_id));
@@ -117,19 +139,27 @@ export async function replanLocked(r: LockedRepository, ownerId: string, now: Da
     if (m) estimatedMinutes[t.task_id] = remainingEstimate(m.estimated_minutes, t.remaining_percent);
   }
 
-  const result = schedule({
+  const input: ScheduleInput = {
     now: nowIso,
     courses: plan.courses,
     tasks,
     estimatedMinutes,
     completedUnitIds: completedUnitIds(plan.tasks),
+    unitCompletedAt: unitCompletedAt(plan.tasks, completions),
     windows: subtractIntervals(availability, locked),
-  });
+  };
+  return { input, plan, meta, availability };
+}
 
-  const saved = await r.replaceSchedule(ownerId, { now: nowIso, blocks: result.blocks, holds: result.unplaced });
+/** 이미 소유자 잠금을 잡은 흐름(runExclusive 안)에서 쓰는 재계획. 다른 쓰기와 같은 트랜잭션으로 묶을 때 사용 */
+export async function replanLocked(r: LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+  const { input, plan, meta, availability } = await loadReplanInput(r, ownerId, now);
+  const result = schedule(input);
+
+  const saved = await r.replaceSchedule(ownerId, { now: input.now, blocks: result.blocks, holds: result.unplaced });
   // 같은 트랜잭션이라 방금 쓴 수행률 기록(하루 정리 등)도 보임. 지워진 앞으로의 배정에 붙었던 연결은 SET NULL로 빠짐
   const marks = await r.listReviewMarks(ownerId);
-  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks });
+  return buildScheduleView({ now: input.now, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks });
 }
 
 /** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */

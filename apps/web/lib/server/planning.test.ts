@@ -28,6 +28,7 @@ import {
   getOverview,
   getScheduleView,
   getTaskDetail,
+  loadReplanInput,
   PROBLEM_LIST_REMOVED_WARNING,
   replan,
   requestExtraBlocks,
@@ -1111,6 +1112,89 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       // 완료된 블록은 앞으로 다시 배정되지 않음
       expect(blocksOf(res.schedule, done!.task_id).filter((b) => !b.is_past)).toHaveLength(0);
       expect(await repo.listProgressRecords(OWNER, done!.task_id)).toHaveLength(1);
+    });
+  });
+
+  describe("단원 학습 완료 시각 (F07·F09, #96)", () => {
+    const learnTasks = async () => {
+      const plan = await repo.loadPlanData(OWNER);
+      return plan.tasks.filter((t) => t.activity === "LEARN");
+    };
+    const unitOf = (t: { items: { scope_ref: { kind: string; id: string } }[] }) => t.items.find((i) => i.scope_ref.kind === "UNIT")!.scope_ref.id;
+    const expectSubset = (input: { unitCompletedAt?: Record<string, string>; completedUnitIds: string[] }) => {
+      for (const k of Object.keys(input.unitCompletedAt ?? {})) expect(input.completedUnitIds).toContain(k);
+    };
+
+    it("다른 시각에 완료한 두 중단원을 재계획 입력에서 구분한다", async () => {
+      const [a, b] = await learnTasks();
+      const ra = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-a01", task_id: a!.task_id, progress_percent: 100 }, at("08:00"));
+      const rb = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-b01", task_id: b!.task_id, progress_percent: 100 }, at("08:30"));
+      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
+      expect(input.unitCompletedAt).toEqual({ [unitOf(a!)]: ra.record.created_at, [unitOf(b!)]: rb.record.created_at });
+      expect(new Date(ra.record.created_at).getTime()).toBeLessThanOrEqual(new Date(rb.record.created_at).getTime());
+      expectSubset(input);
+    });
+
+    it("처음 블록을 70% 수행하고 종료·타이머만 끝낸 학습에는 완료 시각이 생기지 않는다", async () => {
+      const [a, b] = await learnTasks();
+      await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-p70", task_id: a!.task_id, progress_percent: 70 }, at("08:00"));
+      const s = await repo.startSession(OWNER, { task_id: b!.task_id, at: at("08:10").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("08:50").toISOString());
+      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
+      expect(input.unitCompletedAt).toEqual({});
+      expect(input.completedUnitIds).toEqual([]);
+    });
+
+    it("같은 응답 재전송·나중 재계획 뒤 다시 조회해도 원래 완료 시각이 보존되고, 재계획 now로 바뀌지 않는다", async () => {
+      const [a] = await learnTasks();
+      const sub = { request_id: "req-unit-keep", task_id: a!.task_id, progress_percent: 100 };
+      const first = await submitProgressAndReplan(repo, OWNER, sub, at("08:00"));
+      const before = (await loadReplanInput(repo, OWNER, at("09:00"))).input.unitCompletedAt;
+      expect((await submitProgressAndReplan(repo, OWNER, sub, at("12:00"))).duplicate).toBe(true);
+      const later = at("09:00", "05");
+      await replan(repo, OWNER, later);
+      const { input } = await loadReplanInput(repo, OWNER, later);
+      expect(input.unitCompletedAt).toEqual(before);
+      expect(input.unitCompletedAt![unitOf(a!)]).toBe(first.record.created_at);
+      expect(input.unitCompletedAt![unitOf(a!)]).not.toBe(later.toISOString());
+    });
+
+    it("계획상 종료 시각과 실제 완료 시각을 구분 — 하루 정리로 늦게 100% 응답하면 응답 기록 시각, 재전송·재계획 뒤에도 그대로", async () => {
+      const NOW = at("11:30");
+      const first = initial.blocks[0]!; // 12-01 09:00~10:00 학습
+      const learn = (await learnTasks()).find((t) => t.task_id === first.task_id)!;
+      const req = { request_id: "review-unit-001", items: [{ block_id: first.block_id, progress_percent: 100 }] };
+      const res = await submitDailyReview(repo, OWNER, req, NOW);
+      const record = res.items[0]!.record;
+      const { input } = await loadReplanInput(repo, OWNER, NOW);
+      const completedAt = input.unitCompletedAt![unitOf(learn)];
+      expect(completedAt).toBe(record.created_at);
+      expect(completedAt).not.toBe(first.end);
+      expect(completedAt).not.toBe(NOW.toISOString());
+
+      const later = at("09:00", "03");
+      await replan(repo, OWNER, later);
+      expect((await submitDailyReview(repo, OWNER, req, later)).duplicate).toBe(true);
+      expect((await loadReplanInput(repo, OWNER, later)).input.unitCompletedAt).toEqual(input.unitCompletedAt);
+    });
+
+    it("복습(REVIEW)을 100% 수행해도 그 단원의 학습 완료 시각은 생기지 않는다", async () => {
+      const plan = await repo.loadPlanData(OWNER);
+      const rv = plan.tasks.find((t) => t.activity === "REVIEW")!;
+      await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-rev1", task_id: rv.task_id, progress_percent: 100 }, at("08:00"));
+      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
+      expect(input.unitCompletedAt).toEqual({});
+    });
+
+    it("다른 Task가 실행 중이어도 완료한 단원의 시각은 유지 (전체 plan.tasks 기준, completedUnitIds의 부분집합)", async () => {
+      const [a] = await learnTasks();
+      const done = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-run1", task_id: a!.task_id, progress_percent: 100 }, at("08:00"));
+      const running = done.schedule.blocks.find((b) => !b.is_past && b.task_id !== a!.task_id)!;
+      await repo.startSession(OWNER, { task_id: running.task_id, block_id: running.block_id, at: running.start });
+      const { input } = await loadReplanInput(repo, OWNER, new Date(new Date(running.start).getTime() + 5 * 60000));
+      expect(input.tasks.some((t) => t.task_id === running.task_id)).toBe(false);
+      expect(input.unitCompletedAt).toEqual({ [unitOf(a!)]: done.record.created_at });
+      expectSubset(input);
     });
   });
 

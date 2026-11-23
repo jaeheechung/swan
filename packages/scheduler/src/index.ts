@@ -43,6 +43,16 @@ export interface ScheduleInput {
   estimatedMinutes: Record<string, number>;
   /** 실제 학습 완료가 확인된 unit_id (선행학습 판단용) */
   completedUnitIds: string[];
+  /**
+   * unit_id → 실제 학습 완료 시각(UTC ISO 8601, #96). completedUnitIds의 부분집합 (완료 기록이 없으면 키 없음).
+   * - 계획상 종료 시각(ScheduleBlock.end·배정 end_at)과 다름: 수행률 응답으로 잔여율이 처음 0이 된 기록의 생성 시각.
+   *   하루 정리로 늦게 응답하면 그 응답 시각이 됨.
+   * - 서버/DB 시계 기준이라 now보다 늦을 수 있음 — completed_at <= now를 가정하지 않는다.
+   * - 한 단원을 덮는 LEARN이 여럿이면 가장 이른 완료 시각 (처음 학습을 끝낸 시점, 이후 F09 추가 학습은 보강).
+   * TODO(스케줄러 파트): 아직 배치에 쓰지 않음. 복습 간격·최근성 판단에 쓸지, 가장 늦은 완료 시각이 더 맞는지,
+   *   출처(수행률 기록 생성 시각 vs 세션 종료 시각)를 백엔드와 확정.
+   */
+  unitCompletedAt?: Record<string, string>;
   windows: AvailabilityWindow[];
 }
 

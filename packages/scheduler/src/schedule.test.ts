@@ -46,4 +46,20 @@ describe("baseline scheduler", () => {
     });
     expect(r.unplaced).toEqual([{ task_id: "learn1", reason: "NO_CAPACITY" }]);
   });
+
+  it("unitCompletedAt을 줘도 배치 결과는 같다 (#96, 아직 배치에 쓰지 않음)", () => {
+    const base = {
+      now: "2026-12-01T00:00:00Z",
+      courses: [course],
+      tasks: [recall, { ...learn, remaining_percent: 0 }],
+      estimatedMinutes: { recall1: 30 },
+      completedUnitIds: ["u1"],
+      windows: [{ start: "2026-12-01T09:00:00Z", end: "2026-12-01T13:00:00Z" }],
+    };
+    const without = schedule(base);
+    // now보다 늦은 완료 시각도 그대로 받는다 (서버 시계 기준)
+    const withTimes = schedule({ ...base, unitCompletedAt: { u1: "2026-12-02T00:00:00.000Z" } });
+    expect(withTimes).toEqual(without);
+    expect(without.blocks.map((b) => b.task_id)).toEqual(["recall1"]);
+  });
 });

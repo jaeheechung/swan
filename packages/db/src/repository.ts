@@ -43,6 +43,7 @@ import {
 import { Prisma } from "./generated/prisma/client";
 import {
   fromIsoDate,
+  iso,
   taskInclude,
   toAvailabilityWindow,
   toChapter,
@@ -76,6 +77,7 @@ import {
   ResumeNoteUpdate,
   ReviewInput,
   type ScheduleBlockRecord,
+  TaskCompletion,
   TaskPlanMeta,
   type TimerEventType,
 } from "./types";
@@ -1097,6 +1099,27 @@ function buildRepository(db: Db, scope: Scope) {
         orderBy: [{ created_at: "asc" }, { remaining_before: "desc" }, { remaining_after: "desc" }],
       });
       return rows.map(toProgressRecord);
+    },
+
+    /**
+     * Task별 실제 학습 완료 시각 (#96). 소유자 범위, 조회만 (잠금 없음, 잠금 안에서는 r로 부르면 같은 트랜잭션).
+     * 잔여율을 처음 0으로 만든 기록(remaining_before > 0, remaining_after = 0)만 — Task당 하나, 완료 시각 순.
+     * 구현 가정(#96): 완료 시각 = 그 기록의 created_at (수행률 기록 생성 시각, 서버/DB 시계 — 엔진 입력 now와 무관하며
+     *   테스트처럼 now를 고정하면 now보다 늦을 수 있음). 세션 ended_at·배정 end_at(계획상 종료)·서비스 now는 쓰지 않음.
+     *   0%·70% 응답, 타이머만 끝낸 세션(기록 없음)은 잔여율이 0이 아니므로 완료 시각이 없음.
+     * 구현 가정(#96): 이미 0인 Task에 다시 0이 되는 기록은 생기지 않지만(100% 거부), 혹시 여럿이면 가장 이른 기록을 씀.
+     */
+    async listTaskCompletions(ownerId: string): Promise<TaskCompletion[]> {
+      const rows = await c.progressRecord.findMany({
+        where: { task: courseWhere(ownerId), remaining_after: 0, remaining_before: { gt: 0 } },
+        orderBy: [{ created_at: "asc" }, { record_id: "asc" }],
+        select: { task_id: true, record_id: true, created_at: true },
+      });
+      const first = new Map<string, TaskCompletion>();
+      for (const r of rows) {
+        if (!first.has(r.task_id)) first.set(r.task_id, TaskCompletion.parse({ task_id: r.task_id, record_id: r.record_id, completed_at: iso(r.created_at) }));
+      }
+      return [...first.values()];
     },
   };
 }
