@@ -1,6 +1,6 @@
 import type { PlanData, Task } from "@swan/contracts";
 import { describe, expect, it } from "vitest";
-import { buildOverview, buildScheduleView, describeAddedTasks, reviewStatusOf, scopeLabels, summarizeTasks } from "./views";
+import { buildOverview, buildScheduleView, countTasks, createUnitResolver, describeAddedTasks, type OverviewCourse, reviewStatusOf, scopeLabels, summarizeTasks } from "./views";
 
 const task = (id: string, extra: Partial<Task> = {}): Task => ({
   task_id: id,
@@ -158,5 +158,167 @@ describe("화면 조회 모델", () => {
       running: null,
       future: null,
     });
+  });
+});
+
+describe("S03 과목 → 대단원 → 중단원 → 활동 묶음 (F12, #104)", () => {
+  // ch1{u1(1), u2(2)}, ch2{u3(1)}, 빈 ch3 / 다른 과목 c2의 ch9{u9}
+  // 입력 순서를 일부러 섞어 display_order·대단원 순 정렬을 확인
+  const qItem = (taskId: string, qid: string, order: number) => ({ item_id: `i-${taskId}-${qid}`, task_id: taskId, scope_ref: { kind: "QUESTION" as const, id: qid }, order });
+  const uItem = (taskId: string, uid: string, order: number) => ({ item_id: `i-${taskId}-${uid}`, task_id: taskId, scope_ref: { kind: "UNIT" as const, id: uid }, order });
+  const grouped: PlanData = {
+    courses: [
+      { course_id: "c1", name: "금융공학", exam_date: "2026-12-10", priority_level: "HIGH" },
+      { course_id: "c2", name: "회계", exam_date: "2026-12-12", priority_level: "NORMAL" },
+    ],
+    chapters: [
+      { chapter_id: "ch1", course_id: "c1", name: "Ch.3 파생상품" },
+      { chapter_id: "ch2", course_id: "c1", name: "Ch.4 채권" },
+      { chapter_id: "ch3", course_id: "c1", name: "Ch.5 빈 대단원" },
+      { chapter_id: "ch9", course_id: "c2", name: "회계 1장" },
+    ],
+    units: [
+      { unit_id: "u3", chapter_id: "ch2", name: "듀레이션", display_order: 1 },
+      { unit_id: "u2", chapter_id: "ch1", name: "블랙숄즈", display_order: 2 },
+      { unit_id: "u1", chapter_id: "ch1", name: "바이노미얼 모델", display_order: 1 },
+      { unit_id: "u9", chapter_id: "ch9", name: "재무상태표", display_order: 1 },
+    ],
+    problemSets: [{ problem_set_id: "ps1", course_id: "c1", label: "2025년 기출", question_range_raw: "3-9" }],
+    questions: [
+      { question_id: "q3", problem_set_id: "ps1", label: "3", unit_ids: ["u1"] },
+      { question_id: "q5", problem_set_id: "ps1", label: "5", unit_ids: ["u2", "u1"] },
+      { question_id: "q9", problem_set_id: "ps1", label: "9", unit_ids: ["u3", "u1"] },
+    ],
+    tasks: [
+      task("learn-u1", { items: [uItem("learn-u1", "u1", 0)] }),
+      task("recall-u1", { activity: "RECALL", items: [qItem("recall-u1", "q3", 0)] }),
+      task("learn-u2", { remaining_percent: 40, resume_note: "블랙숄즈 d2 유도까지", items: [uItem("learn-u2", "u2", 0)] }),
+      // 여러 중단원에 걸침: u2가 먼저 나오지만 대표는 u1 (대단원 순 → display_order), ch2의 u3까지
+      task("multi", { activity: "RECALL", items: [uItem("multi", "u2", 0), qItem("multi", "q9", 1), qItem("multi", "q5", 2)] }),
+      task("review-u3", { activity: "REVIEW", items: [uItem("review-u3", "u3", 0)] }),
+      // 중단원을 찾을 수 없음 (없는 단원 / 다른 과목 단원 / 선행 조건만 있음)
+      task("orphan", { activity: "REVIEW", items: [uItem("orphan", "u-gone", 0)] }),
+      task("cross", { items: [uItem("cross", "u9", 0)], required_unit_ids: ["u1"] }),
+      task("acc", { course_id: "c2", items: [uItem("acc", "u9", 0)] }),
+    ],
+  };
+  const gMeta = grouped.tasks.map((t) => ({ task_id: t.task_id, estimated_minutes: 60, instruction_text: `지침 ${t.task_id}`, rationale: null }));
+  const build = () =>
+    buildOverview({
+      now: NOW,
+      plan: grouped,
+      meta: gMeta,
+      blocks: [
+        blk("b0", "recall-u1", "08:00", "09:00"),
+        blk("b1", "recall-u1", "11:00", "12:00", 1),
+        blk("b2", "recall-u1", "12:00", "12:30", 2),
+      ],
+      holds: [{ task_id: "learn-u2", reason: "NO_CAPACITY", computed_at: NOW }],
+      activeSeconds: { "learn-u2": 1200 },
+    });
+  const c1 = () => build().courses[0]!;
+  const unit = (course: OverviewCourse, id: string) => course.chapters.flatMap((c) => c.units).find((u) => u.unit_id === id)!;
+  const unitTasks = (course: OverviewCourse, id: string) => unit(course, id).activities.flatMap((a) => a.tasks);
+  const allPlaced = (course: OverviewCourse) => [...course.chapters.flatMap((c) => c.units.flatMap((u) => u.activities.flatMap((a) => a.tasks))), ...course.unassigned];
+
+  it("S03 F12: 한 중단원의 학습과 인출이 같은 중단원 아래에 보인다 — 과목 → 대단원 → 중단원 → 활동", () => {
+    const course = c1();
+    expect(course.chapters.map((c) => c.chapter_id)).toEqual(["ch1", "ch2", "ch3"]);
+    expect(course.chapters[0]!.units.map((u) => u.unit_id)).toEqual(["u1", "u2"]);
+    const u1 = unit(course, "u1");
+    expect(u1).toMatchObject({ name: "바이노미얼 모델", display_order: 1 });
+    expect(u1.activities.map((a) => a.activity)).toEqual(["LEARN", "RECALL", "REVIEW"]);
+    expect(u1.activities[0]!.tasks.map((t) => t.task_id)).toEqual(["learn-u1"]);
+    expect(u1.activities[1]!.tasks.map((t) => t.task_id)).toEqual(["recall-u1", "multi"]);
+    expect(u1.activities[2]!.tasks).toEqual([]);
+  });
+
+  it("하나의 과업이 여러 실행 블록으로 분할 — 중단원·대단원·과목 집계에서 한 번만 집계된다", () => {
+    const course = c1();
+    const recall = unitTasks(course, "u1").filter((t) => t.task_id === "recall-u1");
+    expect(recall).toHaveLength(1);
+    expect(recall[0]).toMatchObject({ future_block_count: 2, next_block_start: "2026-12-01T11:00:00.000Z" });
+    expect(unit(course, "u1").counts.tasks).toBe(3);
+    expect(course.chapters[0]!.counts.tasks).toBe(4);
+    expect(course.counts.tasks).toBe(7);
+    expect(allPlaced(course).filter((t) => t.task_id === "recall-u1")).toHaveLength(1);
+  });
+
+  it("여러 중단원에 걸친 과업은 대표 중단원(첫 중단원)에만 놓이고, unit_ids에 걸친 중단원 전체가 담긴다", () => {
+    const course = c1();
+    const placed = allPlaced(course).filter((t) => t.task_id === "multi");
+    expect(placed).toHaveLength(1);
+    expect(placed[0]!.unit_ids).toEqual(["u1", "u2", "u3"]);
+    expect(unitTasks(course, "u1").map((t) => t.task_id)).toContain("multi");
+    expect(unitTasks(course, "u2").map((t) => t.task_id)).not.toContain("multi");
+    expect(unitTasks(course, "u3").map((t) => t.task_id)).not.toContain("multi");
+  });
+
+  it("미완료 과업을 보류 — 중단원 아래에서도 잔여율·메모·보류 사유가 기존처럼 보인다", () => {
+    const t = unitTasks(c1(), "u2").find((x) => x.task_id === "learn-u2")!;
+    expect(t).toMatchObject({
+      remaining_percent: 40,
+      completion_percent: 60,
+      resume_note: "블랙숄즈 d2 유도까지",
+      hold: { reason: "NO_CAPACITY" },
+      is_partially_done: true,
+      is_completed: false,
+      active_seconds: 1200,
+      scope_labels: ["블랙숄즈"],
+    });
+    expect(unit(c1(), "u2").counts).toEqual({ tasks: 1, completed: 0, partially_done: 1, on_hold: 1 });
+  });
+
+  it("중단원을 찾을 수 없는 과업(없는 단원·다른 과목 단원·선행 조건만)은 unassigned에 남고 과목 집계에 포함된다", () => {
+    const course = c1();
+    expect(course.unassigned.map((t) => [t.task_id, t.unit_ids])).toEqual([
+      ["cross", []],
+      ["orphan", []],
+    ]);
+    expect(course.counts.tasks).toBe(7);
+    const c2 = build().courses[1]!;
+    expect(c2.chapters.map((c) => c.chapter_id)).toEqual(["ch9"]);
+    expect(unitTasks(c2, "u9").map((t) => t.task_id)).toEqual(["acc"]);
+    expect(c2.unassigned).toEqual([]);
+  });
+
+  it("과업 없는 대단원·중단원도 빈 목록과 0 집계로 포함된다", () => {
+    const ch3 = c1().chapters[2]!;
+    expect(ch3).toMatchObject({ chapter_id: "ch3", name: "Ch.5 빈 대단원", units: [], counts: { tasks: 0, completed: 0, partially_done: 0, on_hold: 0 } });
+    const u3 = unit(c1(), "u3");
+    expect(u3.activities.map((a) => a.tasks.map((t) => t.task_id))).toEqual([[], [], ["review-u3"]]);
+  });
+
+  it("집계는 더해진다 — 중단원 합 = 대단원, 대단원 합 + unassigned = 과목, 모든 과업이 정확히 한 번 놓임", () => {
+    const sum = (xs: { tasks: number; completed: number; partially_done: number; on_hold: number }[]) =>
+      xs.reduce((a, b) => ({ tasks: a.tasks + b.tasks, completed: a.completed + b.completed, partially_done: a.partially_done + b.partially_done, on_hold: a.on_hold + b.on_hold }), countTasks([]));
+    for (const course of build().courses) {
+      for (const ch of course.chapters) expect(ch.counts).toEqual(sum(ch.units.map((u) => u.counts)));
+      expect(course.counts).toEqual(sum([...course.chapters.map((c) => c.counts), countTasks(course.unassigned)]));
+      const ids = allPlaced(course).map((t) => t.task_id).sort();
+      expect(ids).toEqual(grouped.tasks.filter((t) => t.course_id === course.course_id).map((t) => t.task_id).sort());
+      // 기존 과목 → 활동 묶음은 그대로
+      expect(course.activities.flatMap((a) => a.tasks.map((t) => t.task_id)).sort()).toEqual(ids);
+    }
+  });
+
+  it("createUnitResolver: UNIT ∪ 문항 unit_ids, 중복 제거, 대단원 순 → display_order → 입력 순, 다른 과목·없는 단원은 버림", () => {
+    const resolve = createUnitResolver(grouped);
+    const byId = (id: string) => grouped.tasks.find((t) => t.task_id === id)!;
+    expect(resolve(byId("multi"))).toEqual(["u1", "u2", "u3"]);
+    expect(resolve(byId("recall-u1"))).toEqual(["u1"]);
+    expect(resolve(byId("cross"))).toEqual([]);
+    expect(resolve(byId("orphan"))).toEqual([]);
+    expect(resolve(byId("acc"))).toEqual(["u9"]);
+    // display_order가 같으면 입력 순
+    const tie = createUnitResolver({
+      chapters: [{ chapter_id: "ch1", course_id: "c1", name: "A" }],
+      units: [
+        { unit_id: "b", chapter_id: "ch1", name: "B", display_order: 1 },
+        { unit_id: "a", chapter_id: "ch1", name: "A", display_order: 1 },
+      ],
+      questions: [],
+    });
+    expect(tie(task("t", { items: [uItem("t", "a", 0), uItem("t", "b", 1), uItem("t", "a", 2)] }))).toEqual(["b", "a"]);
   });
 });
