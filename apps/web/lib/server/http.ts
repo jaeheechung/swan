@@ -8,12 +8,15 @@ import { InvalidProgressError } from "@swan/contracts";
 import {
   ConflictError,
   CourseNotDeletableError,
+  ExtraRequestInProgressError,
   InvalidTimerTransitionError,
   NotFoundError,
   PlanValidationError,
+  RequestIdReusedError,
   SourceNotReplaceableError,
 } from "@swan/db";
 import { z } from "zod";
+import { ExtraRequestLimitError } from "./planning";
 
 export class BadRequestError extends Error {}
 
@@ -44,10 +47,13 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof NotFoundError) return fail(404, "NOT_FOUND", e.message);
   // ConflictError보다 먼저: 잠금 대기 초과(CONFLICT, 다시 시도)와 영구 거부를 화면이 구분하도록 code를 따로 씀
   if (e instanceof CourseNotDeletableError || e instanceof SourceNotReplaceableError) return fail(409, e.code, e.message);
+  // 추가 요청(#82): 처리 중(같은 ID로 잠시 뒤 다시) / ID 재사용(새 ID로)을 code로 구분
+  if (e instanceof ExtraRequestInProgressError || e instanceof RequestIdReusedError) return fail(409, e.code, e.message);
   if (e instanceof ConflictError) return fail(409, "CONFLICT", e.message);
   if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
   if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);
   if (e instanceof AgentOutputError) return fail(422, "AGENT_OUTPUT", "에이전트 출력 검증에 실패했습니다", e.issues);
+  if (e instanceof ExtraRequestLimitError) return fail(422, "EXTRA_LIMIT", e.message, [{ count: e.count, max: e.max }]);
   console.error("[api] 처리하지 못한 에러", e);
   return fail(500, "INTERNAL", "서버 오류가 발생했습니다");
 }

@@ -45,12 +45,13 @@ enum ScopeKind {
 
 // 구현 가정: 로그인 없이 임시 데모 사용자 한 명으로 구분 (Google 로그인 여부는 팀 결정 대기)
 model AppUser {
-  user_id      String               @id
-  display_name String
-  created_at   DateTime             @default(now()) @db.Timestamptz(3)
-  courses      Course[]
-  windows      AvailabilityWindow[]
-  blocks       ScheduleBlock[]
+  user_id        String               @id
+  display_name   String
+  created_at     DateTime             @default(now()) @db.Timestamptz(3)
+  courses        Course[]
+  windows        AvailabilityWindow[]
+  blocks         ScheduleBlock[]
+  extra_requests ExtraRequest[]
 
   @@map("app_user")
 }
@@ -366,4 +367,41 @@ model ProgressRecord {
 
   @@index([task_id, created_at])
   @@map("progress_record")
+}
+
+enum ExtraRequestStatus {
+  /// 접수됨: 에이전트 호출~저장 진행 중 (claimed_at부터 임대 시간 동안 이 시도가 독점)
+  PENDING
+  /// 새 블록 저장 + 재계획까지 커밋됨 (빈 결과 포함). 같은 request_id 재전송은 이 결과를 돌려줌
+  COMPLETED
+  /// 아무것도 저장되지 않음. 같은 request_id 재전송은 다시 시도(attempt + 1)
+  FAILED
+}
+
+/// 구현 가정: 추가 블록 요청(F09) 원문과 결과 (§8.8 "추가 블록 요청" 참고안). 공통 스키마 아님.
+/// 같은 사용자의 같은 request_id는 한 번만 블록을 만듦 (재전송 시 LLM 재호출 없음, #82)
+/// CHECK 제약(attempt ≥ 1, COMPLETED ⇔ completed_at)은 마이그레이션 20261125000000_extra_request에 수동 작성
+model ExtraRequest {
+  owner_id     String
+  /// 클라이언트가 만든 요청 ID. 사용자마다 따로 (다른 사용자와 같아도 무관 — progress_record와 다름)
+  request_id   String
+  /// 요청 원문 (trim, 1~2,000자)
+  text         String
+  /// 요청 때 지정한 과목 (기록·재전송 비교용. FK 없음 — 기록 보존)
+  course_id    String?
+  status       ExtraRequestStatus @default(PENDING)
+  /// 시도 번호. FAILED·임대 만료 후 다시 접수할 때 +1 → 늦게 끝난 옛 시도가 덮어쓰지 못하게 함
+  attempt      Int                @default(1)
+  /// 이번 요청으로 만든 Task ID (순서 보존). COMPLETED일 때만 의미
+  task_ids     String[]           @default([])
+  /// 마지막 실패 코드 (진단용: AGENT_OUTPUT·EXTRA_LIMIT·PLAN_VALIDATION·CONFLICT·NOT_FOUND·INTERNAL …)
+  error_code   String?
+  claimed_at   DateTime           @db.Timestamptz(3)
+  completed_at DateTime?          @db.Timestamptz(3)
+  created_at   DateTime           @default(now()) @db.Timestamptz(3)
+
+  owner AppUser @relation(fields: [owner_id], references: [user_id], onDelete: Cascade)
+
+  @@id([owner_id, request_id])
+  @@map("extra_request")
 }

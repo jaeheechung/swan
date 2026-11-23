@@ -1,6 +1,6 @@
 import type { PlanData, Task } from "@swan/contracts";
 import { describe, expect, it } from "vitest";
-import { buildOverview, buildScheduleView, scopeLabels } from "./views";
+import { buildOverview, buildScheduleView, describeAddedTasks, scopeLabels, summarizeTasks } from "./views";
 
 const task = (id: string, extra: Partial<Task> = {}): Task => ({
   task_id: id,
@@ -89,5 +89,28 @@ describe("화면 조회 모델", () => {
     const recall = course.activities[1]!.tasks;
     expect(recall).toHaveLength(1);
     expect(recall[0]).toMatchObject({ future_block_count: 2, next_block_start: "2026-12-01T11:00:00.000Z", is_partially_done: false });
+  });
+
+  it("describeAddedTasks: 배정·보류 후보·둘 다 아님을 구분하고 task_ids 순서를 지킨다, 사라진 ID는 건너뛴다", () => {
+    const v = buildScheduleView({
+      now: NOW,
+      plan,
+      meta,
+      availability: [],
+      blocks: [blk("b2", "split", "11:00", "12:00", 1), blk("b1", "split", "09:00", "10:00", 0)],
+      holds: [{ task_id: "partial-hold", reason: "PREREQUISITE", computed_at: NOW }],
+    });
+    const added = describeAddedTasks(["partial-hold", "gone", "done", "split"], v, summarizeTasks(plan, meta));
+    expect(added.map((a) => [a.task.task_id, a.placement, a.hold_reason])).toEqual([
+      ["partial-hold", "HELD", "PREREQUISITE"],
+      ["done", "NONE", null],
+      ["split", "SCHEDULED", null],
+    ]);
+    expect(added[0]!.blocks).toEqual([]);
+    expect(added[2]!.blocks).toEqual([
+      { block_id: "b1", start: "2026-12-01T09:00:00.000Z", end: "2026-12-01T10:00:00.000Z", is_past: true },
+      { block_id: "b2", start: "2026-12-01T11:00:00.000Z", end: "2026-12-01T12:00:00.000Z", is_past: false },
+    ]);
+    expect(added[2]!.task).toMatchObject({ instruction_text: "지침 split", activity: "RECALL" });
   });
 });

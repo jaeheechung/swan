@@ -58,3 +58,17 @@ export class SourceNotReplaceableError extends ConflictError {
     );
   }
 }
+/** 같은 request_id 추가 요청이 아직 처리 중 (409 REQUEST_IN_PROGRESS) — 잠시 뒤 같은 ID로 다시 보내면 결과를 받음 (#82) */
+export class ExtraRequestInProgressError extends ConflictError {
+  readonly code = "REQUEST_IN_PROGRESS" as const;
+  constructor() {
+    super("같은 요청을 아직 처리하는 중입니다. 잠시 후 같은 요청 ID로 다시 보내면 결과를 받습니다");
+  }
+}
+/** 같은 request_id로 다른 내용(text·course_id)이 옴 (409 REQUEST_ID_REUSED) — 새 요청 ID로 보내야 함 (#82) */
+export class RequestIdReusedError extends ConflictError {
+  readonly code = "REQUEST_ID_REUSED" as const;
+  constructor() {
+    super("같은 요청 ID로 다른 내용이 왔습니다. 새 요청이면 새 요청 ID를 쓰세요");
+  }
+}
