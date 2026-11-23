@@ -90,7 +90,7 @@ grep -rn "구현 가정" apps packages     # 명세 §11 미정값을 임시로 
 | **프론트** | `apps/web/app/**`, `apps/web/lib/client` | 최종 디자인, 하루 정리 UX(미기록과 미수행 구별), F09·F11 화면 |
 
 규칙은 [AGENTS.md](../AGENTS.md) §1, 협업 방법은 [CONTRIBUTING.md](../CONTRIBUTING.md)에 있습니다. 특히:
-- `main`에 직접 push하지 않고 브랜치 → PR → 리뷰 1명 → Squash merge
+- `main`에 직접 push하지 않고 브랜치 → PR → 리뷰 1명 → 머지
 - `packages/contracts`를 바꾸는 PR은 제목에 `[contract]`, 4개 파트 합의 필요
 - PR 전에 `pnpm check`
 
@@ -107,4 +107,4 @@ grep -rn "구현 가정" apps packages     # 명세 §11 미정값을 임시로 
 ## 7. 팀 결정이 필요한 것
 1. **서비스 LLM 선택** — 제안은 Claude API + 구조화 출력. LLM 파트가 바로 시작하려면 먼저 필요
 2. **로그인·Google Calendar** — "Google 로그인 = 캘린더 연동"으로 묶을지, MVP 초반엔 지금처럼 가용시간 수동 입력으로 갈지. 백엔드·프론트 모두 영향
-3. **GitHub 저장소 설정** — merge 설정, CODEOWNERS, F01~F12 이슈 생성 (CONTRIBUTING.md "GitHub 저장소 설정")
+3. **GitHub 저장소 설정** — 팀원 초대, CODEOWNERS, F01~F12 이슈 생성 (CONTRIBUTING.md "GitHub 저장소 설정")

@@ -22,15 +22,14 @@ gh pr create --fill                    # 5. PR 생성 (또는 GitHub 웹에서)
 `<type>(<scope>): <내용>` — type: `feat` `fix` `refactor` `test` `docs` `chore` / scope: `web` `contracts` `agent` `scheduler` `db` `ci`
 
 ## PR 규칙
-- 리뷰어 최소 1명 승인 + CI 통과 후 **Squash and merge**.
+- 리뷰어 최소 1명 승인 + CI 통과 후 머지. merge 방식(squash·merge commit·rebase)은 자유입니다.
 - `packages/contracts`(회의에서 확정한 공통 스키마)를 바꾸는 PR은 제목에 `[contract]`. 사전 공유 없이 바로 PR을 올려도 되지만, 머지 전 반드시 사람이 리뷰하여 변경 사유·영향 범위를 확인합니다. 기존 필드의 의미·필수성 변경은 4개 파트 합의가 있어야 승인합니다.
 - AI 에이전트가 만든 PR도 사람이 diff를 읽고 승인합니다. 에이전트가 만든 코드라고 리뷰를 생략하지 않습니다.
 
 ## GitHub 저장소 설정 (팀장 1회)
-1. Settings → General → Pull Requests → **Allow squash merging**만 켜고, *Automatically delete head branches* 켜기
-2. Settings → Collaborators → 팀원 초대 (Write 권한)
-3. `.github/CODEOWNERS`에 팀원 아이디 채우기
-4. 라벨·마일스톤·프로젝트 보드 만들기 (아래 "이슈 관리" 참고)
+1. Settings → Collaborators → 팀원 초대 (Write 권한)
+2. `.github/CODEOWNERS`에 팀원 아이디 채우기
+3. 라벨·마일스톤·프로젝트 보드 만들기 (아래 "이슈 관리" 참고)
 
 > 브랜치 보호는 쓰지 않습니다. 비공개 무료 저장소라 GitHub가 막고 있고(Pro 필요), 마감까지 속도를 우선해 팀 약속으로 운영하기로 했습니다(#25).
 
