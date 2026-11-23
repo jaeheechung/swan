@@ -24,10 +24,19 @@ import {
   StudyUnit,
   Task,
   validatePlanData,
+  type ValidationIssue,
 } from "@swan/contracts";
 import { z } from "zod";
 import type { Db } from "./client";
-import { ConflictError, CourseNotDeletableError, NotFoundError, PlanValidationError, RepositoryError } from "./errors";
+import {
+  ConflictError,
+  type CourseActivityCounts,
+  CourseNotDeletableError,
+  NotFoundError,
+  PlanValidationError,
+  RepositoryError,
+  SourceNotReplaceableError,
+} from "./errors";
 import { Prisma } from "./generated/prisma/client";
 import {
   fromIsoDate,
@@ -93,6 +102,24 @@ export const PlanAdditions = z.object({
 });
 export type PlanAdditions = z.input<typeof PlanAdditions>;
 
+/**
+ * 과목+종류 단위 해석 결과 교체 입력 (F02·F03, #83). 원문은 받지 않음 — 서비스가 LLM 전에 saveExternalSource로 따로 저장.
+ * 구현 가정: 교체 단위는 "과목 + 종류" — 실라버스·짭라버스는 같은 단위(학습범위), 문제 목록은 따로 (Chapter·ProblemSet에 source_id 없음)
+ */
+export const SourceReplacement = z.discriminatedUnion("kind", [
+  z.object({
+    kind: ExternalSourceKind.extract(["SYLLABUS", "PSEUDO_SYLLABUS"]),
+    chapters: z.array(Chapter),
+    units: z.array(StudyUnit),
+  }),
+  z.object({
+    kind: ExternalSourceKind.extract(["RECALL_PROBLEM_LIST"]),
+    problemSets: z.array(ProblemSet),
+    questions: z.array(QuestionItem),
+  }),
+]);
+export type SourceReplacement = z.input<typeof SourceReplacement>;
+
 const WindowInput = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
@@ -118,11 +145,153 @@ export interface CourseUpdateResult {
   course: Course;
 }
 
+/** 과목의 실행 기록·블록 수 (조회) */
+export type CourseActivity = CourseActivityCounts;
+
+/** 교체로 지운(지울) 해석 결과 행 수 */
+export interface SourceRemovedCounts {
+  chapters: number;
+  units: number;
+  problem_sets: number;
+  questions: number;
+}
+
+export interface SourceReplaceResult {
+  /** 지운 행 수 (교체 전 그 과목 데이터). kept_existing이면 모두 0 */
+  removed: SourceRemovedCounts;
+  /** 해석 결과가 비어 있어 기존 데이터를 지우지 않았음 (지울 기존 데이터가 있었을 때만 true) */
+  kept_existing: boolean;
+  plan: PlanData;
+}
+
 export interface ProgressResult {
   task: Task;
   record: ProgressRecord;
   /** 같은 request_id가 이미 적용돼 있어 아무것도 바꾸지 않았음 */
   duplicate: boolean;
+}
+
+// ───────────────────────── 자료 교체 규칙 (F02·F03, #83) ─────────────────────────
+
+type ReplacedRows = Pick<PlanData, "chapters" | "units" | "problemSets" | "questions">;
+
+/**
+ * 같은 과목+종류를 다시 제출했을 때 지워질 행(removed)과 남는 계획(kept)으로 나눕니다 (순수 함수, 서비스·저장소 공용).
+ *  - 실라버스·짭라버스: 그 과목의 챕터·단원 + 문제 자료·문항
+ *    구현 가정(이슈 #83이 고르라고 한 항목): 문항은 옛 단원에 묶여 있어 남길 수 없으므로 문제 목록도 함께 지움 (409 아님)
+ *  - 문제 목록: 그 과목의 문제 자료·문항 (단원은 연결 대상이라 남김)
+ * 다른 과목 데이터·블록은 그대로 kept에 남습니다.
+ */
+export function splitForReplacement(plan: PlanData, courseId: string, kind: ExternalSourceKind): { removed: ReplacedRows; kept: PlanData } {
+  const syllabus = kind !== "RECALL_PROBLEM_LIST";
+  const chapters = syllabus ? plan.chapters.filter((c) => c.course_id === courseId) : [];
+  const chapterIds = new Set(chapters.map((c) => c.chapter_id));
+  const units = plan.units.filter((u) => chapterIds.has(u.chapter_id));
+  const problemSets = plan.problemSets.filter((p) => p.course_id === courseId);
+  const setIds = new Set(problemSets.map((p) => p.problem_set_id));
+  const questions = plan.questions.filter((q) => setIds.has(q.problem_set_id));
+  const unitIds = new Set(units.map((u) => u.unit_id));
+  return {
+    removed: { chapters, units, problemSets, questions },
+    kept: {
+      courses: plan.courses,
+      chapters: plan.chapters.filter((c) => !chapterIds.has(c.chapter_id)),
+      units: plan.units.filter((u) => !unitIds.has(u.unit_id)),
+      problemSets: plan.problemSets.filter((p) => !setIds.has(p.problem_set_id)),
+      questions: plan.questions.filter((q) => !setIds.has(q.problem_set_id)),
+      tasks: plan.tasks,
+    },
+  };
+}
+
+export const countRemoved = (r: ReplacedRows): SourceRemovedCounts => ({
+  chapters: r.chapters.length,
+  units: r.units.length,
+  problem_sets: r.problemSets.length,
+  questions: r.questions.length,
+});
+
+/** 지울 행이 하나라도 있는지 (교체 대상 = 챕터·문제 자료. 단원·문항은 그 아래에 딸림) */
+export const hasReplacementTargets = (r: ReplacedRows) => r.chapters.length + r.problemSets.length > 0;
+
+/**
+ * 해석 결과가 비었는지. 구현 가정: 입력 배열이 모두 비었을 때만 빈 결과 — 실라버스는 챕터·단원 모두 0개,
+ * 문제 목록은 문제 자료·문항 모두 0개. 빈 결과면 기존 데이터를 지우지 않음(파싱 실패로 학습범위가 사라지는 사고 방지).
+ * 챕터만 있고 단원이 0개인 결과, 문제 자료만 있고 문항이 0개인 결과는 빈 결과가 아님 — 정상 교체·추가 경로로
+ * 저장해 응답(에이전트 결과)과 DB가 어긋나지 않게 함 (이전 savePlanAdditions도 단원 없는 챕터를 저장했음).
+ */
+export const isEmptyReplacement = (input: SourceReplacement) =>
+  input.kind === "RECALL_PROBLEM_LIST"
+    ? input.problemSets.length === 0 && input.questions.length === 0
+    : input.chapters.length === 0 && input.units.length === 0;
+
+/**
+ * 교체 허용 판정 (#80 과목 삭제와 같은 규칙·순서): 실행 기록 먼저(COURSE_HAS_RECORDS) → 블록(COURSE_HAS_BLOCKS).
+ * 구현 가정(이슈 #83 제안): 블록·실행 기록이 있는 과목은 교체 거부. 지울 행이 있을 때만 부름 — 지울 것이 없으면(예: 계획 후
+ * 문제 목록 첫 제출) 기존 행을 건드리지 않아 고아 참조·배정 영향이 없으므로 지금처럼 더함.
+ */
+export function assertSourceReplaceable(c: CourseActivity): void {
+  if (c.sessions + c.progress_records > 0) throw new SourceNotReplaceableError("COURSE_HAS_RECORDS", c);
+  if (c.tasks > 0) throw new SourceNotReplaceableError("COURSE_HAS_BLOCKS", c);
+}
+
+/** 과목의 실행 기록(세션·수행률 기록)·블록 수. 소유 확인은 부르는 쪽에서 */
+async function courseActivityWith(c: Client, courseId: string): Promise<CourseActivity> {
+  const ofCourse = { task: { course_id: courseId } };
+  const [sessions, progress_records, tasks] = await Promise.all([
+    c.executionSession.count({ where: ofCourse }),
+    c.progressRecord.count({ where: ofCourse }),
+    c.task.count({ where: { course_id: courseId } }),
+  ]);
+  return { sessions, progress_records, tasks };
+}
+
+/** 검증을 마친 공통 스키마 행을 넣음 (savePlanAdditions·replaceCourseSource 공용, 같은 트랜잭션 안에서만) */
+async function insertPlanRows(tx: Tx, add: z.output<typeof PlanAdditions>): Promise<void> {
+  // 한 번에 만든 행도 입력 순서를 보존하도록 created_at을 1ms씩 늘려 저장 (조회는 created_at 순)
+  const base = Date.now();
+  const at = (i: number) => new Date(base + i);
+  if (add.chapters.length) await tx.chapter.createMany({ data: add.chapters.map((c, i) => ({ ...c, created_at: at(i) })) });
+  if (add.units.length) await tx.studyUnit.createMany({ data: add.units });
+  if (add.problemSets.length) await tx.problemSet.createMany({ data: add.problemSets.map((p, i) => ({ ...p, created_at: at(i) })) });
+  if (add.questions.length) {
+    await tx.questionItem.createMany({
+      data: add.questions.map(({ unit_ids: _, ...q }) => q),
+    });
+    await tx.questionItemUnit.createMany({
+      data: add.questions.flatMap((q) => q.unit_ids.map((unit_id, position) => ({ question_id: q.question_id, unit_id, position }))),
+    });
+  }
+  if (add.tasks.length) {
+    // review_anchor_task_id가 같은 묶음의 다른 Task를 가리킬 수 있어 먼저 비운 채로 만든 뒤 채웁니다
+    await tx.task.createMany({
+      data: add.tasks.map((t, i) => ({
+        created_at: at(i),
+        task_id: t.task_id,
+        series_id: t.series_id,
+        course_id: t.course_id,
+        activity: t.activity,
+        round_no: t.round_no,
+        tier: t.tier,
+        remaining_percent: new Prisma.Decimal(t.remaining_percent),
+        resume_note: t.resume_note,
+      })),
+    });
+    for (const t of add.tasks) {
+      if (t.review_anchor_task_id) {
+        await tx.task.update({ where: { task_id: t.task_id }, data: { review_anchor_task_id: t.review_anchor_task_id } });
+      }
+    }
+    await tx.taskRequiredUnit.createMany({
+      data: add.tasks.flatMap((t) => t.required_unit_ids.map((unit_id, position) => ({ task_id: t.task_id, unit_id, position }))),
+    });
+    await tx.taskItem.createMany({
+      data: add.tasks.flatMap((t) =>
+        t.items.map((i) => ({ item_id: i.item_id, task_id: i.task_id, scope_kind: i.scope_ref.kind, scope_id: i.scope_ref.id, order: i.order })),
+      ),
+    });
+    await tx.taskPlanMeta.createMany({ data: add.taskMeta });
+  }
 }
 
 // ───────────────────────── 저장소 ─────────────────────────
@@ -246,15 +415,9 @@ function buildRepository(db: Db, scope: Scope) {
       return exclusive(ownerId, async (tx) => {
         const row = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
         if (!row) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
-        const ofCourse = { task: { course_id: courseId } };
-        const [sessions, progress_records, tasks] = await Promise.all([
-          tx.executionSession.count({ where: ofCourse }),
-          tx.progressRecord.count({ where: ofCourse }),
-          tx.task.count({ where: { course_id: courseId } }),
-        ]);
-        const counts = { sessions, progress_records, tasks };
-        if (sessions + progress_records > 0) throw new CourseNotDeletableError("COURSE_HAS_RECORDS", counts);
-        if (tasks > 0) throw new CourseNotDeletableError("COURSE_HAS_BLOCKS", counts);
+        const counts = await courseActivityWith(tx, courseId);
+        if (counts.sessions + counts.progress_records > 0) throw new CourseNotDeletableError("COURSE_HAS_RECORDS", counts);
+        if (counts.tasks > 0) throw new CourseNotDeletableError("COURSE_HAS_BLOCKS", counts);
         await tx.course.delete({ where: { course_id: courseId } });
         return toCourse(row);
       });
@@ -274,6 +437,76 @@ function buildRepository(db: Db, scope: Scope) {
         if (isPrismaCode(e, "P2003")) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
         throw e;
       }
+    },
+
+    /** 과목의 실행 기록·블록 수 (조회, 잠금 없음 — 자료 재제출의 잠금 밖 빠른 확인용). 다른 사용자·없는 과목은 NotFoundError */
+    async courseActivity(ownerId: string, courseId: string): Promise<CourseActivity> {
+      const course = await c.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+      if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+      return courseActivityWith(c, courseId);
+    },
+
+    /**
+     * 같은 과목+종류의 해석 결과 교체 (F02·F03, #83). 소유자 잠금 안에서(exclusive) 한 트랜잭션으로:
+     *  1) 과목 소유 확인(404)
+     *  2) 최신 계획에서 지울 행을 다시 셈(splitForReplacement). 해석 결과가 비면(입력 배열 모두 0개) 지우지 않음(구현 가정, kept_existing)
+     *  3) 지울 행이 있으면 실행 기록 → 블록 순으로 재확인(409 SourceNotReplaceableError). 지울 행이 없으면 지금처럼 더함
+     *  4) 소속 확인: 새 챕터·자료는 이 과목, 새 단원은 새 챕터에만, 새 문항은 새 자료에만 (아니면 PlanValidationError)
+     *  5) (남는 계획 + 새 결과)에 validatePlanData — 쓰기 전에 메모리에서 검증해 실패하면 아무것도 쓰지 않음(422)
+     *  6) 문제 자료 삭제(→ 문항·문항-단원 연쇄) → (실라버스면) 챕터 삭제(→ 단원 연쇄) → 새 행 삽입
+     * 지울 수 있는 과목엔 블록이 없어 TaskItem.scope_id 고아·배정 영향이 없음 → 재계획 불필요.
+     * 원문(external_source)은 다루지 않음(지우지 않음). 어느 단계가 실패해도 롤백되어 이전 데이터 그대로.
+     */
+    async replaceCourseSource(ownerId: string, courseId: string, input: SourceReplacement): Promise<SourceReplaceResult> {
+      const inp = SourceReplacement.parse(input);
+      return exclusive(ownerId, async (tx) => {
+        const course = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+        if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        const existing = await loadPlanDataWith(tx, ownerId);
+        const { removed, kept } = splitForReplacement(existing, courseId, inp.kind);
+        const zero = countRemoved({ chapters: [], units: [], problemSets: [], questions: [] });
+
+        if (isEmptyReplacement(inp)) {
+          // 구현 가정: 빈 해석 결과는 기존 데이터를 그대로 둠 (원문은 서비스가 이미 저장)
+          return { removed: zero, kept_existing: hasReplacementTargets(removed), plan: existing };
+        }
+        if (hasReplacementTargets(removed)) assertSourceReplaceable(await courseActivityWith(tx, courseId));
+
+        const add =
+          inp.kind === "RECALL_PROBLEM_LIST"
+            ? PlanAdditions.parse({ problemSets: inp.problemSets, questions: inp.questions })
+            : PlanAdditions.parse({ chapters: inp.chapters, units: inp.units });
+        const issues: ValidationIssue[] = [];
+        const newChapterIds = new Set(add.chapters.map((ch) => ch.chapter_id));
+        const newSetIds = new Set(add.problemSets.map((p) => p.problem_set_id));
+        for (const ch of add.chapters) {
+          if (ch.course_id !== courseId) issues.push({ code: "CROSS_COURSE_REF", id: ch.chapter_id, message: "교체할 과목이 아닌 과목의 챕터입니다" });
+        }
+        for (const u of add.units) {
+          if (!newChapterIds.has(u.chapter_id)) issues.push({ code: "MISSING_REF", id: u.unit_id, message: "단원이 이번 해석 결과의 챕터에 속하지 않습니다" });
+        }
+        for (const p of add.problemSets) {
+          if (p.course_id !== courseId) issues.push({ code: "CROSS_COURSE_REF", id: p.problem_set_id, message: "교체할 과목이 아닌 과목의 문제 자료입니다" });
+        }
+        for (const q of add.questions) {
+          if (!newSetIds.has(q.problem_set_id)) issues.push({ code: "MISSING_REF", id: q.question_id, message: "문항이 이번 해석 결과의 문제 자료에 속하지 않습니다" });
+        }
+        const next: PlanData = {
+          ...kept,
+          chapters: [...kept.chapters, ...add.chapters],
+          units: [...kept.units, ...add.units],
+          problemSets: [...kept.problemSets, ...add.problemSets],
+          questions: [...kept.questions, ...add.questions],
+        };
+        issues.push(...validatePlanData(next));
+        if (issues.length > 0) throw new PlanValidationError(issues);
+
+        // 문제 자료를 먼저 지워 단원 링크가 0개인 문항이 남지 않게 함 (QuestionItem.unit_ids는 1개 이상)
+        if (removed.problemSets.length) await tx.problemSet.deleteMany({ where: { course_id: courseId } });
+        if (removed.chapters.length) await tx.chapter.deleteMany({ where: { course_id: courseId } });
+        await insertPlanRows(tx, add);
+        return { removed: countRemoved(removed), kept_existing: false, plan: await loadPlanDataWith(tx, ownerId) };
+      });
     },
 
     // ── 3·4·7번 계획 데이터 ──
@@ -311,50 +544,7 @@ function buildRepository(db: Db, scope: Scope) {
         }
         if (issues.length > 0) throw new PlanValidationError(issues);
 
-        // 한 번에 만든 행도 입력 순서를 보존하도록 created_at을 1ms씩 늘려 저장 (조회는 created_at 순)
-        const base = Date.now();
-        const at = (i: number) => new Date(base + i);
-        if (add.chapters.length) await tx.chapter.createMany({ data: add.chapters.map((c, i) => ({ ...c, created_at: at(i) })) });
-        if (add.units.length) await tx.studyUnit.createMany({ data: add.units });
-        if (add.problemSets.length) await tx.problemSet.createMany({ data: add.problemSets.map((p, i) => ({ ...p, created_at: at(i) })) });
-        if (add.questions.length) {
-          await tx.questionItem.createMany({
-            data: add.questions.map(({ unit_ids: _, ...q }) => q),
-          });
-          await tx.questionItemUnit.createMany({
-            data: add.questions.flatMap((q) => q.unit_ids.map((unit_id, position) => ({ question_id: q.question_id, unit_id, position }))),
-          });
-        }
-        if (add.tasks.length) {
-          // review_anchor_task_id가 같은 묶음의 다른 Task를 가리킬 수 있어 먼저 비운 채로 만든 뒤 채웁니다
-          await tx.task.createMany({
-            data: add.tasks.map((t, i) => ({
-              created_at: at(i),
-              task_id: t.task_id,
-              series_id: t.series_id,
-              course_id: t.course_id,
-              activity: t.activity,
-              round_no: t.round_no,
-              tier: t.tier,
-              remaining_percent: new Prisma.Decimal(t.remaining_percent),
-              resume_note: t.resume_note,
-            })),
-          });
-          for (const t of add.tasks) {
-            if (t.review_anchor_task_id) {
-              await tx.task.update({ where: { task_id: t.task_id }, data: { review_anchor_task_id: t.review_anchor_task_id } });
-            }
-          }
-          await tx.taskRequiredUnit.createMany({
-            data: add.tasks.flatMap((t) => t.required_unit_ids.map((unit_id, position) => ({ task_id: t.task_id, unit_id, position }))),
-          });
-          await tx.taskItem.createMany({
-            data: add.tasks.flatMap((t) =>
-              t.items.map((i) => ({ item_id: i.item_id, task_id: i.task_id, scope_kind: i.scope_ref.kind, scope_id: i.scope_ref.id, order: i.order })),
-            ),
-          });
-          await tx.taskPlanMeta.createMany({ data: add.taskMeta });
-        }
+        await insertPlanRows(tx, add);
         return loadPlanDataWith(tx, ownerId);
       });
     },

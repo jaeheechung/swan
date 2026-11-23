@@ -2,6 +2,7 @@
  * 계획·재계획·조회 서비스 (백엔드)
  *
  * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03)과 최초 블록 구성(F04)에서만 부릅니다.
+ *   같은 과목+종류의 자료를 다시 내면 교체(#83, submitExternalSource) — 교체·판정은 코드.
  * - 재배정·보류 후보·시간 배치는 @swan/scheduler(코드), 수행률은 repo.submitProgress(applyProgress)만 씁니다.
  * - 저장소와 에이전트를 인자로 받아 테스트에서 테스트 DB·결정적 ID를 쓸 수 있게 합니다.
  * - 동시성(#84): 여러 단계를 읽고 쓰는 서비스는 repo.runExclusive 안에서 넘겨받은 r만 씁니다.
@@ -10,8 +11,9 @@
  *   결정적이어서 순서대로 다시 해도 결과가 같음.
  */
 import type { PlanContext, SwanAgent } from "@swan/agent";
-import type { Course, PlanData, Task } from "@swan/contracts";
+import type { Chapter, Course, PlanData, ProblemSet, QuestionItem, StudyUnit, Task } from "@swan/contracts";
 import {
+  assertSourceReplaceable,
   type AvailabilityWindow,
   ConflictError,
   type CourseUpdate,
@@ -23,6 +25,9 @@ import {
   type Repository,
   type ResumeNoteUpdate,
   computeActiveSeconds,
+  hasReplacementTargets,
+  type SourceRemovedCounts,
+  splitForReplacement,
   type WindowInput,
 } from "@swan/db";
 import { schedule } from "@swan/scheduler";
@@ -151,24 +156,80 @@ export async function deleteCourse(repo: Repository, ownerId: string, courseId: 
 
 // ───────────────────────── F02·F03 외부 AI 텍스트 ─────────────────────────
 
-/** 원문을 보관하고, 에이전트(검증 래퍼)로 3·4번 스키마로 해석해 저장합니다. */
+export const PROBLEM_LIST_REMOVED_WARNING = "이전 문제 목록은 옛 단원에 연결돼 있어 함께 지웠습니다. 문제 목록을 다시 제출하세요";
+export const EMPTY_RESULT_KEPT_WARNING = "해석 결과가 비어 있어 기존 자료를 그대로 두었습니다";
+
+export interface SourceSubmitResult {
+  source_id: string;
+  kind: ExternalSourceKind;
+  /** 실라버스·짭라버스 */
+  chapters?: Chapter[];
+  units?: StudyUnit[];
+  /** 문제 목록 */
+  problemSets?: ProblemSet[];
+  questions?: QuestionItem[];
+  warnings: string[];
+  /** 교체로 지운 그 과목의 이전 해석 결과 수 (처음 제출이면 모두 0) */
+  removed: SourceRemovedCounts;
+}
+
+/**
+ * 원문을 보관하고, 에이전트(검증 래퍼)로 3·4번 스키마로 해석해 저장합니다 (F02·F03).
+ *
+ * 같은 과목+종류(실라버스·짭라버스는 한 단위 / 문제 목록)를 다시 내면 더하지 않고 교체합니다 (#83):
+ *  - 실라버스 계열: 그 과목의 챕터·단원과, 옛 단원에 묶인 문제 자료·문항까지 지우고 새 결과 저장 (경고로 알림)
+ *  - 문제 목록: 그 과목의 문제 자료·문항만 교체 (단원은 그대로)
+ *  - 지울 것이 있는데 그 과목에 실행 기록·블록이 있으면 409(COURSE_HAS_RECORDS → COURSE_HAS_BLOCKS 순, #80과 같은 판정).
+ *    지울 것이 없으면(처음 제출, 계획 후 문제 목록 첫 제출) 지금처럼 더함
+ *  - 원문은 지우지 않음. 저장 시점은 지금과 같음(잠금 밖 사전 확인 뒤·LLM 전, 잠금 없음) — LLM 실패·잠금 안 409여도 남음
+ *
+ * 동시성(#84, buildInitialPlan과 같은 재확인 패턴): ① 과목·교체 가능 여부를 잠금 밖에서 빠르게 확인(LLM 비용 전에 실패)
+ * ② LLM은 잠금 밖 ③ repo.replaceCourseSource가 소유자 잠금 안에서 404·409·validatePlanData를 최신 상태로 다시 확인하고 교체.
+ * 구현 가정: 같은 과목 동시 재제출은 병합하지 않고 직렬화 — 나중에 커밋한 결과가 이김.
+ * 지울 수 있는 과목엔 블록이 없으므로 재계획하지 않음.
+ */
 export async function submitExternalSource(
   repo: Repository,
   agent: SwanAgent,
   ownerId: string,
   input: { course_id: string; kind: ExternalSourceKind; text: string },
-) {
+): Promise<SourceSubmitResult> {
   const course = await repo.getCourse(ownerId, input.course_id);
+  const plan = await repo.loadPlanData(ownerId);
+  const { removed, kept } = splitForReplacement(plan, course.course_id, input.kind);
+  if (hasReplacementTargets(removed)) assertSourceReplaceable(await repo.courseActivity(ownerId, course.course_id));
+
   const source_id = await repo.saveExternalSource(ownerId, course.course_id, input.kind, input.text);
-  const ctx = contextOf(await repo.loadPlanData(ownerId));
+  // 에이전트에는 교체될 행을 뺀 맥락을 넘김 — 검증 래퍼의 (ctx + 결과) 검증과 mock의 display_order 이어 붙이기가
+  // 지워질 옛 단원·문항을 기준으로 하지 않게 함. 다른 과목 데이터는 참조 맥락으로 그대로.
+  const ctx = contextOf(kept);
+
   if (input.kind === "RECALL_PROBLEM_LIST") {
     const out = await agent.parseProblemList(course, input.text, ctx);
-    await repo.savePlanAdditions(ownerId, { problemSets: out.problemSets, questions: out.questions });
-    return { source_id, kind: input.kind, problemSets: out.problemSets, questions: out.questions, warnings: out.warnings };
+    const res = await repo.replaceCourseSource(ownerId, course.course_id, { kind: input.kind, problemSets: out.problemSets, questions: out.questions });
+    return {
+      source_id,
+      kind: input.kind,
+      problemSets: out.problemSets,
+      questions: out.questions,
+      warnings: [...out.warnings, ...(res.kept_existing ? [EMPTY_RESULT_KEPT_WARNING] : [])],
+      removed: res.removed,
+    };
   }
   const out = await agent.parseSyllabus(course, input.kind, input.text, ctx);
-  await repo.savePlanAdditions(ownerId, { chapters: out.chapters, units: out.units });
-  return { source_id, kind: input.kind, chapters: out.chapters, units: out.units, warnings: out.warnings };
+  const res = await repo.replaceCourseSource(ownerId, course.course_id, { kind: input.kind, chapters: out.chapters, units: out.units });
+  return {
+    source_id,
+    kind: input.kind,
+    chapters: out.chapters,
+    units: out.units,
+    warnings: [
+      ...out.warnings,
+      ...(res.removed.problem_sets > 0 ? [PROBLEM_LIST_REMOVED_WARNING] : []),
+      ...(res.kept_existing ? [EMPTY_RESULT_KEPT_WARNING] : []),
+    ],
+    removed: res.removed,
+  };
 }
 
 // ───────────────────────── F04 최초 계획 ─────────────────────────

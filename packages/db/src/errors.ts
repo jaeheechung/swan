@@ -18,6 +18,12 @@ export class LockTimeoutError extends ConflictError {
     super("같은 사용자의 다른 요청을 처리하는 중입니다. 잠시 후 다시 시도하세요");
   }
 }
+/** 과목의 실행 기록·블록 수 (과목 삭제·자료 재제출 판정에 같이 씀) */
+export interface CourseActivityCounts {
+  sessions: number;
+  progress_records: number;
+  tasks: number;
+}
 /**
  * 과목 삭제 거부 (F01, #80) → API는 409, code를 그대로 응답 코드로 씀.
  * 구현 가정(이슈 #80 제안): 블록·실행 기록이 없는 과목만 삭제. 판정은 실행 기록을 먼저 봄.
@@ -27,12 +33,28 @@ export class LockTimeoutError extends ConflictError {
 export class CourseNotDeletableError extends ConflictError {
   constructor(
     public readonly code: "COURSE_HAS_RECORDS" | "COURSE_HAS_BLOCKS",
-    public readonly counts: { sessions: number; progress_records: number; tasks: number },
+    public readonly counts: CourseActivityCounts,
   ) {
     super(
       code === "COURSE_HAS_RECORDS"
         ? "실행 기록(타이머 세션·수행률)이 있어 과목을 삭제할 수 없습니다"
         : "블록(계획)이 있어 과목을 삭제할 수 없습니다",
+    );
+  }
+}
+/**
+ * 자료 재제출 교체 거부 (F02·F03, #83) → API는 409, code를 그대로 응답 코드로 씀.
+ * 판정은 과목 삭제(#80)와 같음(실행 기록 먼저 → 블록). 지울 해석 결과가 있을 때만 판정함(repository.replaceCourseSource).
+ */
+export class SourceNotReplaceableError extends ConflictError {
+  constructor(
+    public readonly code: "COURSE_HAS_RECORDS" | "COURSE_HAS_BLOCKS",
+    public readonly counts: CourseActivityCounts,
+  ) {
+    super(
+      code === "COURSE_HAS_RECORDS"
+        ? "실행 기록(타이머 세션·수행률)이 있는 과목은 같은 자료를 다시 제출할 수 없습니다"
+        : "블록(계획)이 있는 과목은 같은 자료를 다시 제출할 수 없습니다. 범위를 늘리려면 추가 요청을 쓰세요",
     );
   }
 }
