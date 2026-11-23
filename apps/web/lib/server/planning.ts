@@ -42,6 +42,7 @@ import {
 } from "@swan/db";
 import { type ScheduleInput, schedule } from "@swan/scheduler";
 import { completedUnitIds, remainingEstimate, subtractIntervals, unitCompletedAt } from "@/lib/shared/plan-math";
+import { expandWeeklyPattern, type PlanPeriod, resolvePlanPeriod, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
   type AddedTask,
   buildOverview,
@@ -598,6 +599,29 @@ export async function saveAvailabilityAndReplan(
   return repo.runExclusive(ownerId, async (r) => {
     const saved = await r.replaceAvailability(ownerId, windows);
     return { windows: saved, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/**
+ * 요일별 가용시간(주간 패턴) → 계획 기간의 실제 날짜 구간으로 펼쳐 교체 → 재계획 (F01 시간 조건, #92).
+ * 기간은 잠금 안에서 최신 과목 목록으로 정함(오늘 KST ~ 가장 늦은 앞으로의 시험일 전날, 없으면 28일, 최대 120일).
+ * 이미 끝난 구간은 저장하지 않고, 지난 시간에는 스케줄러가 새 배정을 만들지 않음(§9-11). weekly: []는 가용시간 비우기.
+ * 구현 가정: 사용자의 가용시간을 모두 이 결과로 바꿈(날짜 구간 직접 입력과 섞지 않음). 저장+재계획 한 트랜잭션(#84).
+ * 구현 가정: 상한 검사 없음 — 패턴 최대 28개 × 120일 안 같은 요일 최대 18번 = 504구간이 최대
+ *   (500구간 상한은 날짜 구간 직접 입력 요청 본문의 상한이라 서버가 펼친 결과에는 쓰지 않음).
+ * TODO(백엔드 파트): 패턴을 저장하지 않아 과목 추가·시험일 변경 뒤에는 기간이 옛 기준으로 남음 —
+ *   패턴을 저장하고 과목 생성·수정 때 다시 펼치기 (지금은 화면이 패턴을 다시 보내야 함)
+ */
+export async function saveWeeklyAvailabilityAndReplan(
+  repo: Repository,
+  ownerId: string,
+  slots: WeeklySlot[],
+  now: Date = new Date(),
+): Promise<{ windows: AvailabilityWindow[]; schedule: ScheduleView; period: PlanPeriod }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const period = resolvePlanPeriod(await r.listCourses(ownerId), now);
+    const saved = await r.replaceAvailability(ownerId, expandWeeklyPattern(slots, period, now));
+    return { windows: saved, schedule: await replanLocked(r, ownerId, now), period };
   });
 }
 
