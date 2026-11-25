@@ -12,7 +12,7 @@
  * 모든 출력은 withValidation이 zod + validatePlanData로 검증한 뒤에만 저장·스케줄러로 전달됩니다.
  */
 import { createMockAgent } from "./mock";
-import type { ExternalOutputKind, SwanAgent } from "./types";
+import type { SwanAgent } from "./types";
 import { withValidation } from "./validated";
 
 export * from "./types";
@@ -27,13 +27,4 @@ export function createSwanAgent(): SwanAgent {
   return withValidation(createMockAgent());
 }
 
-/**
- * 서비스가 사용자에게 보여줄 "외부 AI용 프롬프트" (F02·F03).
- * 서비스 LLM 호출 없이 정적으로 제공합니다. 문안·출력 서식은 LLM 담당이 확정.
- * TODO(LLM 파트): 아래는 자리만 잡아 둔 임시 문안 (화면에 그대로 보임)
- */
-export const EXTERNAL_PROMPTS: Record<ExternalOutputKind, string> = {
-  SYLLABUS: "(임시 문안) 첨부한 실라버스를 Chapter / 중단원 구조로 정리해 주세요. 출력 서식: ...",
-  PSEUDO_SYLLABUS: "(임시 문안) 첨부한 학습 자료로 Chapter / 중단원 구조의 가상 실라버스를 만들어 주세요. 출력 서식: ...",
-  RECALL_PROBLEM_LIST: "(임시 문안) 첨부한 연습문제 자료에서 자료 라벨·문항 번호·관련 단원을 추출해 주세요. 새 문제는 만들지 마세요. 출력 서식: ...",
-};
+export { EXTERNAL_PROMPTS } from "./external-prompts";
