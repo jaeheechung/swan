@@ -1,5 +1,5 @@
 "use client";
-// S01 계획 만들기 (최소 UI). TODO(프론트 파트): 단계 구성·디자인·입력 보완 UX는 프론트 파트가 확정
+// S01 계획 만들기. 디자인: docs/design/stone. TODO(프론트 파트): 단계 구성·입력 보완 UX(과목·시간 화면 시안 01)는 프론트 파트가 확정
 import type { ExternalOutputKind } from "@swan/agent";
 import type { Chapter, Course, PriorityLevel, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
 import { useRouter } from "next/navigation";
@@ -130,8 +130,8 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
     <div className="page">
       <header className="page-head">
         <div>
-          <div className="eyebrow">S01</div>
-          <h1>계획 만들기</h1>
+          <div className="eyebrow">계획 만들기</div>
+          <h1>어떤 시험을 준비하나요?</h1>
           <p className="sub">과목을 등록하고, 외부 AI 결과를 붙여넣고, 공부할 시간을 정하면 블록을 만들어 배치합니다.</p>
         </div>
         <button className="ghost danger" disabled={busy} onClick={resetDemo}>데모 초기화</button>

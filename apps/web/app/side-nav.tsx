@@ -13,11 +13,10 @@ export default function SideNav() {
   // S04(/run)는 스케줄에서 들어가므로 스케줄을 활성으로 표시
   const current = pathname.startsWith("/run") ? "/schedule" : pathname;
   return (
-    <nav style={{ display: "contents" }}>
+    <nav className="topnav" aria-label="주요 화면">
       {NAV.map((n) => (
         <Link key={n.href} href={n.href} className={`nav-link${current.startsWith(n.href) ? " active" : ""}`}>
           {n.label}
-          <span className="nav-code">{n.code}</span>
         </Link>
       ))}
     </nav>

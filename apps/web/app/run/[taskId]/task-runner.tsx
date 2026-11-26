@@ -1,5 +1,5 @@
 "use client";
-// S04 과업 수행 (최소 UI). TODO(프론트 파트): 원형 타이머·추가시간 표시(반대 방향)·디자인
+// S04 과업 수행: 뽀모도로 돌 타이머 (공부한 만큼 빗금이 차고, 추가시간은 바깥 고리에 반대 방향). 디자인: docs/design/stone
 import type { ExecutionSession } from "@swan/db";
 import { computeActiveSeconds } from "@swan/db/timer";
 import Link from "next/link";
@@ -8,15 +8,13 @@ import { api, errorText } from "@/lib/client/api";
 import { ACTIVITY_LABEL, courseColor, formatDate, formatDuration, formatDurationWords, formatPercent, formatTime, HOLD_REASON_LABEL, TIER_LABEL } from "@/lib/client/format";
 import type { getTaskDetail, submitProgressAndReplan } from "@/lib/server/planning";
 import { remainingEstimate } from "@/lib/shared/plan-math";
+import { PomoStone, Stone } from "../../stone";
 
 type TaskDetail = Awaited<ReturnType<typeof getTaskDetail>>;
 type ProgressResponse = Awaited<ReturnType<typeof submitProgressAndReplan>>;
 
 /** 실제 학습 60분에 완료 여부를 확인 (§4.4). 그 뒤는 추가시간으로 이어서 셈 */
 const CHECK_SECONDS = 60 * 60;
-const RING_R = 104;
-const RING_C = 2 * Math.PI * RING_R;
-const EXTRA_C = 2 * Math.PI * (RING_R - 20);
 
 /** 요청 ID. crypto.randomUUID는 https·localhost에서만 있으므로 LAN(http) 테스트용 대체값을 둠 */
 function newRequestId(): string {
@@ -127,7 +125,7 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
       <p className="small"><Link href="/schedule">← 스케줄</Link> · <Link href="/tasks">전체 과업</Link></p>
       <header className="page-head">
         <div>
-          <div className="eyebrow">S04 과업 수행</div>
+          <div className="eyebrow">과업 수행</div>
           <h1>{meta?.instruction_text ?? detail.scope_labels.join(", ")}</h1>
           <div className="row" style={{ marginTop: 8 }}>
             <span className="dot" style={{ background: color }} />
@@ -147,25 +145,12 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
             <h2>타이머 <span className="muted small">F06</span></h2>
             <span className={`badge${session?.status === "RUNNING" ? " partial" : ""}`}>{statusLabel}</span>
           </div>
-          <div className="ring-wrap">
-            <div className="ring">
-              <svg viewBox="0 0 240 240" aria-hidden>
-                <circle className="track" cx="120" cy="120" r={RING_R} fill="none" strokeWidth="14" />
-                <circle className="main" cx="120" cy="120" r={RING_R} fill="none" strokeWidth="14" strokeLinecap="round"
-                  strokeDasharray={RING_C} strokeDashoffset={RING_C * (1 - mainRatio)} />
-                {/* 추가시간은 반대 방향으로 그림 (§4.4) */}
-                {over > 0 && (
-                  <circle className="extra" cx="120" cy="120" r={RING_R - 20} fill="none" strokeWidth="8" strokeLinecap="round"
-                    transform="matrix(1 0 0 -1 0 240)" strokeDasharray={EXTRA_C} strokeDashoffset={EXTRA_C * (1 - extraRatio)} />
-                )}
-              </svg>
-              <div className="ring-center">
-                <div className="ring-label">실제 학습시간</div>
-                <div className="ring-time">{formatDuration(elapsed)}</div>
-                {over > 0 ? <div className="ring-extra">추가 +{formatDuration(over)}</div> : <div className="ring-label">/ 60:00</div>}
-              </div>
-            </div>
-          </div>
+          {/* 60분 동안 빗금이 시계 방향으로 차고, 추가시간은 바깥 고리에 반대 방향으로 쌓임 (§4.4). 꽉 찬 돌도 완료는 아님 */}
+          <PomoStone seed={task.task_id} ratio={mainRatio} extraRatio={extraRatio} paused={session?.status === "PAUSED"} color={color}>
+            <div className="ring-label">실제 학습시간</div>
+            <div className="ring-time">{formatDuration(elapsed)}</div>
+            {over > 0 ? <div className="ring-extra">추가 +{formatDuration(over)}</div> : <div className="ring-label">/ 60:00</div>}
+          </PomoStone>
           {active && over > 0 && (
             <p className="notice warn small">실제 학습 60분이 지났습니다. 완료 여부를 확인하세요. 계속하면 추가시간으로 이어서 기록됩니다.</p>
           )}
@@ -181,8 +166,11 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
 
         <div>
           <section className="card">
-            <h2>현재 상태</h2>
-            <div className="bar good"><span style={{ width: `${100 - task.remaining_percent}%` }} /></div>
+            <div className="row" style={{ gap: 14 }}>
+              <Stone seed={task.task_id} size={30} fill={(100 - task.remaining_percent) / 100} color={color} memo={!!task.resume_note} hold={!!detail.hold} />
+              <h2 style={{ margin: 0 }}>현재 상태</h2>
+            </div>
+            <div className="bar" style={{ marginTop: 12 }}><span style={{ width: `${100 - task.remaining_percent}%` }} /></div>
             <div className="stats">
               <div className="stat"><span className="k">잔여율</span><span className="v">{formatPercent(task.remaining_percent)}</span></div>
               <div className="stat">
@@ -192,7 +180,7 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
               <div className="stat"><span className="k">누적 학습</span><span className="v">{formatDurationWords(detail.total_active_seconds)}</span></div>
             </div>
             <div className="muted small">범위: {detail.scope_labels.join(", ")}{meta && <> · 초기 예상 {meta.estimated_minutes}분</>}</div>
-            {task.resume_note && <div className="memo">📌 이어할 메모: <strong>{task.resume_note}</strong></div>}
+            {task.resume_note && <div className="memo"><span className="muted">이어할 메모</span><strong>{task.resume_note}</strong></div>}
           </section>
 
           <section className="card">

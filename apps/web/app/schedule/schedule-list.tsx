@@ -1,13 +1,17 @@
 "use client";
-// S02 스케줄 (최소 UI): 날짜별 시각 목록, 블록 → S04, 보류 후보.
-// TODO(프론트 파트): 오늘/전체 기간 보기, 디자인, 지난 배정의 수행 여부 확인 흐름(§4.7 하루 정리 UX — 미기록과 미수행 구별)
+// S02 스케줄: 날짜별 돌 줄(블록 하나 = 돌 하나), 블록 → S04, 보류 후보. 디자인: docs/design/stone
+// TODO(프론트 파트): 오늘/전체 기간 보기, 지난 배정의 수행 여부 확인 흐름(§4.7 하루 정리 UX — 미기록과 미수행 구별)
 // TODO(프론트 파트): 상시 추가 블록 요청 창구(F09) 화면, 핵심 충돌 시 두 후보 비교·선택(F11) 화면
 // TODO(백엔드 파트): 추가 블록 요청 API·F11 선택 반영 API 없음 (에이전트의 buildExtraTasks mock은 있음)
 import Link from "next/link";
-import { type CSSProperties, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
 import { ACTIVITY_LABEL, courseColor, formatDate, formatPercent, formatTime, HOLD_REASON_LABEL, kstDateKey, TIER_LABEL } from "@/lib/client/format";
 import type { ScheduleView } from "@/lib/server/views";
+import { Stone } from "../stone";
+
+/** 블록 길이로 돌 크기를 정함 (최대 60분) */
+const stoneSize = (start: string, end: string) => 24 + (Math.min(60, (new Date(end).getTime() - new Date(start).getTime()) / 60_000) / 60) * 10;
 
 export default function ScheduleList() {
   const [view, setView] = useState<ScheduleView | null>(null);
@@ -43,8 +47,8 @@ export default function ScheduleList() {
     <div className="page">
       <header className="page-head">
         <div>
-          <div className="eyebrow">S02</div>
-          <h1>스케줄</h1>
+          <div className="eyebrow">스케줄</div>
+          <h1>공부할 돌</h1>
           <p className="sub">수행률을 기록하거나 가용시간을 바꾸면 자동으로 다시 계산됩니다.</p>
         </div>
         <button className="primary" disabled={busy} onClick={() => load("POST")}>↻ 재계획</button>
@@ -76,7 +80,17 @@ export default function ScheduleList() {
                     {formatTime(b.start)}
                     <span className="end">{formatTime(b.end)}</span>
                   </div>
-                  <Link href={`/run/${b.task_id}?block=${b.block_id}`} className="block" style={{ "--c": courseColor(b.task.course_id) } as CSSProperties}>
+                  <div className="slot-stone">
+                    <Stone
+                      seed={b.block_id}
+                      size={stoneSize(b.start, b.end) * (isNow ? 1.12 : 1)}
+                      fill={(100 - b.task.remaining_percent) / 100}
+                      color={courseColor(b.task.course_id)}
+                      focus={isNow}
+                      memo={!!b.task.resume_note}
+                    />
+                  </div>
+                  <Link href={`/run/${b.task_id}?block=${b.block_id}`} className="block">
                     <div className="row">
                       <span className="dot" style={{ background: courseColor(b.task.course_id) }} />
                       <strong className="small">{b.task.course_name}</strong>
@@ -109,8 +123,8 @@ export default function ScheduleList() {
             {view.holds.map((h) => (
               <li key={h.task_id}>
                 <div className="row">
+                  <Stone seed={h.task_id} size={20} fill={0} color={courseColor(h.task.course_id)} hold />
                   <span className="badge hold">{HOLD_REASON_LABEL[h.reason]}</span>
-                  <span className="dot" style={{ background: courseColor(h.task.course_id) }} />
                   <span>{h.task.course_name}</span>
                   <span className={`badge act-${h.task.activity}`}>{ACTIVITY_LABEL[h.task.activity]} {h.task.round_no}차</span>
                   <Link href={`/run/${h.task_id}`}>{h.task.instruction_text ?? h.task.scope_labels.join(", ")}</Link>

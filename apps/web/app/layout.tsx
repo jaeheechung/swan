@@ -13,16 +13,14 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     <html lang="ko">
       <body>
         <div className="shell">
-          <aside className="sidebar">
+          <header className="topbar">
             <Link href="/" className="brand">
-              <span className="brand-mark">S</span>
               <span className="brand-name">
-                SWAN<span className="brand-sub">Study With AI Navigator</span>
+                SWAN<span className="brand-sub">데모 모드 · 가짜 AI 응답(mock)으로 동작 중</span>
               </span>
             </Link>
             <SideNav />
-            <div className="sidebar-foot">데모 모드 · 가짜 AI 응답(mock)으로 동작 중</div>
-          </aside>
+          </header>
           <main className="content">{children}</main>
         </div>
       </body>
