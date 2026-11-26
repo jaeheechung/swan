@@ -1,152 +1,134 @@
 import type { Course, Task } from "@swan/contracts";
 import type { ScheduleInput, ScheduleResult } from "./index";
-import { completionTimes, koreaDay, reviewTargetDay } from "./review-target";
-import { reservationDraft, studyTicks, type Reservation } from "./reservation-grid";
+import { completionTimes, koreaDay, reviewTargetDay, singleUnit } from "./review-target";
+import { reservationDraft, studyTicks } from "./reservation-grid";
 
 type SchedulePass = (order?: ReadonlyMap<string, number>) => ScheduleResult;
-const first = (t: Task) => t.activity === "REVIEW" && t.round_no === 1;
-const phase = (t: Task) => t.activity === "LEARN" ? 0 : t.activity === "RECALL" ? 1 : 2;
-const importance = { HIGH: 0, NORMAL: 1, LOW: 2 };
-const step = 10 * 60_000;
-const placed = (p: ScheduleResult) => new Set(p.blocks.map(b => b.task_id));
+const levels = ["HIGH", "NORMAL", "LOW"] as const;
+const importance = (course: Course) => levels.indexOf(course.priority_level);
+const phase = (task: Task) => task.activity === "LEARN" ? 0 : task.activity === "RECALL" ? 1 : 2;
+const idsOf = (plan: ScheduleResult) => new Set(plan.blocks.map(block => block.task_id));
 
-/** Compare only schedules that preserve the incumbent core and already secured HIGH courses. */
-export function reserveFirstReviews(input: ScheduleInput, allocate: SchedulePass,
-  finishOrdinary: (plan: ScheduleResult) => ScheduleResult = plan => plan): ScheduleResult {
+function compare(left: number[], right: number[]) {
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return left[i]! - right[i]!;
+  return 0;
+}
+
+/** Reserve course coverage first, then choose which of the remaining reviews to place. */
+export function reserveReviewRounds(input: ScheduleInput, allocate: SchedulePass,
+  space: (plan: ScheduleResult) => ScheduleResult): ScheduleResult {
   const initial = allocate();
   const courses = new Map(input.courses.map(c => [c.course_id, c]));
-  const tasks = new Map(input.tasks.map(t => [t.task_id, t]));
   const pending = input.tasks.filter(t => t.remaining_percent > 0);
-  const highs = input.courses.filter(c => c.priority_level === "HIGH" && pending.some(t => t.course_id === c.course_id && first(t)))
-    .sort((a,b) => a.exam_date.localeCompare(b.exam_date) || a.course_id.localeCompare(b.course_id));
-  if (initial.conflict) return finishOrdinary(initial);
-  const finished = new Set(input.tasks.filter(t => first(t) && t.remaining_percent === 0).map(t => t.course_id));
-  const core = pending.filter(t => t.tier === "CORE");
-  const baselineIds = placed(initial);
+  const reviews = pending.filter(t => t.activity === "REVIEW");
+  if (!reviews.length || pending.some(t => !courses.has(t.course_id) ||
+    !Number.isFinite(input.estimatedMinutes[t.task_id] ?? 60) || (input.estimatedMinutes[t.task_id] ?? 60) <= 0)) return space(initial);
+
+  const done = input.tasks.filter(t => t.activity === "REVIEW" && t.remaining_percent === 0);
+  const flagged = new Set(input.reviewNeededUnitIds ?? []);
+  const marked = (t: Task) => flagged.has(singleUnit(t) ?? "");
   const byDeadline = (a: Task, b: Task) => {
-    const ca = courses.get(a.course_id), cb = courses.get(b.course_id);
-    return (ca?.exam_date ?? "").localeCompare(cb?.exam_date ?? "") ||
-      importance[ca?.priority_level ?? "NORMAL"] - importance[cb?.priority_level ?? "NORMAL"] || phase(a) - phase(b);
+    const ca = courses.get(a.course_id)!, cb = courses.get(b.course_id)!;
+    return ca.exam_date.localeCompare(cb.exam_date) || importance(ca) - importance(cb) ||
+      phase(a) - phase(b) || a.round_no - b.round_no;
   };
-  // The normal allocator establishes exactly which core tasks are feasible before a reservation is attempted.
-  const coreFirst = [...pending].sort((a,b) => Number(b.tier === "CORE") - Number(a.tier === "CORE") || byDeadline(a,b));
-  const witness = core.every(t => baselineIds.has(t.task_id)) ? initial : allocate(new Map(coreFirst.map((t,i) => [t.task_id,i])));
-  const protectedCore = placed(witness);
-  const gainedCore = core.some(t => !baselineIds.has(t.task_id) && protectedCore.has(t.task_id));
-  const lostCore = core.some(t => baselineIds.has(t.task_id) && !protectedCore.has(t.task_id));
-  const base = gainedCore && !lostCore ? witness : initial;
-  // Linked course and positive estimate data are required to reason about real deadlines and tick demand.
-  if (highs.every(c => finished.has(c.course_id)) || input.courses.some(c => !Number.isFinite(Date.parse(c.exam_date + "T00:00:00+09:00"))) || pending.some(t =>
-    !courses.has(t.course_id) || !Number.isFinite(input.estimatedMinutes[t.task_id] ?? 60) ||
-    (input.estimatedMinutes[t.task_id] ?? 60) <= 0)) return finishOrdinary(base);
-  const inBase = placed(base);
-  const protectedTasks = coreFirst.filter(t => (t.tier === "CORE" || t.activity !== "REVIEW") && inBase.has(t.task_id));
-  function coverage(ids: Set<string>) {
-    const result = new Set(finished);
-    for (const id of ids) {
-      const t = tasks.get(id)!;
-      if (first(t) && courses.get(t.course_id)?.priority_level === "HIGH") result.add(t.course_id);
-    }
-    return result;
+  const ends = completionTimes(input.tasks, input.completedTaskEnds, initial.blocks);
+  const target = new Map(reviews.map(t => [t.task_id, reviewTargetDay(t, input.tasks, ends, courses.get(t.course_id)!.exam_date) ?? Infinity]));
+  const extras = [...reviews].sort((a, b) =>
+    Number(b.round_no === 2 && marked(b)) - Number(a.round_no === 2 && marked(a)) ||
+    importance(courses.get(a.course_id)!) - importance(courses.get(b.course_id)!) ||
+    a.round_no - b.round_no || target.get(a.task_id)! - target.get(b.task_id)! || byDeadline(a, b));
+  function withReservations(reserved: Task[]) {
+    const order = [...new Set([...reserved].sort(byDeadline).concat(extras).map(t => t.task_id))];
+    return allocate(new Map(order.map((id, i) => [id, i])));
   }
-  const existing = coverage(baselineIds);
-  const containsAll = (actual: Set<string>, wanted: Set<string>) => [...wanted].every(c => actual.has(c));
-  if (highs.every(c => coverage(inBase).has(c.course_id)) && containsAll(coverage(inBase), existing)) return finishOrdinary(base);
-  const lastCutoff = input.courses.reduce((last, c) => Math.max(last, Date.parse(c.exam_date + "T00:00:00+09:00")), -Infinity);
-  const ticks = studyTicks(input.windows, lastCutoff);
-  let best = base;
-  let ordinary = true;
-  let bookings = new Map<string, Reservation>();
-  const draft = reservationDraft(input, ticks, protectedTasks, bookings);
-  const coverageBefore = coverage(inBase);
-  if (draft) {
-    const draftCoverage = coverage(placed(draft));
-    if (containsAll(draftCoverage, existing) && (base !== initial || containsAll(draftCoverage, coverageBefore))) {
-      best = draft;
-      ordinary = false;
-    }
+  const core = pending.filter(t => t.tier === "CORE");
+  const witness = withReservations(core);
+  const initialIds = idsOf(initial), witnessIds = idsOf(witness);
+  const base = core.every(t => !initialIds.has(t.task_id) || witnessIds.has(t.task_id)) &&
+    core.some(t => !initialIds.has(t.task_id) && witnessIds.has(t.task_id)) ? witness : initial;
+  const baseIds = idsOf(base);
+  const required = pending.filter(t => (t.tier === "CORE" || t.activity !== "REVIEW") && baseIds.has(t.task_id));
+  const requiredIds = new Set(required.map(t => t.task_id));
+  const fixed = [...done, ...required.filter(t => t.activity === "REVIEW")];
+  const minutes = (t: Task) => 10 * Math.ceil((input.estimatedMinutes[t.task_id] ?? 60) / 10);
+
+  function breadth(selected: Task[]) {
+    const count = (round: number, level?: Course["priority_level"], checked = false) =>
+      new Set(selected.filter(t => t.round_no === round && (!checked || marked(t)) &&
+        (!level || courses.get(t.course_id)?.priority_level === level)).map(t => t.course_id)).size;
+    return [count(1), count(1, "HIGH"), count(1, "NORMAL"), count(2), count(2, undefined, true),
+      count(2, "HIGH"), count(2, "NORMAL")];
   }
-  for (const course of highs) {
-    const current = placed(best);
-    const covered = coverage(current);
-    if (covered.has(course.course_id)) continue;
-    const reviews = new Set([...current].filter(id => tasks.get(id)!.activity === "REVIEW"));
-    const candidates = pending.filter(t => t.course_id === course.course_id && first(t));
-    const sizes = new Set(candidates.map(t => Math.ceil((input.estimatedMinutes[t.task_id] ?? 60)/10)));
-    const cutoff = Date.parse(course.exam_date + "T00:00:00+09:00");
-    let score: number[] | undefined;
-    let chosen: Map<string, Reservation> | undefined;
-    function consider(trial: ScheduleResult, start: number, booking: Map<string, Reservation>, split = false) {
-      const ids = placed(trial), next = coverage(ids);
-      if (protectedTasks.some(t => !ids.has(t.task_id)) || !next.has(course.course_id) || [...covered].some(id => !next.has(id))) return;
-      const lost = [...reviews].map(id => tasks.get(id)!).filter(t => !ids.has(t.task_id));
-      const priorityLoss = (p: Course["priority_level"]) => lost.filter(t => courses.get(t.course_id)!.priority_level === p).length;
-      const ends = completionTimes(input.tasks, input.completedTaskEnds, trial.blocks);
-      let count = 0, targetError = Infinity, totalError = 0;
-      for (const b of trial.blocks) {
-        const t = tasks.get(b.task_id)!;
-        if (b.split_index || t.activity !== "REVIEW") continue;
-        count++;
-        const goal = reviewTargetDay(t, input.tasks, ends, courses.get(t.course_id)!.exam_date);
-        const deviation = goal === undefined ? 0 : Math.abs(koreaDay(Date.parse(b.start)) - goal);
-        if (first(t) && t.course_id === course.course_id && targetError === Infinity) targetError = deviation;
-        totalError += deviation;
-      }
-      const rank = [-next.size, -count, priorityLoss("HIGH"), lost.length, priorityLoss("NORMAL"), targetError, totalError, start];
-      const diff = score ? rank.findIndex((n,k) => n !== score![k]) : 0;
-      if (!score || (diff >= 0 && rank[diff]! < score[diff]!)) {
-        best = trial;
-        ordinary = split;
-        score = rank;
-        chosen = booking;
+  function quality(plan: ScheduleResult) {
+    const ids = idsOf(plan);
+    const placed = reviews.filter(t => ids.has(t.task_id));
+    const actualEnds = completionTimes(input.tasks, input.completedTaskEnds, plan.blocks);
+    const starts = new Map(plan.blocks.filter(b => !b.split_index).map(b => [b.task_id, koreaDay(Date.parse(b.start))]));
+    let error = 0, knownTargets = 0;
+    for (const t of placed) {
+      const goal = reviewTargetDay(t, input.tasks, actualEnds, courses.get(t.course_id)!.exam_date);
+      if (goal !== undefined) {
+        knownTargets++;
+        error += Math.abs(starts.get(t.task_id)! - goal);
       }
     }
-    const anchored = new Map(bookings);
-    for (const b of best.blocks) {
-      const task = tasks.get(b.task_id)!;
-      if (first(task) && covered.has(task.course_id) && !finished.has(task.course_id) && !anchored.has(task.course_id)) {
-        anchored.set(task.course_id, { start: Date.parse(b.start), length: Math.ceil((input.estimatedMinutes[task.task_id] ?? 60)/10) });
-      }
-    }
-    const protectedBookings = anchored.size > bookings.size ? [bookings, anchored] : [bookings];
-    const prereqTicks = protectedTasks.filter(t => t.course_id === course.course_id && t.round_no === 1 && t.activity !== "REVIEW")
-      .reduce((sum, t) => sum + Math.ceil((input.estimatedMinutes[t.task_id] ?? 60) / 10), 0);
-    for (const anchors of protectedBookings) for (const size of sizes) {
-      for (let i = prereqTicks; i + size <= ticks.length; i++) {
-        const start = ticks[i]!;
-        if (start + size * step > cutoff) break;
-        if (ticks[i+size-1] !== start+(size-1)*step) continue;
-        const booking = new Map(anchors).set(course.course_id, { start, length: size });
-        for (const keep of [reviews, undefined]) {
-          const trial = reservationDraft(input, ticks, protectedTasks, booking, keep);
-          if (!trial) continue;
-          consider(trial, start, booking);
-        }
-      }
-    }
-    // A long review or a fragmented calendar can require splits. Let the regular allocator verify each full plan.
-    if (!chosen) {
-      const seed = [...new Set([...current, ...coreFirst.map(t => t.task_id)])];
-      const prereqs = coreFirst.filter(t => t.course_id === course.course_id && t.round_no === 1 && t.activity !== "REVIEW");
-      for (const candidate of candidates) {
-        const bundle = [...prereqs.map(t => t.task_id), candidate.task_id];
-        const moved = new Set(bundle), rest = seed.filter(id => !moved.has(id));
-        for (let at = 0; at <= rest.length; at++) {
-          const order = [...rest.slice(0, at), ...bundle, ...rest.slice(at)];
-          const trial = allocate(new Map(order.map((id, i) => [id, i])));
-          const firstBlock = trial.blocks.find(b => b.task_id === candidate.task_id);
-          if (firstBlock) consider(trial, Date.parse(firstBlock.start), bookings, true);
-        }
-      }
-    }
-    if (chosen) bookings = chosen;
+    return [...breadth([...done, ...placed]), placed.filter(t => t.round_no === 2 && marked(t)).length,
+      ...levels.map(level => placed.filter(t => courses.get(t.course_id)!.priority_level === level).length), knownTargets, -error];
   }
-  const kept = coverage(placed(best));
-  const previouslySecured = new Set([...existing, ...coverage(inBase)]);
-  if (!containsAll(kept, previouslySecured)) return finishOrdinary(containsAll(coverage(inBase), existing) ? base : initial);
-  if (kept.size <= coverageBefore.size && containsAll(coverageBefore, existing)) return finishOrdinary(base);
-  if (!ordinary) return best;
-  const spaced = finishOrdinary(best);
-  const ids = placed(spaced);
-  return containsAll(coverage(ids), kept) && protectedTasks.every(t => ids.has(t.task_id)) ? spaced : best;
+
+  let best = space(base);
+  let bestScore = quality(best);
+  function consider(plan: ScheduleResult | undefined) {
+    if (!plan) return;
+    const ids = idsOf(plan);
+    if (!required.every(t => ids.has(t.task_id))) return;
+    const score = quality(plan);
+    if (compare(score, bestScore) > 0) { best = plan; bestScore = score; }
+  }
+  const assigned = idsOf(best);
+  if (reviews.every(t => assigned.has(t.task_id))) return best;
+
+  // At each course deadline keep the best feasible portfolio per reservation duration.
+  // Earlier courses cannot consume time twice. Durations include every unfinished R1 needed by an R2.
+  type Portfolio = { reserved: Task[]; score: number[] };
+  let portfolios = new Map<number, Portfolio>([[0, { reserved: [], score: breadth(fixed) }]]);
+  const byExam = [...input.courses].sort((a,b) => a.exam_date.localeCompare(b.exam_date) || a.course_id.localeCompare(b.course_id));
+  for (const course of byExam) {
+    const available = extras.filter(t => t.course_id === course.course_id && !requiredIds.has(t.task_id));
+    if (!available.length) continue;
+    const choices: Task[][] = [];
+    for (const t of available) {
+      if (t.round_no === 1) choices.push([t]);
+      if (t.round_no !== 2) continue;
+      const firsts = input.tasks.filter(p => p.course_id === t.course_id && p.activity === "REVIEW" && p.round_no === 1 &&
+        (singleUnit(t) ? singleUnit(p) === singleUnit(t) : p.series_id === t.series_id));
+      if (!firsts.length && !(t.review_anchor_task_id && input.completedTaskEnds?.[t.review_anchor_task_id])) continue;
+      choices.push([...firsts.filter(p => p.remaining_percent > 0 && !requiredIds.has(p.task_id)), t]);
+    }
+    const next = new Map(portfolios);
+    for (const [used, prev] of portfolios) for (const choice of choices) {
+      const total = used + choice.reduce((sum,t) => sum + minutes(t), 0);
+      const reserved = [...prev.reserved, ...choice];
+      const score = breadth([...fixed, ...reserved]);
+      const incumbent = next.get(total);
+      if (incumbent && compare(score, incumbent.score) <= 0) continue;
+      const mandatory = [...required, ...reserved];
+      const plan = withReservations(mandatory);
+      const ids = idsOf(plan);
+      if (mandatory.every(t => ids.has(t.task_id))) next.set(total, { reserved, score });
+    }
+    portfolios = next;
+  }
+  const ticks = studyTicks(input.windows, Math.max(...byExam.map(c => Date.parse(c.exam_date + "T00:00:00+09:00"))));
+  // Optional reviews can fill spare time before a core deadline on the grid. Also try the
+  // regular allocator, which can split a long review across otherwise unusable windows.
+  for (const { reserved } of portfolios.values()) {
+    const mandatory = [...required, ...reserved];
+    consider(withReservations(mandatory));
+    consider(reservationDraft(input, ticks, mandatory));
+  }
+  const spaced = space(best);
+  const spacedIds = idsOf(spaced);
+  return required.every(t => spacedIds.has(t.task_id)) && compare(quality(spaced), bestScore) >= 0 ? spaced : best;
 }

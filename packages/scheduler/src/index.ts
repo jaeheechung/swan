@@ -3,7 +3,7 @@ import type { Course, StudyUnit, Task } from "@swan/contracts";
 import { resolveCoreConflicts } from "./core-conflicts";
 import { subtractBusyWindows, type TimeWindow } from "./availability-intervals";
 import { examDayPeriods } from "./exam-day";
-import { reserveFirstReviews } from "./first-review";
+import { reserveReviewRounds } from "./first-review";
 import { nextReview, preservesCoverage } from "./interleaving";
 import { reviewAnchor, singleUnit } from "./review-target";
 import { spaceReviews } from "./review-spacing";
@@ -79,7 +79,7 @@ export function schedule(input: ScheduleInput): ScheduleResult {
     const rotated = allocateInOrder(prepared, undefined, promote, defer, true);
     return preservesCoverage(prepared.tasks, normal.blocks, rotated.blocks) ? rotated : normal;
   });
-  const finish = (plan: SchedulePlan) => reserveFirstReviews(
+  const finish = (plan: SchedulePlan) => reserveReviewRounds(
     prepared,
     order => order ? allocateInOrder(prepared, order) : plan,
     ordinary => spaceReviews(prepared, ordinary, single => allocateInOrder(single)),

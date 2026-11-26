@@ -29,25 +29,18 @@ it("실제로 마친 첫 복습은 과목 예약을 이미 충족하며 무리�
   expect(noRoom.unplaced.map(h => h.task_id)).toContain("first");
   expect(noRoom.blocks.map(b => b.task_id)).toEqual(["other", "paper"]);
 });
-it("5과목 80분 입력에서 HIGH AI와 미적분 첫 복습 배정 결과를 확인한다", () => {
+it("5과목 80분 입력에서 모든 과목의 1차와 같은 중단원 2차를 마감 전에 확보한다", () => {
   const data = fiveCourses(80);
-  const lastExam = Math.max(...data.courses.map(c => Date.parse(c.exam_date + "T00:00:00+09:00")));
-  const before = reservationDraft(data, studyTicks(data.windows, lastExam), data.tasks.filter(t => t.tier === "CORE"), new Map());
-  expect(before).toBeDefined();
-  const originalIds = new Set(before!.blocks.map(b => b.task_id));
-  const originalReviews = data.tasks.filter(t => t.activity === "REVIEW" && originalIds.has(t.task_id));
-  expect(originalReviews).toHaveLength(14);
-  expect(originalReviews.filter(t => t.course_id === "FIN")).toHaveLength(3);
-  expect(originalReviews.filter(t => t.course_id === "CAL")).toHaveLength(0);
   const result = schedule(data);
   const ids = new Set(result.blocks.map(b => b.task_id));
   const kept = data.tasks.filter(t => ids.has(t.task_id));
-  const count = (c: string) => kept.filter(t => t.course_id === c && t.activity === "REVIEW" && t.round_no === 1).length;
   expect(kept.filter(t => t.tier === "CORE")).toHaveLength(26);
-  expect(kept.filter(t => t.activity === "REVIEW")).toHaveLength(14);
-  expect(kept.filter(t => t.course_id === "FIN" && t.activity === "REVIEW")).toHaveLength(2);
-  expect(kept.filter(t => t.course_id === "CAL" && t.activity === "REVIEW")).toHaveLength(1);
-  expect(kept.filter(t => t.course_id === "AI" && t.activity === "REVIEW")).toHaveLength(7);
+  for (const course of data.courses) {
+    const reviews = kept.filter(t => t.course_id === course.course_id && t.activity === "REVIEW");
+    const second = reviews.find(t => t.round_no === 2);
+    expect(second).toBeDefined();
+    expect(reviews.some(t => t.task_id === second!.review_anchor_task_id && t.round_no === 1)).toBe(true);
+  }
   const sorted = [...result.blocks].sort((a,b) => Date.parse(a.start) - Date.parse(b.start));
   let previousEnd = -Infinity, study = 0;
   for (const b of sorted) {
@@ -62,19 +55,18 @@ it("5과목 80분 입력에서 HIGH AI와 미적분 첫 복습 배정 결과를 
     expect(study).toBeLessThanOrEqual(60);
     previousEnd = end;
   }
-  expect(count("CAL")).toBe(1);
-  expect(count("AI")).toBeGreaterThanOrEqual(1);
 });
 
-it("60분 입력에서도 우선순위가 낮은 과목의 남은 자리가 너무 늦으면 다른 HIGH의 추가 복습을 양보한다", () => {
+it("60분 입력에서 핵심 26건과 전 과목의 1차를 지키고 남는 자리에 2차를 배정한다", () => {
   const data = fiveCourses(60);
   const result = schedule(data);
   const ids = new Set(result.blocks.map(b => b.task_id));
   const kept = data.tasks.filter(t => ids.has(t.task_id));
   expect(kept.filter(t => t.tier === "CORE")).toHaveLength(26);
-  expect(kept.filter(t => t.activity === "REVIEW")).toHaveLength(9);
-  expect(kept.filter(t => t.course_id === "CAL" && t.activity === "REVIEW")).toHaveLength(1);
-  expect(kept.some(t => t.course_id === "AI" && t.activity === "REVIEW" && t.round_no === 1)).toBe(true);
+  const reviews = kept.filter(t => t.activity === "REVIEW");
+  expect(new Set(reviews.filter(t => t.round_no === 1).map(t => t.course_id)).size).toBe(5);
+  expect(reviews.some(t => t.round_no === 2)).toBe(true);
+  expect(result.unplaced.some(hold => data.tasks.find(t => t.task_id === hold.task_id)?.round_no === 2)).toBe(true);
 });
 
 it("재계획으로 완료된 기출은 다시 배정하지 않고 첫 복습 잔여량만 미래에 예약한다", () => {
@@ -126,8 +118,50 @@ it("예약 시점에 동률인 첫 복습은 실제로 한 자리만 남을 때�
     const data = { ...input, tasks: reviews, estimatedMinutes: { u1: 20, u2: 20 }, reviewNeededUnitIds: ["u2"],
       windows: [{ start: input.now, end: new Date(start + minutes * 60_000).toISOString() }] };
     const ticks = studyTicks(data.windows, Infinity);
-    return reservationDraft(data, ticks, [], new Map([["high", { start, length: 2 }]]))?.blocks.map(b => b.task_id);
+    return reservationDraft(data, ticks, [])?.blocks.map(b => b.task_id);
   }
   expect(reserve(20)).toEqual(["u2"]);
   expect(reserve(40)).toEqual(["u1", "u2"]);
+});
+
+function twoRoundInput(minutes: number, firstDone = false) {
+  const tasks = courses.flatMap(c => ["a", "b"].flatMap(suffix => {
+    const unit = c.course_id + suffix;
+    return [1, 2].map(round => {
+      const item = task(unit + round, c.course_id, "REVIEW", firstDone && round === 1 ? 0 : 100);
+      return { ...item, series_id: unit, round_no: round, review_anchor_task_id: round === 2 ? unit + "1" : null,
+        items: [{ ...item.items[0]!, scope_ref: { kind: "UNIT" as const, id: unit } }] };
+    });
+  }));
+  return { ...input, tasks, estimatedMinutes: Object.fromEntries(tasks.map(t => [t.task_id, 10])),
+    windows: [{ start: input.now, end: new Date(Date.parse(input.now) + minutes * 60_000).toISOString() }] };
+}
+
+it("두 과목의 1차를 확보한 다음 같은 중단원 2차를 과목별로 한 번씩 배정한다", () => {
+  const data = twoRoundInput(40);
+  const plan = schedule(data);
+  const ids = plan.blocks.map(b => b.task_id);
+  for (const course of courses) {
+    const second = data.tasks.find(t => t.course_id === course.course_id && t.round_no === 2 && ids.includes(t.task_id));
+    expect(second).toBeDefined();
+    expect(ids.indexOf(second!.review_anchor_task_id!)).toBeGreaterThanOrEqual(0);
+    expect(ids.indexOf(second!.review_anchor_task_id!)).toBeLessThan(ids.indexOf(second!.task_id));
+  }
+  expect(plan.unplaced).toHaveLength(4);
+});
+
+it("1차를 끝낸 뒤 체크된 NORMAL의 보류 2차가 미체크 HIGH보다 먼저다", () => {
+  const data = twoRoundInput(10, true);
+  const original = schedule(data);
+  expect(original.blocks[0]!.task_id).toMatch(/^high/);
+  const updated = schedule({ ...data, reviewNeededUnitIds: ["lowb"] });
+  expect(original.unplaced.map(h => h.task_id)).toContain("lowb2");
+  expect(updated.blocks.map(b => b.task_id)).toEqual(["lowb2"]);
+  expect(schedule({ ...data, reviewNeededUnitIds: ["lowb", "higha"] }).blocks[0]!.task_id).toBe("higha2");
+});
+
+it("2차 체크가 있어도 다른 과목의 유일한 1차 자리를 빼앗지 않는다", () => {
+  const data = twoRoundInput(20);
+  const plan = schedule({ ...data, reviewNeededUnitIds: ["lowa"] });
+  expect(plan.blocks.map(b => b.task_id).sort()).toEqual(["higha1", "lowa1"]);
 });
