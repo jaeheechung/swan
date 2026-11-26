@@ -23,7 +23,10 @@ import {
   type ParseProblemListResult,
   type ParseSyllabusResult,
   type PlanContext,
+  type ReadSyllabusInput,
   StudyIntensity,
+  SYLLABUS_INPUT_LIMITS,
+  SyllabusFileMime,
   type SwanAgent,
   TaskBlockMeta,
 } from "./types";
@@ -39,7 +42,7 @@ export interface AgentIssue {
 
 export class AgentOutputError extends Error {
   constructor(
-    public readonly step: "parseSyllabus" | "parseProblemList" | "buildInitialTasks" | "buildExtraTasks",
+    public readonly step: "parseSyllabus" | "readSyllabus" | "parseProblemList" | "buildInitialTasks" | "buildExtraTasks",
     public readonly issues: AgentIssue[],
   ) {
     super(`에이전트 출력 검증 실패(${step}): ${issues.map((i) => i.message).join(" / ")}`);
@@ -75,6 +78,46 @@ function requireText(text: string) {
   if (!text.trim()) throw new AgentInputError("붙여넣은 외부 AI 텍스트가 비어 있습니다");
 }
 
+/** #166 실제 실라버스 입력: 파일·텍스트 중 하나 이상, 형식·개수·크기·길이 제한. 모델을 부르기 전에 막는다 */
+function requireSyllabusInput(input: ReadSyllabusInput) {
+  const L = SYLLABUS_INPUT_LIMITS;
+  const files = input.files ?? [];
+  const text = input.text?.trim() ?? "";
+  if (!files.length && !text) throw new AgentInputError("실라버스 파일이나 텍스트를 하나 이상 넣어 주세요");
+  if (files.length > L.maxFiles) throw new AgentInputError(`파일은 최대 ${L.maxFiles}개까지 올릴 수 있습니다`);
+  for (const f of files) {
+    if (!SyllabusFileMime.safeParse(f.mime_type).success) {
+      throw new AgentInputError(`${f.name}: PDF·PNG·JPEG·WebP 파일만 읽을 수 있습니다`);
+    }
+    if (!f.data?.byteLength) throw new AgentInputError(`${f.name}: 빈 파일입니다`);
+  }
+  const total = files.reduce((sum, f) => sum + f.data.byteLength, 0);
+  if (total > L.maxTotalBytes) throw new AgentInputError(`파일 크기 합계가 ${Math.round(L.maxTotalBytes / 1024 / 1024)}MB를 넘습니다`);
+  if (text.length > L.maxTextChars) throw new AgentInputError(`텍스트는 ${L.maxTextChars}자 이하로 넣어 주세요`);
+  if ((input.exam_scope?.trim().length ?? 0) > L.maxScopeChars) throw new AgentInputError(`시험범위는 ${L.maxScopeChars}자 이하로 적어 주세요`);
+}
+
+/** 실라버스 해석 결과(텍스트·파일 공통): 형식, 참조, 요청한 과목 소속을 확인 */
+function checkSyllabus(step: "parseSyllabus" | "readSyllabus", course: Course, ctx: PlanContext, raw: unknown): ParseSyllabusResult {
+  const out = parseOrThrow<ParseSyllabusResult>(
+    step,
+    z.object({ chapters: z.array(Chapter), units: z.array(StudyUnit), warnings: Warnings }),
+    raw,
+  );
+  checkPlan(
+    step,
+    { ...emptyPlan(ctx), chapters: [...ctx.chapters, ...out.chapters], units: [...ctx.units, ...out.units] },
+    [
+      ...wrongCourse("챕터", out.chapters.map((c) => ({ id: c.chapter_id, course_id: c.course_id })), course),
+      // 새 단원은 이번에 만든 챕터에만 붙어야 함
+      ...out.units
+        .filter((u) => !out.chapters.some((c) => c.chapter_id === u.chapter_id))
+        .map((u): AgentIssue => ({ code: "WRONG_COURSE", id: u.unit_id, message: `단원(${u.name})이 이번 해석 결과의 챕터에 속하지 않습니다` })),
+    ],
+  );
+  return out;
+}
+
 /** agent 내부 생성 경로가 공유하는 과업 출력 검증. */
 export function checkTasks(step: AgentOutputError["step"], ctx: PlanContext, existing: Task[], raw: BuildTasksResult): BuildTasksResult {
   const out = parseOrThrow(step, z.object({ tasks: z.array(Task), meta: z.array(TaskBlockMeta) }), raw);
@@ -102,24 +145,12 @@ export function withValidation(inner: SwanAgent): SwanAgent {
   return {
     async parseSyllabus(course, kind, text, ctx) {
       requireText(text);
-      const raw = await inner.parseSyllabus(course, kind, text, ctx);
-      const out = parseOrThrow<ParseSyllabusResult>(
-        "parseSyllabus",
-        z.object({ chapters: z.array(Chapter), units: z.array(StudyUnit), warnings: Warnings }),
-        raw,
-      );
-      checkPlan(
-        "parseSyllabus",
-        { ...emptyPlan(ctx), chapters: [...ctx.chapters, ...out.chapters], units: [...ctx.units, ...out.units] },
-        [
-          ...wrongCourse("챕터", out.chapters.map((c) => ({ id: c.chapter_id, course_id: c.course_id })), course),
-          // 새 단원은 이번에 만든 챕터에만 붙어야 함
-          ...out.units
-            .filter((u) => !out.chapters.some((c) => c.chapter_id === u.chapter_id))
-            .map((u): AgentIssue => ({ code: "WRONG_COURSE", id: u.unit_id, message: `단원(${u.name})이 이번 해석 결과의 챕터에 속하지 않습니다` })),
-        ],
-      );
-      return out;
+      return checkSyllabus("parseSyllabus", course, ctx, await inner.parseSyllabus(course, kind, text, ctx));
+    },
+
+    async readSyllabus(course, input, ctx) {
+      requireSyllabusInput(input);
+      return checkSyllabus("readSyllabus", course, ctx, await inner.readSyllabus(course, input, ctx));
     },
 
     async parseProblemList(course, text, ctx) {
