@@ -146,3 +146,61 @@ describe("앱 에이전트 선택 (LLM_PROVIDER)", () => {
     expect(() => createSwanAgent({ LLM_PROVIDER: "gemini", GEMINI_API_KEY: "k" })).not.toThrow();
   });
 });
+
+describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
+  const pdf = (name = "강의계획서.pdf", bytes = 1024) => ({ name, mime_type: "application/pdf" as const, data: new Uint8Array(bytes).fill(37) });
+  const png = (name = "목차.png") => ({ name, mime_type: "image/png" as const, data: new Uint8Array([137, 80, 78, 71]) });
+  const read = (scope_source: string, extra: object = {}) => ({
+    chapters: [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }],
+    warnings: [], scope_source, ...extra,
+  });
+
+  it("파일을 본문 앞에 함께 보내고(base64), 시험범위와 파일 이름을 지시에 넣는다", async () => {
+    const { agent, calls } = agentWith(read("USER_INPUT"));
+    const r = await agent.readSyllabus(ai, { files: [pdf(), png()], exam_scope: "3~7주차" }, empty());
+    const body = JSON.parse(String(calls[0]!.init.body));
+    const parts = body.contents[0].parts;
+    expect(parts.slice(0, 2).map((p: { inlineData: { mimeType: string } }) => p.inlineData.mimeType)).toEqual(["application/pdf", "image/png"]);
+    expect(parts[1].inlineData.data).toBe(Buffer.from([137, 80, 78, 71]).toString("base64"));
+    expect(parts[2].text).toContain("시험범위: 3~7주차");
+    expect(parts[2].text).toContain("강의계획서.pdf, 목차.png");
+    expect(body.generationConfig.responseJsonSchema.properties).toHaveProperty("scope_source");
+    expect(r.units.map((u) => [u.name, u.display_order])).toEqual([["1.1 비정보 탐색", 1], ["1.2 휴리스틱 탐색", 2]]);
+    expect(r.warnings).toEqual([]);
+  });
+
+  it("시험범위를 못 찾아 전체를 넣었으면 확인을 안내하고, 계획서 범위를 따랐으면 알린다", async () => {
+    const whole = await agentWith(read("WHOLE_COURSE")).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+    expect(whole.warnings).toContainEqual(expect.stringContaining("시험범위를 정하지 못해"));
+    const doc = await agentWith(read("DOCUMENT")).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+    expect(doc.warnings).toContainEqual(expect.stringContaining("강의계획서에 적힌 시험범위"));
+  });
+
+  it("파일 없이 붙여넣은 강의계획서 텍스트만으로도 읽는다", async () => {
+    const { agent, calls } = agentWith(read("DOCUMENT"));
+    await agent.readSyllabus(ai, { files: [], text: "3주차 비정보 탐색 / 4주차 휴리스틱 탐색" }, empty());
+    const parts = JSON.parse(String(calls[0]!.init.body)).contents[0].parts;
+    expect(parts).toHaveLength(1);
+    expect(parts[0].text).toContain("3주차 비정보 탐색");
+  });
+
+  it.each([
+    ["아무것도 없음", { files: [] }, "하나 이상"],
+    ["파일 6개", { files: Array.from({ length: 6 }, (_, i) => png(`p${i}.png`)) }, "최대 5개"],
+    ["지원하지 않는 형식", { files: [{ name: "a.docx", mime_type: "application/msword", data: new Uint8Array([1]) }] }, "PDF·PNG·JPEG·WebP"],
+    ["빈 파일", { files: [{ ...pdf(), data: new Uint8Array() }] }, "빈 파일"],
+    ["합계 20MB 초과", { files: [pdf("a.pdf", 11 * 1024 * 1024), pdf("b.pdf", 10 * 1024 * 1024)] }, "20MB"],
+    ["시험범위 200자 초과", { files: [pdf()], exam_scope: "가".repeat(201) }, "200자"],
+  ])("%s → 모델을 부르기 전에 입력 오류", async (_name, input, message) => {
+    const { agent, calls } = agentWith(read("USER_INPUT"));
+    await expect(agent.readSyllabus(ai, input as never, empty())).rejects.toThrow(message);
+    await expect(agent.readSyllabus(ai, input as never, empty())).rejects.toBeInstanceOf(AgentInputError);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("LLM_PROVIDER가 gemini가 아니면 파일을 읽지 않고 mock 예시를 돌려준다고 알린다", async () => {
+    const r = await createSwanAgent({ LLM_PROVIDER: "mock" }).readSyllabus(ai, { files: [pdf()] }, empty());
+    expect(r.warnings).toContainEqual(expect.stringContaining("[mock] 올린 파일"));
+    expect(r.units.length).toBeGreaterThan(0);
+  });
+});
