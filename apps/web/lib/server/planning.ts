@@ -19,6 +19,7 @@ import {
 import { schedule } from "@swan/scheduler";
 import { completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
 import { buildOverview, buildScheduleView, type ScheduleView, scopeLabels } from "./views";
+import { taskCompletionEnds } from "./task-completions";
 
 const contextOf = (plan: PlanData): PlanContext => ({
   courses: plan.courses,

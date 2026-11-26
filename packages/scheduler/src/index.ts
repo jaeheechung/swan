@@ -7,6 +7,8 @@ import type { Course, Task } from "@swan/contracts";
 import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
 export type { AvailabilityWindow, WeeklyAvailability } from "./dated-availability";
 
+import { spaceReviews } from "./review-spacing";
+
 export const MAX_BLOCK_MINUTES = 60;
 const ALLOCATION_MINUTES = 10;
 
