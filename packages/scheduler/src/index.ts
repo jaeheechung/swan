@@ -34,6 +34,8 @@ export interface ScheduleBlock {
 export interface ScheduleInput extends AvailabilityChanges {
   now: string;
   courses: Course[];
+  /** 과목별로 확인된 시험 종료 시각(시간대 포함 ISO 8601). */
+  examEndByCourseId?: Readonly<Record<string, string>>;
   tasks: Task[];
   /** task_id → 잔여 예상시간(분). 예상시간 보정(F08)은 별도 모듈 */
   estimatedMinutes: Record<string, number>;
