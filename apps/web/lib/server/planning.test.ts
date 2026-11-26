@@ -33,6 +33,7 @@ import {
   replan,
   requestExtraBlocks,
   saveAvailabilityAndReplan,
+  saveWeeklyAvailabilityAndReplan,
   submitDailyReview,
   submitExternalSource,
   submitProgressAndReplan,
@@ -1240,6 +1241,106 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
       expect(input.completedUnitIds).toContain(unit);
       expect(input.completedTaskEnds).toEqual({ [a!.task_id]: done.record.created_at });
+    });
+  });
+
+  describe("주간 가용시간 (F01, #92 · 설계 정리 D1)", () => {
+    const NOW = new Date("2026-11-30T11:30:00.000Z"); // KST 11-30(월) 20:30
+    const MON_19_22 = [{ weekday: "MON" as const, start: "19:00", end: "22:00" }];
+    const EVERY_DAY_19_22 = (["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"] as const).map((weekday) => ({ weekday, start: "19:00", end: "22:00" }));
+    const span = (w: { start: string; end: string }) => [w.start, w.end];
+    const expectInside = (blocks: { start: string; end: string }[], windows: { start: string; end: string }[]) => {
+      for (const b of blocks) {
+        expect(windows.some((w) => new Date(b.start) >= new Date(w.start) && new Date(b.end) <= new Date(w.end))).toBe(true);
+      }
+    };
+
+    it("월요일 19~22시 입력은 패턴 그대로 저장되고, 스케줄러가 시험일까지 각 월요일로 펼쳐 배정 — 지난 시간에는 새 배정 없음", async () => {
+      const r = await saveWeeklyAvailabilityAndReplan(repo, OWNER, MON_19_22, NOW);
+      expect(r.weekly).toEqual(MON_19_22);
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual([{ weekday: 1, start_minute: 1140, end_minute: 1320 }]);
+      // 요일 패턴을 저장하면 날짜 구간 입력은 비움 (둘 중 하나만)
+      expect(await repo.listAvailability(OWNER)).toEqual([]);
+      const expected = [
+        ["2026-11-30T10:00:00.000Z", "2026-11-30T13:00:00.000Z"],
+        ["2026-12-07T10:00:00.000Z", "2026-12-07T13:00:00.000Z"],
+        ["2026-12-14T10:00:00.000Z", "2026-12-14T13:00:00.000Z"],
+      ];
+      expect(r.windows.map(span)).toEqual(expected);
+      expect(r.schedule.windows).toEqual(r.windows);
+
+      expect(r.schedule.blocks.length).toBeGreaterThan(0);
+      expectInside(r.schedule.blocks, r.windows);
+      for (const b of r.schedule.blocks) expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(NOW.getTime());
+      // 오늘 구간은 일부 지났어도 쓰고, 첫 배정은 now부터
+      expect(r.schedule.blocks[0]!.start).toBe(NOW.toISOString());
+    });
+
+    it("주간 입력으로 저장한 패턴으로 최초 계획도 만든다", async () => {
+      const c2 = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18", priority_level: "NORMAL" });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c2.course_id, kind: "SYLLABUS", text: "Ch.1 벡터공간 ..." });
+      const saved = await saveWeeklyAvailabilityAndReplan(repo, OWNER, EVERY_DAY_19_22, NOW);
+
+      const v = await buildInitialPlan(repo, agent, OWNER, [c2.course_id], NOW);
+      const c2Blocks = v.blocks.filter((b) => b.task.course_id === c2.course_id);
+      expect(c2Blocks.length).toBeGreaterThan(0);
+      expectInside(v.blocks, saved.windows);
+      for (const b of v.blocks) expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(NOW.getTime());
+    });
+
+    it("과목이 없을 때 저장한 패턴도, 나중에 과목을 추가하면 다시 보내지 않아도 새 시험일까지 펼쳐진다", async () => {
+      const other = "owner-weekly-empty";
+      await repo.ensureUser(other, "과목 없음");
+      const r = await saveWeeklyAvailabilityAndReplan(repo, other, MON_19_22, NOW);
+      expect(r.windows).toEqual([]); // 시험일이 없어 펼칠 기간이 없음
+      expect(r.schedule.blocks).toHaveLength(0);
+
+      await repo.createCourse(other, { name: "통계", exam_date: "2026-12-10", priority_level: "NORMAL" });
+      const v = await getScheduleView(repo, other, NOW);
+      expect(v.windows.map((w) => w.start)).toEqual(["2026-11-30T10:00:00.000Z", "2026-12-07T10:00:00.000Z"]);
+    });
+
+    it("시험 당일(12-20 KST)에는 배정이 없다 — 펼친 구간에는 시험 당일도 있지만 과목별 마감은 시험일 0시(KST)", async () => {
+      const r = await saveWeeklyAvailabilityAndReplan(repo, OWNER, EVERY_DAY_19_22, NOW);
+      const examDayStart = new Date("2026-12-19T15:00:00.000Z"); // 12-20 00:00 KST
+      // 스케줄러는 어제(11-29)부터 마지막 시험일(12-20)까지 펼침
+      expect(r.windows[0]!.start).toBe("2026-11-29T10:00:00.000Z");
+      expect(r.windows.at(-1)!.end).toBe("2026-12-20T13:00:00.000Z");
+      expect(r.schedule.blocks.length).toBeGreaterThan(0);
+      for (const b of r.schedule.blocks) expect(new Date(b.end) <= examDayStart).toBe(true);
+    });
+
+    it("weekly: []는 가용시간을 비우고 앞으로의 배정은 보류 후보로 (보류 ≠ 삭제)", async () => {
+      const r = await saveWeeklyAvailabilityAndReplan(repo, OWNER, [], NOW);
+      expect(r.windows).toEqual([]);
+      expect(await repo.listAvailability(OWNER)).toEqual([]);
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual([]);
+      expect(r.schedule.blocks).toHaveLength(0);
+      expect(r.schedule.holds.length).toBeGreaterThan(0);
+      expect((await repo.loadPlanData(OWNER)).tasks.length).toBeGreaterThan(0);
+    });
+
+    it("저장 후 재계획이 실패하면 요일 패턴도 날짜 구간도 바뀌지 않는다", async () => {
+      const before = [await repo.listAvailability(OWNER), await repo.listWeeklyAvailability(OWNER)];
+      await expect(saveWeeklyAvailabilityAndReplan(failingReplanOnce(repo), OWNER, MON_19_22, NOW)).rejects.toThrow("재계획 실패 주입");
+      expect([await repo.listAvailability(OWNER), await repo.listWeeklyAvailability(OWNER)]).toEqual(before);
+    });
+
+    it("기존 날짜 구간 입력은 그대로 — 합치지 않고 저장, 저장하면 요일 패턴은 비움", async () => {
+      await saveWeeklyAvailabilityAndReplan(repo, OWNER, MON_19_22, NOW);
+      const windows = [
+        { start: "2026-12-03T09:00:00Z", end: "2026-12-03T10:00:00Z" },
+        { start: "2026-12-03T10:00:00Z", end: "2026-12-03T11:00:00Z" },
+      ];
+      const r = await saveAvailabilityAndReplan(repo, OWNER, windows, at("08:00"));
+      expect(Object.keys(r).sort()).toEqual(["schedule", "windows"]);
+      expect(r.windows.map(span)).toEqual([
+        ["2026-12-03T09:00:00.000Z", "2026-12-03T10:00:00.000Z"],
+        ["2026-12-03T10:00:00.000Z", "2026-12-03T11:00:00.000Z"],
+      ]);
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual([]);
+      // 화면용 구간은 맞닿은 날짜 구간을 합쳐 보여 줌
+      expect(r.schedule.windows.map(span)).toEqual([["2026-12-03T09:00:00.000Z", "2026-12-03T11:00:00.000Z"]]);
     });
   });
 

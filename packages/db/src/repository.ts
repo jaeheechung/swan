@@ -78,6 +78,7 @@ import {
   ReviewInput,
   type ScheduleBlockRecord,
   TaskCompletion,
+  WeeklyAvailabilitySlot,
   TaskPlanMeta,
   type TimerEventType,
 } from "./types";
@@ -134,6 +135,16 @@ const WindowInput = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type WindowInput = z.input<typeof WindowInput>;
+
+/** 요일·시작 순 (같은 입력이면 같은 순서) */
+async function listWeekly(db: Pick<Db, "weeklyAvailabilitySlot">, ownerId: string): Promise<WeeklyAvailabilitySlot[]> {
+  const rows = await db.weeklyAvailabilitySlot.findMany({
+    where: { user_id: ownerId },
+    orderBy: [{ weekday: "asc" }, { start_minute: "asc" }, { end_minute: "asc" }],
+    select: { weekday: true, start_minute: true, end_minute: true },
+  });
+  return rows.map((r) => WeeklyAvailabilitySlot.parse(r));
+}
 
 const BlockInput = z.object({
   task_id: z.string().min(1),
@@ -443,6 +454,7 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.extraRequest.deleteMany({ where: { owner_id: userId } });
         await tx.scheduleBlock.deleteMany({ where: { user_id: userId } });
         await tx.availabilityWindow.deleteMany({ where: { user_id: userId } });
+        await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
     },
@@ -680,6 +692,22 @@ function buildRepository(db: Db, scope: Scope) {
     async listAvailability(ownerId: string): Promise<AvailabilityWindow[]> {
       const rows = await c.availabilityWindow.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
       return rows.map(toAvailabilityWindow);
+    },
+
+    /** 요일별 패턴 교체 (#92, 설계 정리 D1). 펼치지 않고 그대로 저장 — 재계획 때 스케줄러가 시험일까지 펼침 */
+    async replaceWeeklyAvailability(ownerId: string, slots: WeeklyAvailabilitySlot[]): Promise<WeeklyAvailabilitySlot[]> {
+      const parsed = z.array(WeeklyAvailabilitySlot).parse(slots);
+      return exclusive(ownerId, async (tx) => {
+        await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: ownerId } });
+        await tx.weeklyAvailabilitySlot.createMany({
+          data: parsed.map((w) => ({ slot_id: newId("wslot"), user_id: ownerId, ...w })),
+        });
+        return listWeekly(tx, ownerId);
+      });
+    },
+
+    async listWeeklyAvailability(ownerId: string): Promise<WeeklyAvailabilitySlot[]> {
+      return listWeekly(c, ownerId);
     },
 
     // ── 배정·보류 후보 (구현 가정) ──

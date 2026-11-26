@@ -1139,6 +1139,35 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     });
   });
 
+  describe("요일별 가용시간 패턴 (#92 · 설계 정리 D1)", () => {
+    it("패턴을 통째로 교체하고 요일·시작 순으로 돌려준다, 다른 사용자와 섞이지 않고 데모 초기화로 지워진다", async () => {
+      await repo.ensureUser(OTHER, "다른 사용자");
+      await repo.replaceWeeklyAvailability(OTHER, [{ weekday: 3, start_minute: 600, end_minute: 660 }]);
+      await repo.replaceWeeklyAvailability(OWNER, [{ weekday: 0, start_minute: 0, end_minute: 60 }]);
+      const saved = await repo.replaceWeeklyAvailability(OWNER, [
+        { weekday: 1, start_minute: 1140, end_minute: 1320 },
+        { weekday: 0, start_minute: 1380, end_minute: 1440 },
+        { weekday: 1, start_minute: 420, end_minute: 480 },
+      ]);
+      const expected = [
+        { weekday: 0, start_minute: 1380, end_minute: 1440 },
+        { weekday: 1, start_minute: 420, end_minute: 480 },
+        { weekday: 1, start_minute: 1140, end_minute: 1320 },
+      ];
+      expect(saved).toEqual(expected);
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual(expected);
+      expect(await repo.listWeeklyAvailability(OTHER)).toEqual([{ weekday: 3, start_minute: 600, end_minute: 660 }]);
+      await repo.resetUserData(OWNER);
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual([]);
+    });
+
+    it("요일·분 범위 밖이거나 시작 ≥ 종료면 저장하지 않는다", async () => {
+      await expect(repo.replaceWeeklyAvailability(OWNER, [{ weekday: 7, start_minute: 0, end_minute: 60 }])).rejects.toThrow();
+      await expect(repo.replaceWeeklyAvailability(OWNER, [{ weekday: 1, start_minute: 600, end_minute: 600 }])).rejects.toThrow();
+      await expect(repo.replaceWeeklyAvailability(OWNER, [{ weekday: 1, start_minute: 0, end_minute: 1441 }])).rejects.toThrow();
+    });
+  });
+
   describe("실제 완료 시각 (F07·F09, #96 · 설계 정리 D2)", () => {
     // 기록 created_at은 DB 시계(실제 현재 시각)라, 배정 종료를 쓰는 경우는 그보다 이른 날짜의 배정으로 확인한다
     const NOW = "2026-11-01T13:00:00.000Z";

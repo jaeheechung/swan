@@ -45,6 +45,20 @@ export const AvailabilityWindow = z
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type AvailabilityWindow = z.infer<typeof AvailabilityWindow>;
 
+/**
+ * 구현 가정: 요일별 공부 가능 시간 패턴 한 구간 (#92, 설계 정리 D1). 날짜로 펼치는 일은 스케줄러(weeklyWindows)가 함.
+ * 요일은 한국 시각 0=일요일 ~ 6=토요일, 시각은 자정부터 분(종료 1440 = 그날 끝) — 스케줄러 WeeklyAvailability와 같은 표현.
+ * 자정을 넘는 구간은 받지 않음 (API가 "~24:00"과 다음 요일 "00:00~"으로 나눠 받고, 스케줄러가 맞닿은 구간을 이어 씀).
+ */
+export const WeeklyAvailabilitySlot = z
+  .object({
+    weekday: z.number().int().min(0).max(6),
+    start_minute: z.number().int().min(0).max(1439),
+    end_minute: z.number().int().min(1).max(1440),
+  })
+  .refine((s) => s.start_minute < s.end_minute, "시작 시각이 종료 시각보다 빨라야 합니다");
+export type WeeklyAvailabilitySlot = z.infer<typeof WeeklyAvailabilitySlot>;
+
 /** 구현 가정: 시각별 배정 (Data §9 참고안) */
 export const ScheduleBlockRecord = z.object({
   block_id: Id,

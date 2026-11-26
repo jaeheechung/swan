@@ -40,8 +40,9 @@ import {
   type TaskPlanMeta,
   type WindowInput,
 } from "@swan/db";
-import { type ScheduleInput, schedule } from "@swan/scheduler";
+import { listAvailableWindows, type ScheduleInput, schedule } from "@swan/scheduler";
 import { completedTaskEnds, completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
+import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
   type AddedTask,
   buildOverview,
@@ -50,6 +51,7 @@ import {
   reviewStatusOf,
   type ScheduleView,
   scopeLabels,
+  type TimeRange,
   summarizeTasks,
 } from "./views";
 
@@ -104,7 +106,8 @@ export interface ReplanInput {
   input: ScheduleInput;
   plan: PlanData;
   meta: TaskPlanMeta[];
-  availability: AvailabilityWindow[];
+  /** 화면용 공부 가능 구간 (날짜 구간 + 펼친 요일 패턴) */
+  availability: TimeRange[];
 }
 
 /**
@@ -122,14 +125,16 @@ export interface ReplanInput {
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, availability, locked, completions, supplementalIds] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, completions, supplementalIds] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
+    r.listWeeklyAvailability(ownerId),
     r.listLockedBlocks(ownerId, nowIso),
     r.listTaskCompletions(ownerId),
     r.listSupplementalTaskIds(ownerId),
   ]);
+  const weeklyWindows = weekly.map(toSchedulerWeekly);
   const supplemental = new Set(supplementalIds);
 
   const lockedTaskIds = new Set(locked.map((b) => b.task_id));
@@ -151,9 +156,11 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     completedTaskEnds: completedTaskEnds(plan.tasks, completions),
     inProgressTasks: plan.tasks.filter((t) => lockedTaskIds.has(t.task_id)),
     completedUnitIds: completedUnitIds(plan.tasks, supplemental),
-    windows: availability,
+    windows,
+    weeklyWindows,
     busy: locked,
   };
+  const availability = listAvailableWindows({ windows, weeklyWindows, courses: plan.courses }, nowIso);
   return { input, plan, meta, availability };
 }
 
@@ -170,15 +177,18 @@ export async function replanLocked(r: LockedRepository, ownerId: string, now: Da
 
 /** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */
 export async function getScheduleView(repo: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  const [plan, meta, availability, blocks, holds, marks] = await Promise.all([
+  const [plan, meta, windows, weekly, blocks, holds, marks] = await Promise.all([
     repo.loadPlanData(ownerId),
     repo.listTaskMeta(ownerId),
     repo.listAvailability(ownerId),
+    repo.listWeeklyAvailability(ownerId),
     repo.listScheduleBlocks(ownerId),
     repo.listHoldCandidates(ownerId),
     repo.listReviewMarks(ownerId),
   ]);
-  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds, marks });
+  const nowIso = now.toISOString();
+  const availability = listAvailableWindows({ windows, weeklyWindows: weekly.map(toSchedulerWeekly), courses: plan.courses }, nowIso);
+  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks, holds, marks });
 }
 
 // ───────────────────────── F01 과목 수정·삭제 ─────────────────────────
@@ -588,8 +598,10 @@ export async function submitDailyReview(repo: Repository, ownerId: string, input
 // ───────────────────────── 가용시간 ─────────────────────────
 
 /**
- * 가용시간 교체 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
+ * 가용시간(날짜 구간) 교체 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
  * 구현 가정: 저장과 재계획을 한 트랜잭션으로 — 재계획이 실패하면 가용시간도 바뀌지 않아 그대로 다시 요청하면 됨.
+ * 구현 가정(설계 정리 D1): 날짜 구간과 요일 패턴은 둘 중 하나만 쓰는 입력 방식 — 날짜 구간을 저장하면 요일 패턴을 비움
+ *   (PUT 한 번이 사용자의 가용시간 전체를 바꾸는 규칙 유지).
  */
 export async function saveAvailabilityAndReplan(
   repo: Repository,
@@ -599,7 +611,31 @@ export async function saveAvailabilityAndReplan(
 ): Promise<{ windows: AvailabilityWindow[]; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
     const saved = await r.replaceAvailability(ownerId, windows);
+    await r.replaceWeeklyAvailability(ownerId, []);
     return { windows: saved, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/**
+ * 요일별 가용시간(주간 패턴) 교체 → 재계획 (F01 시간 조건, #92, 설계 정리 D1).
+ * 패턴을 그대로 저장하고, 날짜로 펼치는 일은 재계획 때마다 스케줄러가 함(weeklyWindows: 어제 ~ 마지막 시험일).
+ * 그래서 과목 추가·시험일 변경 뒤에도 다음 재계획이 새 기간으로 펼침. 지난 시간은 스케줄러가 now로 자름(§9-11).
+ * weekly: []는 가용시간 비우기.
+ * 구현 가정: 날짜 구간 직접 입력과 섞지 않음 — 요일 패턴을 저장하면 날짜 구간을 비움 (saveAvailabilityAndReplan과 대칭).
+ * 구현 가정: 저장+재계획 한 트랜잭션(#84).
+ * 응답 windows는 화면용으로 펼친 결과(스케줄러 listAvailableWindows, 실행 중 배정·캘린더 일정은 빼지 않음).
+ */
+export async function saveWeeklyAvailabilityAndReplan(
+  repo: Repository,
+  ownerId: string,
+  slots: WeeklySlot[],
+  now: Date = new Date(),
+): Promise<{ weekly: WeeklySlot[]; windows: TimeRange[]; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const saved = await r.replaceWeeklyAvailability(ownerId, slots.map(toStoredSlot));
+    await r.replaceAvailability(ownerId, []);
+    const schedule = await replanLocked(r, ownerId, now);
+    return { weekly: saved.map(fromStoredSlot), windows: schedule.windows, schedule };
   });
 }
 

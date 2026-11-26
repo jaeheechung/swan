@@ -52,6 +52,27 @@ function weeklyOccurrences(rules: WeeklyAvailability[], now: number, courses: Co
   return occurrences;
 }
 
+/**
+ * 화면에 보여 줄 공부 가능 구간: 날짜 구간과 주간 반복 구간을 펼친 결과를 합친다 (busy는 빼지 않음).
+ * 배정에 쓰는 effectiveAvailability와 같은 펼치기 규칙이라, 백엔드가 요일 패턴을 따로 펼치지 않아도 된다 (설계 정리 D1).
+ * 겹치거나 맞닿은 구간은 하나로 합친다.
+ */
+export function listAvailableWindows(
+  input: Pick<AvailabilityChanges, "weeklyWindows"> & { windows: AvailabilityWindow[]; courses: Course[] },
+  now: string,
+): AvailabilityWindow[] {
+  const all = [...input.windows.map(toTimeWindow), ...weeklyOccurrences(input.weeklyWindows ?? [], Date.parse(now), input.courses)]
+    .filter((w) => w.start < w.end)
+    .sort((a, b) => a.start - b.start);
+  const merged: TimeWindow[] = [];
+  for (const w of all) {
+    const last = merged[merged.length - 1];
+    if (last && w.start <= last.end) last.end = Math.max(last.end, w.end);
+    else merged.push({ ...w });
+  }
+  return merged.map((w) => ({ start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString() }));
+}
+
 export function effectiveAvailability(
   input: AvailabilityChanges & { windows: AvailabilityWindow[]; courses: Course[] },
   now: number,
