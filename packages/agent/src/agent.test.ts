@@ -46,9 +46,9 @@ describe("mock 에이전트 (고정 예시, 명세 §8 형태)", () => {
     expect(r.warnings[0]).toContain("학습범위");
   });
 
-  it("최초 블록: 학습→인출 선행, 복습은 학습을 기준으로, 블록마다 예상시간·지침", async () => {
+  it("최초 블록(mock): 학습→인출 선행, 복습은 학습을 기준으로, 블록마다 예상시간·지침", async () => {
     const ctx = await fullContext();
-    const { tasks, meta } = await createSwanAgent().buildInitialTasks(ctx);
+    const { tasks, meta } = await withValidation(createMockAgent()).buildInitialTasks(ctx);
     expect(tasks.map((t) => t.activity).sort()).toEqual(["LEARN", "LEARN", "LEARN", "RECALL", "REVIEW", "REVIEW"]);
     const recall = tasks.find((t) => t.activity === "RECALL")!;
     const learnedUnits = tasks.filter((t) => t.activity === "LEARN").flatMap((t) => t.items.map((i) => i.scope_ref.id));
@@ -67,6 +67,33 @@ describe("mock 에이전트 (고정 예시, 명세 §8 형태)", () => {
     expect(first.tasks[0]).toMatchObject({ activity: "RECALL", tier: "EXTRA", round_no: 1 });
     const second = await agent.buildExtraTasks(ctx, [...initial, ...first.tasks], "한 번 더");
     expect(second.tasks[0]).toMatchObject({ series_id: first.tasks[0]!.series_id, round_no: 2 });
+  });
+});
+
+describe("앱 에이전트(createSwanAgent)의 최초 과업은 규칙 기반 정책 (#110)", () => {
+  it("모든 중단원 학습 뒤 중단원별 복습 1회를 만들고, 기출 지정이 없으니 문제 자료는 1차 복습 지침에 들어간다", async () => {
+    const ctx = await fullContext();
+    const { tasks, meta } = await createSwanAgent().buildInitialTasks(ctx);
+    const learn = tasks.filter((t) => t.activity === "LEARN");
+    const reviews = tasks.filter((t) => t.activity === "REVIEW");
+    expect(learn.map((t) => t.items[0]!.scope_ref.id)).toEqual(ctx.units.map((u) => u.unit_id));
+    expect(reviews.map((t) => t.items[0]!.scope_ref.id)).toEqual(ctx.units.map((u) => u.unit_id));
+    // 앱에는 기출 지정을 저장할 곳이 아직 없어(#91) 기출문제풀이(RECALL) 과업이 생기지 않는다.
+    expect(tasks.some((t) => t.activity === "RECALL")).toBe(false);
+    expect(reviews.every((t) => t.tier === "EXTRA" && t.round_no === 1 && t.required_unit_ids.length === ctx.units.length)).toBe(true);
+    // mock 자료: 3·4번은 첫 단원, 5번은 앞 두 단원에 연결
+    const reviewText = (i: number) => meta.find((m) => m.task_id === reviews[i]!.task_id)!.instruction_text;
+    expect(reviewText(0)).toContain("연습문제: 2025년 기출 3번, 4번, 5번");
+    expect(reviewText(1)).toContain("연습문제: 2025년 기출 5번");
+    expect(reviewText(2)).not.toContain("연습문제");
+    expect(meta.every((m) => m.estimated_minutes % 10 === 0 && m.estimated_minutes <= 60)).toBe(true);
+    expect(tasks.every((t) => t.remaining_percent === 100 && t.resume_note === null)).toBe(true);
+  });
+
+  it("해석과 추가 요청은 아직 mock이다", async () => {
+    const agent = createSwanAgent();
+    const syl = await agent.parseSyllabus(fe, "SYLLABUS", "아무 텍스트", empty());
+    expect(syl.warnings.some((w) => w.startsWith("[mock]"))).toBe(true);
   });
 });
 

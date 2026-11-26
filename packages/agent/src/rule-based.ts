@@ -1,0 +1,28 @@
+/**
+ * 앱이 쓰는 규칙 기반 에이전트 (#110). 실제 LLM 연결 전 프로토타입 테스트용이다.
+ *
+ * - buildInitialTasks(F04): 최초 과업 정책(학습 → 기출문제풀이 → 복습, initial-task-policy.ts)으로 만든다.
+ * - parseSyllabus·parseProblemList(F02·F03)·buildExtraTasks(F09): 아직 mock 그대로다.
+ *
+ * TODO(LLM 파트): LLM 모델이 정해지면(#5) 해석·추가 요청을 실제 호출로 바꾸고, 자연어 요청은 interpretRequest로 연결한다.
+ * TODO(LLM 파트): 기출 자료 지정(exam_set_ids)을 저장할 곳이 공통 계약에 없어(#91) 앱에서는 모든 문제 자료가
+ *   단원 연습문제로 처리된다. 즉 기출문제풀이 과업이 생기지 않고, 문제는 1차 복습 지침에만 들어간다.
+ * TODO(LLM 파트): #155가 병합되면 options.intensity를 미리보기의 intensity로 넘긴다.
+ * TODO(LLM 파트): 미리보기의 diagnostics(기출 없음·연습문제 처리 등)는 BuildTasksResult에 자리가 없어 아직 버린다.
+ */
+import { createInitialTaskPreviewer } from "./initial-task-policy";
+import { createMockAgent, type MockAgentOptions } from "./mock";
+import type { SwanAgent } from "./types";
+
+export function createRuleBasedAgent(opts: MockAgentOptions = {}): SwanAgent {
+  const mock = createMockAgent(opts);
+  const previewer = createInitialTaskPreviewer({ newId: opts.newId });
+  return {
+    ...mock,
+    async buildInitialTasks(ctx) {
+      // 구현 가정: 앱에는 아직 최초 생성 전 요청 입력(#105)이 없어 기본 정책(STANDARD, 분할 없음)으로 만든다.
+      const { plan } = await previewer.preview(ctx);
+      return plan;
+    },
+  };
+}
