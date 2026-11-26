@@ -2,7 +2,7 @@ import { Course, StudyUnit, Task } from "@swan/contracts";
 import type { ScheduleInput } from "../../src/index";
 import fixture from "./five-courses.json";
 
-/** 실라버스 범위에서 선정한 5과목, 23개 학습·3회 기출·37개 복습. 날짜와 시간은 가상 학생 입력이다. */
+/** 실라버스 범위에서 선정한 5과목, 23개 학습·3회 기출·중단원별 1차 및 2차 복습. */
 export function fiveCourses(capMinutes = Infinity): ScheduleInput & { units: StudyUnit[] } {
   const courses = fixture.courses.map(c => Course.parse({
     course_id: c.id, name: c.name, exam_date: c.exam, priority_level: c.priority,

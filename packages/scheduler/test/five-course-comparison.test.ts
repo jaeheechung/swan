@@ -31,7 +31,8 @@ function measure(input: ReturnType<typeof fiveCourses>, result: ScheduleResult) 
     offsets.push(Math.abs(starts.get(t.task_id)! - target));
   }
   return { core: input.tasks.filter(t => t.tier === "CORE" && starts.has(t.task_id)).length,
-    reviews: reviews.length, onTarget: offsets.filter(e => e === 0).length,
+    reviews: reviews.length, round1: reviews.filter(t => t.round_no === 1).length,
+    round2: reviews.filter(t => t.round_no === 2).length, onTarget: offsets.filter(e => e === 0).length,
     unknownAnchor: reviews.length - offsets.length, totalDayError: offsets.reduce((a,b) => a+b,0) };
 }
 
@@ -70,6 +71,26 @@ function verifyCalendar(input: ScheduleInput, plan: ScheduleResult) {
 }
 
 describe("동일한 가상 학생의 5과목 시간표 비교", () => {
+  it("5과목 23개 중단원마다 독립된 1차·2차 복습 후보를 공급한다", () => {
+    const input = fiveCourses();
+    expect(input.courses).toHaveLength(5);
+    expect(input.units).toHaveLength(23);
+    expect(input.tasks.filter(t => t.activity === "LEARN")).toHaveLength(23);
+    expect(input.tasks.filter(t => t.activity === "RECALL")).toHaveLength(3);
+    const reviews = input.tasks.filter(t => t.activity === "REVIEW");
+    expect(reviews).toHaveLength(46);
+    for (const { unit_id } of input.units) {
+      const rounds = reviews.filter(t => t.series_id === unit_id);
+      expect(rounds.map(t => [t.round_no, t.task_id, t.review_anchor_task_id])).toEqual([
+        [1, unit_id + "-R1", unit_id + "-L"],
+        [2, unit_id + "-R2", unit_id + "-R1"],
+      ]);
+      for (const task of rounds) {
+        expect(task.items.map(i => i.scope_ref)).toEqual([{ kind: "UNIT", id: unit_id }]);
+      }
+    }
+  });
+
   it.each([Infinity, 80, 60])("가용 구간 상한 %s분", (cap) => {
     const input = fiveCourses(cap);
     const before = original(input);
@@ -85,13 +106,14 @@ describe("동일한 가상 학생의 5과목 시간표 비교", () => {
       current: measure(input, after), delayedByChapterRotation: delayed,
       baselineSchedule: before.blocks, currentSchedule: after.blocks }));
     verifyCalendar(input, after);
-    expect(input.tasks).toHaveLength(63);
     expect(schedule(input)).toEqual(after);
     if (!Number.isFinite(cap)) {
-      expect(measure(input, before)).toEqual({core:26, reviews:37, onTarget:9, unknownAnchor:0, totalDayError:52});
+      expect(measure(input, before)).toEqual({
+        core: 26, reviews: 45, round1: 23, round2: 22, onTarget: 11, unknownAnchor: 0, totalDayError: 65,
+      });
     }
     const occupied = new Set(after.blocks.map(b => b.task_id));
     expect(after.unplaced.every(h => !occupied.has(h.task_id))).toBe(true);
-    expect(occupied.size + after.unplaced.length).toBe(63);
+    expect(occupied.size + after.unplaced.length).toBe(input.tasks.length);
   }, 30_000);
 });
