@@ -1,172 +1,43 @@
 /**
- * 요일별 가용시간 → 날짜 구간 (#92) 순수 계산 테스트.
- * 서버 시간대와 무관함을 확인하려고 이 파일 동안 TZ를 UTC가 아닌 America/Los_Angeles로 바꿔 둡니다.
+ * 요일별 가용시간 요청 형식·변환 (#92, 설계 정리 D1) 순수 계산 테스트.
+ * 날짜로 펼치는 규칙은 스케줄러(listAvailableWindows·weeklyWindows) 테스트에서 확인합니다.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  addDays,
-  AvailabilityUpdate,
-  expandWeeklyPattern,
-  kstDateOf,
-  kstToUtcIso,
-  mergeIntervals,
-  type PlanPeriod,
-  resolvePlanPeriod,
-  type WeeklySlot,
-  weekdayOf,
-} from "./weekly-availability";
+import { listAvailableWindows } from "@swan/scheduler";
+import { describe, expect, it } from "vitest";
+import { AvailabilityUpdate, fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "./weekly-availability";
 
-const originalTz = process.env["TZ"];
-beforeAll(() => {
-  process.env["TZ"] = "America/Los_Angeles";
-});
-afterAll(() => {
-  if (originalTz === undefined) delete process.env["TZ"];
-  else process.env["TZ"] = originalTz;
-});
-
-const period = (from: string, until: string): PlanPeriod => ({ from, until, source: "EXAM_DATE" });
 const slot = (weekday: WeeklySlot["weekday"], start: string, end: string): WeeklySlot => ({ weekday, start, end });
-const win = (start: string, end: string) => ({ start: `${start}:00.000Z`, end: `${end}:00.000Z` });
 
-describe("날짜 계산 (UTC + 고정 +09:00)", () => {
-  it("테스트 프로세스의 로컬 시간대는 UTC가 아니다 (로컬 시간 API를 쓰면 아래 결과가 달라짐)", () => {
-    expect(new Date("2026-11-30T12:00:00Z").getTimezoneOffset()).not.toBe(0);
+describe("형식 변환 (API ↔ 저장·스케줄러)", () => {
+  it("요일은 0=일요일 ~ 6=토요일, 시각은 자정부터 분, 24:00은 1440", () => {
+    expect(toStoredSlot(slot("SUN", "00:00", "24:00"))).toEqual({ weekday: 0, start_minute: 0, end_minute: 1440 });
+    expect(toStoredSlot(slot("MON", "19:00", "22:30"))).toEqual({ weekday: 1, start_minute: 1140, end_minute: 1350 });
+    expect(toStoredSlot(slot("SAT", "07:05", "08:00"))).toEqual({ weekday: 6, start_minute: 425, end_minute: 480 });
   });
 
-  it("kstDateOf: 14:59:59.999Z는 같은 날, 15:00Z는 다음 날", () => {
-    expect(kstDateOf(new Date("2026-11-30T14:59:59.999Z"))).toBe("2026-11-30");
-    expect(kstDateOf(new Date("2026-11-30T15:00:00.000Z"))).toBe("2026-12-01");
+  it("저장 표현을 API 응답으로 되돌리면 입력과 같다", () => {
+    for (const s of [slot("SUN", "23:00", "24:00"), slot("WED", "00:30", "01:00"), slot("FRI", "19:00", "22:00")]) {
+      expect(fromStoredSlot(toStoredSlot(s))).toEqual(s);
+    }
   });
 
-  it("weekdayOf: 2026-11-30은 월요일, 12-01은 화요일", () => {
-    expect(weekdayOf("2026-11-30")).toBe("MON");
-    expect(weekdayOf("2026-12-01")).toBe("TUE");
-    expect(weekdayOf("2026-12-06")).toBe("SUN");
-  });
-
-  it("addDays: 해 넘김·윤일", () => {
-    expect(addDays("2026-12-31", 1)).toBe("2027-01-01");
-    expect(addDays("2028-02-28", 1)).toBe("2028-02-29");
-    expect(addDays("2028-02-29", 1)).toBe("2028-03-01");
-    expect(addDays("2027-01-01", -1)).toBe("2026-12-31");
-  });
-
-  it("kstToUtcIso: 00:30은 전날 15:30Z, 24:00은 그날 15:00Z", () => {
-    expect(kstToUtcIso("2026-12-01", "00:30")).toBe("2026-11-30T15:30:00.000Z");
-    expect(kstToUtcIso("2026-11-30", "24:00")).toBe("2026-11-30T15:00:00.000Z");
-    expect(kstToUtcIso("2026-11-30", "19:00")).toBe("2026-11-30T10:00:00.000Z");
-  });
-
-  it("mergeIntervals: 겹치거나 맞닿으면 합치고 시작 순으로", () => {
-    expect(mergeIntervals([win("2026-12-01T12:00", "2026-12-01T13:00"), win("2026-12-01T10:00", "2026-12-01T12:00")])).toEqual([
-      win("2026-12-01T10:00", "2026-12-01T13:00"),
-    ]);
-    expect(mergeIntervals([win("2026-12-01T10:00", "2026-12-01T11:00"), win("2026-12-01T11:30", "2026-12-01T12:00")])).toHaveLength(2);
-  });
-});
-
-describe("expandWeeklyPattern", () => {
-  it("월요일 19~22시 입력 한 번으로 계획 기간 내 각 월요일에 같은 구간", () => {
-    const out = expandWeeklyPattern([slot("MON", "19:00", "22:00")], period("2026-11-30", "2026-12-19"), new Date("2026-11-30T09:00:00Z"));
-    expect(out).toEqual([
-      win("2026-11-30T10:00", "2026-11-30T13:00"),
-      win("2026-12-07T10:00", "2026-12-07T13:00"),
-      win("2026-12-14T10:00", "2026-12-14T13:00"),
+  it("스케줄러 입력으로 바꾸면 월 19~22시가 계획 기간의 월요일마다 펼쳐진다 (KST)", () => {
+    const course = { course_id: "c", name: "금융공학", exam_date: "2026-12-15", priority_level: "NORMAL" as const };
+    const weeklyWindows = [toSchedulerWeekly(toStoredSlot(slot("MON", "19:00", "22:00")))];
+    // 2026-11-30·12-07·12-14가 월요일. 시험일(12-15) 0시 전까지
+    expect(listAvailableWindows({ windows: [], weeklyWindows, courses: [course] }, "2026-11-30T00:00:00Z")).toEqual([
+      { start: "2026-11-30T10:00:00.000Z", end: "2026-11-30T13:00:00.000Z" },
+      { start: "2026-12-07T10:00:00.000Z", end: "2026-12-07T13:00:00.000Z" },
+      { start: "2026-12-14T10:00:00.000Z", end: "2026-12-14T13:00:00.000Z" },
     ]);
   });
 
-  it("화요일 00:30 구간은 KST 화요일(UTC로는 월요일 15:30Z)에 생긴다", () => {
-    const out = expandWeeklyPattern([slot("TUE", "00:30", "01:30")], period("2026-11-30", "2026-12-06"), new Date("2026-11-30T00:00:00Z"));
-    expect(out).toEqual([win("2026-11-30T15:30", "2026-11-30T16:30")]);
-  });
-
-  it("자정 경계: 월 23~24시는 now 14:59Z면 남고 15:00Z면 끝난 구간이라 빠진다", () => {
-    const slots = [slot("MON", "23:00", "24:00")];
-    const p = period("2026-11-30", "2026-11-30");
-    expect(expandWeeklyPattern(slots, p, new Date("2026-11-30T14:59:00Z"))).toEqual([win("2026-11-30T14:00", "2026-11-30T15:00")]);
-    expect(expandWeeklyPattern(slots, p, new Date("2026-11-30T15:00:00Z"))).toEqual([]);
-  });
-
-  it("일부만 지난 구간은 통째로 남긴다 (지난 부분은 스케줄러가 now로 자름)", () => {
-    const out = expandWeeklyPattern([slot("MON", "19:00", "22:00")], period("2026-11-30", "2026-11-30"), new Date("2026-11-30T11:30:00Z"));
-    expect(out).toEqual([win("2026-11-30T10:00", "2026-11-30T13:00")]);
-  });
-
-  it("일 23~24시 + 월 00~01시는 자정을 걸친 한 구간으로 합친다", () => {
-    const out = expandWeeklyPattern(
-      [slot("SUN", "23:00", "24:00"), slot("MON", "00:00", "01:00")],
-      period("2026-12-06", "2026-12-07"),
-      new Date("2026-12-01T00:00:00Z"),
-    );
-    expect(out).toEqual([win("2026-12-06T14:00", "2026-12-06T16:00")]);
-  });
-
-  it("같은 요일의 중복·겹치는 구간은 합친다", () => {
-    const out = expandWeeklyPattern(
-      [slot("MON", "19:00", "21:00"), slot("MON", "20:00", "22:00"), slot("MON", "19:00", "21:00")],
-      period("2026-11-30", "2026-11-30"),
-      new Date("2026-11-30T00:00:00Z"),
-    );
-    expect(out).toEqual([win("2026-11-30T10:00", "2026-11-30T13:00")]);
-  });
-
-  it("입력하지 않은 요일에는 구간이 없고, 빈 패턴은 빈 결과", () => {
-    const p = period("2026-11-30", "2026-12-06");
-    const now = new Date("2026-11-30T00:00:00Z");
-    const out = expandWeeklyPattern([slot("WED", "09:00", "10:00"), slot("SAT", "14:00", "16:00")], p, now);
-    expect(out).toEqual([win("2026-12-02T00:00", "2026-12-02T01:00"), win("2026-12-05T05:00", "2026-12-05T07:00")]);
-    expect(expandWeeklyPattern([], p, now)).toEqual([]);
-  });
-
-  it("최대 경우: 28구간이 모두 한 요일 × 120일(그 요일 18번) → 504구간", () => {
-    const hhmm = (min: number) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
-    // 50분 간격으로 30분씩 — 서로 겹치거나 맞닿지 않아 합쳐지지 않음
-    const slots = Array.from({ length: 28 }, (_, i) => slot("MON", hhmm(i * 50), hhmm(i * 50 + 30)));
-    const p = period("2026-11-30", addDays("2026-11-30", 119));
-    expect(expandWeeklyPattern(slots, p, new Date("2026-11-29T00:00:00Z"))).toHaveLength(504);
-  });
-});
-
-describe("resolvePlanPeriod", () => {
-  const now = new Date("2026-11-30T11:30:00Z"); // KST 11-30 20:30
-
-  it("시험일 12-20 → 오늘부터 12-19까지 (시험 당일 제외)", () => {
-    expect(resolvePlanPeriod([{ exam_date: "2026-12-20" }], now)).toEqual({ from: "2026-11-30", until: "2026-12-19", source: "EXAM_DATE" });
-  });
-
-  it("시험이 여럿이면 가장 늦은 시험 기준", () => {
-    expect(resolvePlanPeriod([{ exam_date: "2026-12-10" }, { exam_date: "2026-12-24" }, { exam_date: "2026-12-15" }], now).until).toBe("2026-12-23");
-  });
-
-  it("과목이 없거나 시험이 모두 지났으면 오늘부터 28일", () => {
-    expect(resolvePlanPeriod([], now)).toEqual({ from: "2026-11-30", until: "2026-12-27", source: "DEFAULT" });
-    expect(resolvePlanPeriod([{ exam_date: "2026-11-01" }], now).source).toBe("DEFAULT");
-  });
-
-  it("오늘이 시험일인 과목은 제외 — 다른 시험이 있으면 그 기준, 없으면 28일", () => {
-    expect(resolvePlanPeriod([{ exam_date: "2026-11-30" }], now).source).toBe("DEFAULT");
-    expect(resolvePlanPeriod([{ exam_date: "2026-11-30" }, { exam_date: "2026-12-05" }], now).until).toBe("2026-12-04");
-  });
-
-  it("시험이 내일이면 기간은 오늘 하루, 이미 끝난 구간은 빠진다", () => {
-    const p = resolvePlanPeriod([{ exam_date: "2026-12-01" }], now);
-    expect(p).toEqual({ from: "2026-11-30", until: "2026-11-30", source: "EXAM_DATE" });
-    expect(expandWeeklyPattern([slot("MON", "09:00", "12:00"), slot("MON", "19:00", "22:00")], p, now)).toEqual([
-      win("2026-11-30T10:00", "2026-11-30T13:00"),
+  it("일 23~24시 + 월 00~01시는 자정을 걸친 한 구간으로 이어진다", () => {
+    const course = { course_id: "c", name: "금융공학", exam_date: "2026-12-02", priority_level: "NORMAL" as const };
+    const weeklyWindows = [slot("SUN", "23:00", "24:00"), slot("MON", "00:00", "01:00")].map((s) => toSchedulerWeekly(toStoredSlot(s)));
+    expect(listAvailableWindows({ windows: [], weeklyWindows, courses: [course] }, "2026-11-29T00:00:00Z")).toEqual([
+      { start: "2026-11-29T14:00:00.000Z", end: "2026-11-29T16:00:00.000Z" },
     ]);
-  });
-
-  it("시험이 200일 뒤면 최대 120일로 자른다", () => {
-    expect(resolvePlanPeriod([{ exam_date: addDays("2026-11-30", 200) }], now)).toEqual({
-      from: "2026-11-30",
-      until: addDays("2026-11-30", 119),
-      source: "HORIZON",
-    });
-  });
-
-  it("오늘은 KST 날짜 기준 (UTC 15:00 이후는 다음 날)", () => {
-    expect(resolvePlanPeriod([], new Date("2026-11-30T15:00:00Z")).from).toBe("2026-12-01");
   });
 });
 
