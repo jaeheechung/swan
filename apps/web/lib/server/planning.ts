@@ -46,6 +46,7 @@ import {
   type WindowInput,
 } from "@swan/db";
 import { listAvailableWindows, type ScheduleInput, type SchedulePlan, type ScheduleResult, schedule } from "@swan/scheduler";
+import { recentStudyHistory } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
@@ -95,7 +96,7 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  * - 같은 사용자의 재계획·쓰기는 소유자 잠금으로 직렬화 (#84): 읽기~계산~저장이 한 트랜잭션이라
  *   동시에 와도 배정은 한 벌만 남음
  *
- * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음 (보호 대상은 db의 listLockedBlocks가 정함)
+ * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
  */
@@ -127,7 +128,7 @@ export interface ReplanInput {
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, completions, calendarBusy] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, completions, calendarBusy, history] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -135,11 +136,13 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listLockedBlocks(ownerId, nowIso),
     r.listTaskCompletions(ownerId),
     r.listCalendarBusy(ownerId),
+    recentStudyHistory(r, ownerId, now),
   ]);
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
   const lockedTaskIds = new Set(locked.map((b) => b.task_id));
   const tasks = plan.tasks.filter((t) => !lockedTaskIds.has(t.task_id));
+  const courseByTask = new Map(plan.tasks.map((t) => [t.task_id, t.course_id]));
   const metaById = new Map(meta.map((m) => [m.task_id, m]));
   const estimatedMinutes: Record<string, number> = {};
   for (const t of tasks) {
@@ -161,6 +164,15 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     weeklyWindows,
     // 실행 중 배정과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
     busy: [...locked, ...calendarBusy],
+    preservedStudyBlocks: [
+      ...history,
+      // 잠긴 배정의 남은 시간은 계획값, now까지의 시간은 위 타이머 이력으로 계산한다.
+      ...locked.map((b) => ({
+        course_id: courseByTask.get(b.task_id)!,
+        start: new Date(Math.max(now.getTime(), Date.parse(b.start))).toISOString(),
+        end: b.end,
+      })),
+    ],
   };
   const availability = listAvailableWindows({ windows, weeklyWindows, courses: plan.courses }, nowIso);
   return { input, plan, meta, availability };

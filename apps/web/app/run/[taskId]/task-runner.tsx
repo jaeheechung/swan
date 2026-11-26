@@ -112,6 +112,7 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
         body: {
           request_id: requestId,
           session_id: session?.status === "ENDED" ? session.session_id : null,
+          block_id: session?.status === "ENDED" ? session.block_id : blockId,
           progress_percent: percent,
           note: note.trim() || null,
         },

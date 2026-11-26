@@ -8,11 +8,11 @@ import { nextReview, preservesCoverage } from "./interleaving";
 import { missingFirstReviewIds, reviewAnchor, singleUnit } from "./review-target";
 import { spaceReviews } from "./review-spacing";
 import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
+import { MAX_BLOCK_MINUTES, STEP, relevantStudyBlocks, StudyTimeline, type PreservedStudyBlock } from "./study-limits";
+
 export type { AvailabilityWindow, WeeklyAvailability } from "./dated-availability";
 export { listAvailableWindows } from "./dated-availability";
-
-export const MAX_BLOCK_MINUTES = 60;
-const ALLOCATION_MINUTES = 10;
+export { MAX_BLOCK_MINUTES };
 
 /** 시각별 배정 (Data §9 참고안). 원본 Task와 구별되는 배정 단위 */
 export interface ScheduleBlock {
@@ -37,6 +37,8 @@ export interface ScheduleInput extends AvailabilityChanges {
   /** 실제 학습 완료가 확인된 unit_id (선행학습 판단용) */
   completedUnitIds: string[];
   inProgressTasks?: Task[];
+  /** 재계획 뒤에도 시간표에 남는 과목별 학습 구간. */
+  preservedStudyBlocks?: PreservedStudyBlock[];
   completedTaskEnds?: Record<string, string>;
   windows: AvailabilityWindow[];
 }
@@ -54,8 +56,6 @@ export interface ScheduleResult extends SchedulePlan {
 
 const PRIORITY_WEIGHT = { HIGH: 0, NORMAL: 1, LOW: 2 } as const; // 구현 가정
 const ACTIVITY_ORDER = { LEARN: 0, RECALL: 1, REVIEW: 2 } as const; // 학습 → 인출 선행관계
-const STUDY_BEFORE_BREAK = 60;
-const BREAK_MINUTES = 10;
 
 function courseStage(task: Task): number {
   if (task.round_no === 1 && task.activity === "LEARN") return 0;
@@ -64,7 +64,9 @@ function courseStage(task: Task): number {
 }
 
 export function schedule(input: ScheduleInput): ScheduleResult {
-  const spans = effectiveAvailability(input, Date.parse(input.now));
+  const now = Date.parse(input.now);
+  const preservedStudyBlocks = relevantStudyBlocks(input.preservedStudyBlocks, now);
+  const spans = effectiveAvailability({ ...input, busy: [...(input.busy ?? []), ...preservedStudyBlocks] }, now);
   const exams = examDayPeriods(input.courses, input.examEndByCourseId);
   const windows: TimeWindow[] = [];
   for (const span of subtractBusyWindows(spans, [...exams.values()])) {
@@ -79,7 +81,7 @@ export function schedule(input: ScheduleInput): ScheduleResult {
         locked.some(p => p.remaining_percent > 0 && p.course_id === t.course_id && p.activity === "REVIEW" &&
           p.round_no === 1 && singleUnit(p) === singleUnit(t))) blocked.add(t.task_id);
   }
-  const prepared = { ...input, tasks: input.tasks.filter(t => !blocked.has(t.task_id)), windows: windows.map(w => ({
+  const prepared = { ...input, preservedStudyBlocks, tasks: input.tasks.filter(t => !blocked.has(t.task_id)), windows: windows.map(w => ({
     start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString(),
   })) };
   const base = resolveCoreConflicts(prepared, (promote, defer) => {
@@ -106,7 +108,6 @@ export function schedule(input: ScheduleInput): ScheduleResult {
 }
 
 function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string, rotate = false): ScheduleResult {
-  const now = Date.parse(input.now);
   const windows = input.windows.map(w => ({ start: Date.parse(w.start), end: Date.parse(w.end) }));
   const courseById = new Map(input.courses.map(c => [c.course_id, c]));
 
@@ -131,99 +132,97 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
       );
     });
 
-  const pending = sorted;
-  const earlier = pending.findIndex(t => t.task_id === defer);
-  const later = pending.findIndex(t => t.task_id === promote);
-  if (earlier >= 0 && later > earlier) pending.splice(earlier, 0, pending.splice(later, 1)[0]!);
+  const earlier = sorted.findIndex(t => t.task_id === defer);
+  const later = sorted.findIndex(t => t.task_id === promote);
+  if (earlier >= 0 && later > earlier) sorted.splice(earlier, 0, sorted.splice(later, 1)[0]!);
 
-  const unfinishedByCourse = new Map<string, { learning: Set<string>; papers: Set<string> }>();
-  for (const task of [...pending, ...(input.inProgressTasks ?? [])]) {
-    if (task.remaining_percent === 0) continue;
-    const phase = unfinishedByCourse.get(task.course_id) ?? { learning: new Set<string>(), papers: new Set<string>() };
-    if (courseStage(task) === 0) phase.learning.add(task.task_id);
-    if (courseStage(task) === 1) phase.papers.add(task.task_id);
-    unfinishedByCourse.set(task.course_id, phase);
-  }
-
-  const taskById = new Map([...input.tasks, ...(input.inProgressTasks ?? [])].map(t => [t.task_id, t]));
-  const finished = new Set(input.tasks.filter(t => t.remaining_percent === 0).map(t => t.task_id));
-  const learnedUnits = new Set(input.completedUnitIds);
-  const scheduledLearnUnits = new Set<string>();
-  const blocks: ScheduleBlock[] = [];
-  const unplaced: ScheduleResult["unplaced"] = [];
-  let wi = 0;
-  let cursor = windows[0]?.start ?? now;
-  let studySinceBreak = 0;
-
-  while (pending.length) {
-    // Cursor may still point at the end of the previous window when the next task is picked.
-    const earliest = cursor + (studySinceBreak === STUDY_BEFORE_BREAK ? 60_000 * BREAK_MINUTES : 0);
-    const open = rotate ? windows.slice(wi).find(w => w.end - Math.max(w.start, earliest) >= ALLOCATION_MINUTES * 60_000) : undefined;
-    const at = open ? Math.max(open.start, earliest) : Infinity;
-    const index = rotate && Number.isFinite(at)
-      ? nextReview(input, pending, blocks, at, new Set([...learnedUnits, ...scheduledLearnUnits])) : 0;
-    const task = pending.splice(index, 1)[0]!;
-    const prereqOk = task.required_unit_ids.every((u) => learnedUnits.has(u) || scheduledLearnUnits.has(u));
-    const phase = unfinishedByCourse.get(task.course_id);
-    const waitingForLearning = task.activity !== "LEARN" && !!phase?.learning.size;
-    const waitingForPaper = task.activity === "REVIEW" && !!phase?.papers.size;
+  const tasksById = new Map([...input.tasks, ...(input.inProgressTasks ?? [])].map(t => [t.task_id, t]));
+  const prerequisites = new Map(sorted.map(task => {
     const anchor = task.activity === "REVIEW" ? reviewAnchor(task, input.tasks) : undefined;
-    const waitingForAnchor = anchor && taskById.has(anchor) && !finished.has(anchor);
     const unit = task.activity === "REVIEW" && singleUnit(task);
-    const waitingForRound = unit && input.tasks.some(other => other.activity === "REVIEW" &&
-      other.course_id === task.course_id && singleUnit(other) === unit && other.round_no < task.round_no && !finished.has(other.task_id));
-    if (!prereqOk || waitingForLearning || waitingForPaper || waitingForAnchor || waitingForRound) {
-      unplaced.push({ task_id: task.task_id, reason: "PREREQUISITE" });
-      continue;
-    }
-    // 구현 가정: 이 과목의 마지막 배정은 한국 시각 시험일 0시까지 끝나야 한다.
-    const examDate = courseById.get(task.course_id)?.exam_date ?? "9999-12-31";
-    const examDeadline = Date.parse(`${examDate}T00:00:00+09:00`);
-    // 구현 가정: 예상시간이 없는 블록은 60분(MAX_BLOCK_MINUTES)으로 봄
-    const estimate = input.estimatedMinutes[task.task_id] ?? MAX_BLOCK_MINUTES;
-    let minutesLeft = Math.ceil(estimate / ALLOCATION_MINUTES) * ALLOCATION_MINUTES;
-    const placed: ScheduleBlock[] = [];
-    let split = 0;
-    let localWi = wi;
-    let lastStudyEnd = cursor;
-    let localStudy = studySinceBreak;
-
-    while (minutesLeft > 0 && localWi < windows.length) {
-      // 다음 배정이 있을 때만 휴식을 확보한다. 이미 비어 있던 시간도 10분에 포함한다.
-      let localCursor = localStudy === STUDY_BEFORE_BREAK ? lastStudyEnd + BREAK_MINUTES * 60000 : lastStudyEnd;
-      const w = windows[localWi]!;
-      localCursor = Math.max(localCursor, w.start);
-      const free = Math.floor((Math.min(w.end, examDeadline) - localCursor) / (60000 * ALLOCATION_MINUTES)) * ALLOCATION_MINUTES;
-      if (free <= 0) {
-        localWi++;
-        continue;
+    const required = [...tasksById.values()].filter(other => other.course_id === task.course_id && (
+      (task.activity !== "LEARN" && courseStage(other) === 0) ||
+      (task.activity === "REVIEW" && courseStage(other) === 1) ||
+      (unit && other.activity === "REVIEW" && other.round_no < task.round_no && singleUnit(other) === unit)));
+    const ids = required.map(t => t.task_id);
+    if (anchor && tasksById.has(anchor)) ids.push(anchor);
+    return [task.task_id, ids];
+  }));
+  const deadlines = new Map(input.courses.map(c => [c.course_id, Date.parse(c.exam_date + "T00:00:00+09:00")]));
+  const deadline = (task: Task) => deadlines.get(task.course_id) ?? Infinity;
+  // A task can be interrupted by a course switch. If it cannot finish, release all its
+  // provisional pieces and retry the remaining tasks on the original calendar.
+  const noCapacity = new Set<string>();
+  for (;;) {
+    const pending = sorted.filter(t => !noCapacity.has(t.task_id));
+    const finished = new Set([...tasksById.values()].filter(t => t.remaining_percent === 0).map(t => t.task_id));
+    const learned = new Set(input.completedUnitIds);
+    const ready = (t: Task) => t.required_unit_ids.every(u => learned.has(u)) &&
+      prerequisites.get(t.task_id)!.every(id => finished.has(id));
+    const remaining = new Map(pending.map(t => [t.task_id,
+      Math.ceil((input.estimatedMinutes[t.task_id] ?? MAX_BLOCK_MINUTES) / 10) * STEP]));
+    const timeline = new StudyTimeline(input.preservedStudyBlocks);
+    const blocks: ScheduleBlock[] = [];
+    const splits = new Map<string, number>();
+    for (const window of windows) {
+      let at = window.start;
+      while (at + STEP <= window.end && pending.length) {
+        timeline.advance(at);
+        const room = (t: Task) => timeline.capacity(t.course_id, at,
+          Math.min(window.end, deadline(t)) - at);
+        const eligible = pending.filter(t => ready(t) && room(t) >= STEP);
+        if (!eligible.length) {
+          at = timeline.nextOpportunity(at, window.end);
+          continue;
+        }
+        const next = rotate && !splits.has(eligible[0]!.task_id)
+          ? nextReview(input, eligible, blocks, at, learned) : 0;
+        const task = eligible[next]!;
+        const id = task.task_id;
+        const left = remaining.get(id)!;
+        let duration = Math.min(left, room(task));
+        // A switch can itself be split. Leave the earlier exam its last usable study time.
+        if (duration > STEP && task !== pending[0]) {
+          const urgent = pending.find(t => ready(t) && deadline(t) >= at + STEP &&
+            deadline(t) < deadline(task) && room(t) < STEP);
+          if (urgent) {
+            const due = deadline(urgent);
+            const available = windows.reduce((sum, w) => sum + Math.max(0, Math.min(w.end, due) - Math.max(w.start, at)), 0);
+            const demand = pending.reduce((sum, t) => sum + (deadline(t) <= due ? remaining.get(t.task_id)! : 0), duration);
+            const rests = Math.floor((demand - STEP) / (MAX_BLOCK_MINUTES * 60_000)) * STEP;
+            if (available < demand + rests) duration = STEP;
+          }
+        }
+        if (!(duration > 0)) {
+          pending.splice(pending.indexOf(task), 1);
+          finished.add(id);
+          continue;
+        }
+        const end = at + duration, split = splits.get(id) ?? 0;
+        blocks.push({ task_id: id, start: new Date(at).toISOString(), end: new Date(end).toISOString(), split_index: split });
+        timeline.place(task.course_id, at, duration);
+        splits.set(id, split + 1);
+        remaining.set(id, left - duration);
+        at = end;
+        if (left === duration) {
+          pending.splice(pending.indexOf(task), 1);
+          finished.add(id);
+          if (task.activity === "LEARN")
+            for (const item of task.items) if (item.scope_ref.kind === "UNIT") learned.add(item.scope_ref.id);
+        } else if (next > 0) {
+          // Once a review wins a tie, keep its position until complete (unless capped).
+          pending.splice(pending.indexOf(task), 1);
+          pending.unshift(task);
+        }
       }
-      // 구현 가정: 온전한 10분 휴식 전까지는 짧은 공백 양쪽의 학습을 누적한다.
-      if (localCursor - lastStudyEnd >= BREAK_MINUTES * 60000) localStudy = 0;
-      const len = Math.min(minutesLeft, MAX_BLOCK_MINUTES, free, STUDY_BEFORE_BREAK - localStudy);
-      const start = localCursor;
-      const end = start + len * 60000;
-      placed.push({ task_id: task.task_id, start: new Date(start).toISOString(), end: new Date(end).toISOString(), split_index: split++ });
-      minutesLeft -= len;
-      lastStudyEnd = end;
-      localStudy += len;
+      if (!pending.length) break;
     }
-
-    if (minutesLeft > 0) {
-      unplaced.push({ task_id: task.task_id, reason: "NO_CAPACITY" });
+    const partial = [...pending].reverse().find(t => splits.has(t.task_id));
+    if (partial) {
+      noCapacity.add(partial.task_id);
       continue;
     }
-    blocks.push(...placed);
-    finished.add(task.task_id);
-    phase?.learning.delete(task.task_id);
-    phase?.papers.delete(task.task_id);
-    wi = localWi;
-    cursor = lastStudyEnd;
-    studySinceBreak = localStudy;
-    if (task.activity === "LEARN") {
-      for (const item of task.items) if (item.scope_ref.kind === "UNIT") scheduledLearnUnits.add(item.scope_ref.id);
-    }
+    return { blocks, unplaced: sorted.filter(t => !finished.has(t.task_id))
+      .map(t => ({ task_id: t.task_id, reason: ready(t) ? "NO_CAPACITY" : "PREREQUISITE" })) };
   }
-
-  return { blocks, unplaced };
 }

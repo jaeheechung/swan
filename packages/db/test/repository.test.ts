@@ -772,6 +772,14 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
         ],
         holds: [{ task_id: "t-review", reason: "NO_CAPACITY" }],
       });
+      const from = new Date("2026-12-01T09:00:00Z"), until = new Date("2026-12-01T10:30:00Z");
+      expect(await repo.listStudyHistory(OWNER, from, until)).toEqual([{
+        course_id: course.course_id, measured: false, start: from.getTime(), end: Date.parse("2026-12-01T10:00:00Z"),
+      }]);
+      expect(await repo.listStudyHistory("other-owner", from, until)).toEqual([]);
+      const [past] = await repo.listScheduleBlocks(OWNER);
+      await repo.submitReview(OWNER, { request_id: "past-confirm-zero", items: [{ block_id: past!.block_id, progress_percent: 0 }] }, until.toISOString());
+      expect(await repo.listStudyHistory(OWNER, from, until)).toEqual([]);
       const r = await repo.replaceSchedule(OWNER, {
         now: "2026-12-01T10:30:00Z",
         blocks: [{ task_id: "t-recall", start: "2026-12-01T13:00:00Z", end: "2026-12-01T14:00:00Z", split_index: 0 }],
@@ -793,6 +801,10 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       await repo.startSession(OWNER, { task_id: "t-learn", block_id: blocks[0]!.block_id, at: "2026-12-01T09:05:00Z" });
       const locked = await repo.listLockedBlocks(OWNER, "2026-12-01T09:10:00Z");
       expect(locked.map((b) => b.block_id)).toEqual([blocks[0]!.block_id]);
+      const from = new Date("2026-12-01T09:00:00Z"), until = new Date("2026-12-01T09:10:00Z");
+      expect(await repo.listStudyHistory(OWNER, from, until)).toEqual([{
+        course_id: course.course_id, measured: true, start: Date.parse("2026-12-01T09:05:00Z"), end: until.getTime(),
+      }]);
       const r = await repo.replaceSchedule(OWNER, { now: "2026-12-01T09:10:00Z", blocks: [], holds: [] });
       expect(r.blocks.map((b) => b.block_id)).toEqual([blocks[0]!.block_id]);
     });
@@ -804,7 +816,15 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
         holds: [],
       });
       const s = await repo.startSession(OWNER, { task_id: "t-learn", block_id: blocks[0]!.block_id, at: "2026-12-01T09:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "PAUSE", "2026-12-01T09:05:00Z");
+      await repo.applyTimerEvent(OWNER, s.session_id, "RESUME", "2026-12-01T09:15:00Z");
       await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-12-01T09:20:00Z");
+      await repo.submitProgress(OWNER, { request_id: "zero-with-timer", task_id: "t-learn", session_id: s.session_id, progress_percent: 0 });
+      const from = new Date("2026-12-01T09:00:00Z"), until = new Date("2026-12-01T09:21:00Z");
+      expect(await repo.listStudyHistory(OWNER, from, until)).toEqual([
+        { course_id: course.course_id, measured: true, start: from.getTime(), end: Date.parse("2026-12-01T09:05:00Z") },
+        { course_id: course.course_id, measured: true, start: Date.parse("2026-12-01T09:15:00Z"), end: Date.parse("2026-12-01T09:20:00Z") },
+      ]);
       const r = await repo.replaceSchedule(OWNER, { now: "2026-12-01T09:21:00Z", blocks: [], holds: [] });
       expect(r.blocks).toEqual([expect.objectContaining({ block_id: blocks[0]!.block_id, end: "2026-12-01T09:21:00.000Z" })]);
       expect((await repo.getSession(OWNER, s.session_id)).block_id).toBe(blocks[0]!.block_id);

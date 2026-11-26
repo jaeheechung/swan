@@ -62,7 +62,7 @@ import {
   toTaskPlanMeta,
 } from "./mappers";
 import { type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
-import { computeActiveSeconds, nextStatus } from "./timer";
+import { activeStudyIntervals, computeActiveSeconds, nextStatus } from "./timer";
 import {
   type AvailabilityWindow,
   type CalendarBusyInterval,
@@ -828,6 +828,33 @@ function buildRepository(db: Db, scope: Scope) {
         orderBy: { start_at: "asc" },
       });
       return rows.map(toScheduleBlock);
+    },
+
+    /** 같은 과목 연속 학습 상한 계산용 이력. [from, until)에 겹치는 실측 구간과 타이머가 없는 지난 배정의 추정 구간. */
+    async listStudyHistory(ownerId: string, from: Date, until: Date) {
+      const [sessions, estimates] = await Promise.all([
+        c.executionSession.findMany({
+          where: { task: courseWhere(ownerId), started_at: { lt: until }, OR: [{ ended_at: null }, { ended_at: { gt: from } }] },
+          select: { task: { select: { course_id: true } }, events: { orderBy: { at: "asc" }, select: { at: true, type: true } } },
+        }),
+        c.scheduleBlock.findMany({
+          where: {
+            user_id: ownerId, start_at: { lt: until }, end_at: { gt: from, lte: until },
+            sessions: { none: {} },
+            // 미응답은 배정 길이 추정치를 유지하고, 세션 없이 모두 0%로 확인된 배정은 제외한다.
+            OR: [{ progress: { none: {} } }, { progress: { some: { progress_percent: { gt: 0 } } } }],
+          },
+          select: { task: { select: { course_id: true } }, start_at: true, end_at: true },
+        }),
+      ]);
+      const measured = sessions.flatMap((s) => {
+        const events = s.events.map((e) => ({ type: e.type, at: iso(e.at) }));
+        return activeStudyIntervals(events, iso(until)).map((b) => ({ course_id: s.task.course_id, measured: true, ...b }));
+      });
+      return [
+        ...measured,
+        ...estimates.map((b) => ({ course_id: b.task.course_id, measured: false, start: b.start_at.getTime(), end: b.end_at.getTime() })),
+      ].filter((b) => b.end > from.getTime() && b.start < until.getTime() && b.start < b.end);
     },
 
     /**

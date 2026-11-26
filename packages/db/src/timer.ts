@@ -26,11 +26,11 @@ export function nextStatus(current: SessionStatus, event: TimerEventType): Sessi
 }
 
 /**
- * 진행 구간의 합(초). 아직 진행 중이면 `now`까지 셉니다.
+ * 진행 구간(밀리초). 아직 진행 중이면 `now`까지 셉니다.
  * 이벤트는 시간순이어야 하며, 시간이 거꾸로 가면 에러입니다.
  */
-export function computeActiveSeconds(events: TimerEvent[], now?: string): number {
-  let total = 0;
+export function activeStudyIntervals(events: TimerEvent[], now?: string) {
+  const intervals: { start: number; end: number }[] = [];
   let runningSince: number | null = null;
   let last = -Infinity;
   for (const e of events) {
@@ -40,10 +40,15 @@ export function computeActiveSeconds(events: TimerEvent[], now?: string): number
     if (e.type === "START" || e.type === "RESUME") {
       runningSince ??= t;
     } else if (runningSince !== null) {
-      total += t - runningSince;
+      intervals.push({ start: runningSince, end: t });
       runningSince = null;
     }
   }
-  if (runningSince !== null && now) total += Math.max(0, new Date(now).getTime() - runningSince);
-  return Math.floor(total / 1000);
+  if (runningSince !== null && now && Date.parse(now) > runningSince) intervals.push({ start: runningSince, end: Date.parse(now) });
+  return intervals;
+}
+
+export function computeActiveSeconds(events: TimerEvent[], now?: string): number {
+  const ms = activeStudyIntervals(events, now).reduce((sum, b) => sum + b.end - b.start, 0);
+  return Math.floor(ms / 1000);
 }
