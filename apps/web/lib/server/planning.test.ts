@@ -149,6 +149,14 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     }
   });
 
+  it("실행 중인 첫 학습이 재배정 목록에서 빠져도 기출의 선행조건으로 남는다", async () => {
+    const learning = initial.blocks.find(b => b.task.activity === "LEARN")!;
+    await repo.startSession(OWNER, { task_id: learning.task_id, block_id: learning.block_id, at: learning.start });
+    const view = await replan(repo, OWNER, new Date(Date.parse(learning.start) + 60_000));
+    expect(view.blocks.some(b => b.task.activity === "RECALL" && !b.is_past)).toBe(false);
+    expect(view.holds.some(h => h.reason === "PREREQUISITE")).toBe(true);
+  });
+
   it("가용시간이 줄면 남은 과업을 다시 계산하고 용량 부족은 보류 후보로 — 보류 ≠ 삭제, 부분 수행과 동시 표시", async () => {
     const taskId = initial.blocks[0]!.task_id;
     await submitProgressAndReplan(repo, OWNER, { request_id: "req-cap-0001", task_id: taskId, progress_percent: 70, note: "메모" }, at("08:00"));
