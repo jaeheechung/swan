@@ -275,6 +275,8 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
         // '전체 학습 후'는 required_unit_ids로, '기출 후'는 스케줄러(#139)가 RECALL 1회차 뒤에 배치해 보장한다.
         // 시험일까지 남은 시간에 따른 실제 배치·보류는 스케줄러가 결정한다.
         const series = new Map(units.map((u) => [u.unit_id, newId("series")]));
+        // 복습 간격의 기준 과업: 1차는 그 중단원의 마지막 학습 조각, 2차부터는 바로 앞 차수의 복습 (#150의 2차 목표일 계산과 맞춤).
+        const previousAnchor = new Map(lastLearn);
         const rounds = Math.max(...units.map((u) => reviewCountOf(u.unit_id)));
         for (let round = 1; round <= rounds; round++) {
           for (const unit of units) {
@@ -284,7 +286,8 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
               `${unit.name} — 핵심 개념 요약·재학습 (${round}차 복습)${practice ? ` · 연습문제: ${practice.join(" / ")}` : ""}`, 30,
               round === 1 ? `${usedQuestions.length ? "전체 학습과 기출문제풀이" : "전체 학습"} 뒤 남은 시간에 하는 기본 복습입니다. 가용시간에 따라 보류될 수 있습니다.`
                 : unitPrefs.get(unit.unit_id)?.review_count ? "구성 의견에서 요청한 추가 복습입니다." : "선택한 학습 강도(반복 강화)에 따른 추가 복습입니다.",
-              round, series.get(unit.unit_id)!, lastLearn.get(unit.unit_id)!);
+              round, series.get(unit.unit_id)!, previousAnchor.get(unit.unit_id)!);
+            previousAnchor.set(unit.unit_id, t.task_id);
             groups.push({ task_id: t.task_id, kind: "REVIEW", unit_id: unit.unit_id });
           }
         }
