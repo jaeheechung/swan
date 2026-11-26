@@ -4,7 +4,8 @@
 import { applyProgress, type Course, type Task } from "@swan/contracts";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { Prisma } from "../src/generated/prisma/client";
-import { ConflictError, createRepository, NotFoundError, PlanValidationError, type PlanAdditions } from "../src/repository";
+import { ConflictError, CourseNotDeletableError, createRepository, NotFoundError, PlanValidationError, type PlanAdditions } from "../src/repository";
+import { CourseUpdate } from "../src/types";
 import { InvalidTimerTransitionError } from "../src/timer";
 import { createTestDb, testDbUrl, truncateAll } from "./helpers";
 
@@ -349,6 +350,148 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect((err as Prisma.PrismaClientKnownRequestError).code).toBe("P2002");
       // 다른 Task에는 진행 중 세션을 따로 둘 수 있음
       await db.executionSession.create({ data: { ...row("ses-run-2", "RUNNING"), task_id: "t-recall" } });
+    });
+  });
+
+  describe("과목 수정·삭제 (F01, #80)", () => {
+    const counts = async () => ({
+      course: await db.course.count(),
+      chapter: await db.chapter.count(),
+      unit: await db.studyUnit.count(),
+      problemSet: await db.problemSet.count(),
+      question: await db.questionItem.count(),
+      questionUnit: await db.questionItemUnit.count(),
+      source: await db.externalSource.count(),
+      task: await db.task.count(),
+      block: await db.scheduleBlock.count(),
+      session: await db.executionSession.count(),
+      timerEvent: await db.timerEvent.count(),
+      progress: await db.progressRecord.count(),
+    });
+    /** 블록 없이 학습범위·문제 자료·원문만 있는 상태 (최초 계획 전) */
+    const scopeOnly = (): PlanAdditions => {
+      const { tasks: _t, taskMeta: _m, ...rest } = plan();
+      return rest;
+    };
+    const deleteError = async (courseId = course.course_id) => {
+      const err = await repo.deleteCourse(OWNER, courseId).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(CourseNotDeletableError);
+      expect(err).toBeInstanceOf(ConflictError);
+      return err as CourseNotDeletableError;
+    };
+
+    it("과목 수정: 보낸 필드만 바뀌고 수정 전·후 값을 돌려준다", async () => {
+      const r = await repo.updateCourse(OWNER, course.course_id, { exam_date: "2026-12-02" });
+      expect(r.before).toEqual(course);
+      expect(r.course).toEqual({ ...course, exam_date: "2026-12-02" });
+      expect(await repo.getCourse(OWNER, course.course_id)).toEqual(r.course);
+      const r2 = await repo.updateCourse(OWNER, course.course_id, { name: "금융공학 II", priority_level: "LOW" });
+      expect(r2.course).toEqual({ ...course, exam_date: "2026-12-02", name: "금융공학 II", priority_level: "LOW" });
+    });
+
+    it("이름만 수정해도 과목 중요도는 그대로 (CourseInput.partial()의 기본값 NORMAL이 끼어들지 않음)", async () => {
+      expect(course.priority_level).toBe("HIGH");
+      const r = await repo.updateCourse(OWNER, course.course_id, { name: "금융공학 II" });
+      expect(r.course).toMatchObject({ name: "금융공학 II", priority_level: "HIGH", exam_date: "2026-12-10" });
+    });
+
+    it("CourseUpdate: 빈 객체·알 수 없는 키(course_id)·null·형식 아닌 시험일·빈 이름·잘못된 중요도는 거부", async () => {
+      expect(CourseUpdate.safeParse({ name: "x" }).data).toEqual({ name: "x" });
+      for (const bad of [{}, { course_id: "c" }, { name: "x", owner_id: OTHER }, { name: null }, { exam_date: "2026/12/02" }, { name: "  " }, { priority_level: "URGENT" }]) {
+        expect(CourseUpdate.safeParse(bad).success).toBe(false);
+      }
+      await expect(repo.updateCourse(OWNER, course.course_id, {} as CourseUpdate)).rejects.toThrow();
+      expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
+    });
+
+    it("다른 사용자의 과목은 수정·삭제할 수 없다 (NotFoundError), 원래 값 그대로", async () => {
+      await expect(repo.updateCourse(OTHER, course.course_id, { name: "남의 과목" })).rejects.toThrow(NotFoundError);
+      await expect(repo.deleteCourse(OTHER, course.course_id)).rejects.toThrow(NotFoundError);
+      await expect(repo.updateCourse(OWNER, "course_없음", { name: "x" })).rejects.toThrow(NotFoundError);
+      await expect(repo.deleteCourse(OWNER, "course_없음")).rejects.toThrow(NotFoundError);
+      expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
+    });
+
+    it("블록이 없는 과목 삭제: 학습범위·문제 자료·원문이 함께 지워지고 다른 과목은 그대로", async () => {
+      await repo.savePlanAdditions(OWNER, scopeOnly());
+      await repo.saveExternalSource(OWNER, course.course_id, "SYLLABUS", "Ch.3 파생상품");
+      // 다른 과목: 학습범위 + 블록
+      const other = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18" });
+      await repo.savePlanAdditions(OWNER, {
+        chapters: [{ chapter_id: "ch-la", course_id: other.course_id, name: "Ch.1 벡터공간" }],
+        units: [{ unit_id: "u-la", chapter_id: "ch-la", name: "기저", display_order: 1 }],
+        tasks: [{ ...task("t-la"), course_id: other.course_id, items: [{ item_id: "i-la", task_id: "t-la", scope_ref: { kind: "UNIT", id: "u-la" }, order: 0 }] }],
+        taskMeta: [{ task_id: "t-la", estimated_minutes: 60, instruction_text: "학습" }],
+      });
+      await repo.saveExternalSource(OWNER, other.course_id, "SYLLABUS", "Ch.1 벡터공간");
+      const before = await counts();
+
+      expect(await repo.deleteCourse(OWNER, course.course_id)).toEqual(course);
+      await expect(repo.getCourse(OWNER, course.course_id)).rejects.toThrow(NotFoundError);
+      expect(await counts()).toEqual({
+        ...before,
+        course: before.course - 1,
+        chapter: before.chapter - 1,
+        unit: before.unit - 2,
+        problemSet: before.problemSet - 1,
+        question: before.question - 3,
+        questionUnit: before.questionUnit - 6,
+        source: before.source - 1,
+      });
+      const left = await repo.loadPlanData(OWNER);
+      expect(left.courses).toEqual([other]);
+      expect(left.tasks.map((t) => t.task_id)).toEqual(["t-la"]);
+      // 다시 지우면 404
+      await expect(repo.deleteCourse(OWNER, course.course_id)).rejects.toThrow(NotFoundError);
+    });
+
+    it("블록(계획)만 있고 실행하지 않은 과목은 삭제 거부(COURSE_HAS_BLOCKS): 블록·배정이 그대로", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      await repo.replaceSchedule(OWNER, {
+        now: "2026-12-01T00:00:00Z",
+        blocks: [{ task_id: "t-learn", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 }],
+        holds: [{ task_id: "t-review", reason: "NO_CAPACITY" }],
+      });
+      const before = await counts();
+      const err = await deleteError();
+      expect(err.code).toBe("COURSE_HAS_BLOCKS");
+      expect(err.counts).toEqual({ sessions: 0, progress_records: 0, tasks: 3 });
+      expect(await counts()).toEqual(before);
+      expect(await repo.listHoldCandidates(OWNER)).toHaveLength(1);
+    });
+
+    it("완료된 과업이 있는 과목은 삭제 거부(COURSE_HAS_RECORDS): 과거 실행 기록이 사라지지 않는다", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      const s = await repo.startSession(OWNER, { task_id: "t-learn", at: "2026-12-01T09:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-12-01T09:40:00Z");
+      await repo.submitProgress(OWNER, { request_id: "req-del-0001", task_id: "t-learn", session_id: s.session_id, progress_percent: 100 });
+      const before = await counts();
+      const err = await deleteError();
+      expect(err.code).toBe("COURSE_HAS_RECORDS");
+      expect(err.counts).toEqual({ sessions: 1, progress_records: 1, tasks: 3 });
+      expect(await counts()).toEqual(before);
+      expect(await repo.sessionTotals(OWNER)).toEqual({ "t-learn": 40 * 60 });
+    });
+
+    it("진행 중 세션만 있어도 삭제 거부 (COURSE_HAS_RECORDS)", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      await repo.startSession(OWNER, { task_id: "t-learn", at: "2026-12-01T09:00:00Z" });
+      expect((await deleteError()).code).toBe("COURSE_HAS_RECORDS");
+      expect(await repo.getActiveSession(OWNER, "t-learn")).toMatchObject({ status: "RUNNING" });
+    });
+
+    it("세션 없이 기록한 수행률만 있어도 삭제 거부 (COURSE_HAS_RECORDS)", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      await repo.submitProgress(OWNER, { request_id: "req-del-0002", task_id: "t-recall", session_id: null, progress_percent: 0 });
+      const err = await deleteError();
+      expect(err.code).toBe("COURSE_HAS_RECORDS");
+      expect(err.counts).toMatchObject({ sessions: 0, progress_records: 1 });
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(1);
+    });
+
+    it("saveExternalSource: 지워진 과목이면 NotFoundError", async () => {
+      await repo.deleteCourse(OWNER, course.course_id);
+      await expect(repo.saveExternalSource(OWNER, course.course_id, "SYLLABUS", "Ch.3")).rejects.toThrow(NotFoundError);
     });
   });
 

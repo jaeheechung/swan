@@ -4,10 +4,19 @@
  */
 import { createMockAgent, type SwanAgent, withValidation } from "@swan/agent";
 import type { Course } from "@swan/contracts";
-import { ConflictError, createPrismaClient, createRepository, NotFoundError, type Repository, ResumeNoteUpdate } from "@swan/db";
+import {
+  ConflictError,
+  CourseNotDeletableError,
+  createPrismaClient,
+  createRepository,
+  NotFoundError,
+  type Repository,
+  ResumeNoteUpdate,
+} from "@swan/db";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
   buildInitialPlan,
+  deleteCourse,
   getOverview,
   getScheduleView,
   getTaskDetail,
@@ -15,6 +24,7 @@ import {
   saveAvailabilityAndReplan,
   submitExternalSource,
   submitProgressAndReplan,
+  updateCourseAndReplan,
   updateTaskNote,
 } from "./planning";
 import type { ScheduleView } from "./views";
@@ -51,6 +61,30 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     ]);
     initial = await buildInitialPlan(repo, agent, OWNER, undefined, at("00:00"));
   });
+
+  /** 잠금 안 저장소의 replaceSchedule을 처음 한 번만 실패시키는 저장소 (재계획 실패 주입) */
+  const failingReplanOnce = (base: Repository): Repository => {
+    let failed = false;
+    return {
+      ...base,
+      runExclusive: (ownerId, fn, opts) =>
+        base.runExclusive(
+          ownerId,
+          (r) =>
+            fn({
+              ...r,
+              replaceSchedule: async (...args) => {
+                if (!failed) {
+                  failed = true;
+                  throw new Error("재계획 실패 주입");
+                }
+                return r.replaceSchedule(...args);
+              },
+            }),
+          opts,
+        ),
+    };
+  };
 
   it("최초 계획: 블록은 60분 이하, 가용시간 안, 첫 배정은 학습", () => {
     expect(initial.blocks.length).toBeGreaterThan(0);
@@ -221,36 +255,144 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     });
   });
 
+  describe("과목 수정·삭제 (F01, #80)", () => {
+    const ids = (v: ScheduleView) => v.blocks.map((b) => b.block_id).sort();
+    const courseBlocks = (v: ScheduleView, courseId = course.course_id) => v.blocks.filter((b) => b.task.course_id === courseId);
+    const addCourse = async (name: string, withScope: boolean) => {
+      const c = await repo.createCourse(OWNER, { name, exam_date: "2026-12-18", priority_level: "NORMAL" });
+      if (withScope) await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: `${name} Ch.1 ...` });
+      return c;
+    };
+
+    it("시험일을 앞당기면 그 과목의 배정이 새 시험일 전으로만 들어간다", async () => {
+      const r = await updateCourseAndReplan(repo, OWNER, course.course_id, { exam_date: "2026-12-02" }, at("00:00"));
+      expect(r.replanned).toBe(true);
+      expect(r.course).toMatchObject({ exam_date: "2026-12-02", priority_level: "HIGH" });
+      const blocks = courseBlocks(r.schedule);
+      expect(blocks.length).toBeGreaterThan(0);
+      for (const b of blocks) expect(new Date(b.end).getTime()).toBeLessThanOrEqual(new Date("2026-12-02T00:00:00Z").getTime());
+      // 12-02 가용시간에 있던 배정은 새 시험일 뒤라 빠지고, 넣지 못한 블록은 보류 후보(용량 부족)
+      expect(initial.blocks.some((b) => b.start >= "2026-12-02")).toBe(true);
+      expect(r.schedule.holds.length).toBeGreaterThan(0);
+      for (const h of r.schedule.holds) expect(h.reason).toBe("NO_CAPACITY");
+      // 저장된 배정도 같음
+      expect((await repo.listScheduleBlocks(OWNER)).map((b) => b.block_id).sort()).toEqual(ids(r.schedule));
+    });
+
+    it("이름만 바꾸면 배정 ID가 그대로다 (재계획 없음)", async () => {
+      const r = await updateCourseAndReplan(repo, OWNER, course.course_id, { name: "금융공학 II" }, at("00:00"));
+      expect(r.replanned).toBe(false);
+      expect(r.course).toEqual({ ...course, name: "금융공학 II" });
+      expect(r.course.priority_level).toBe("HIGH");
+      expect(ids(r.schedule)).toEqual(ids(initial));
+      const holdKeys = (v: ScheduleView) => v.holds.map((h) => ({ task_id: h.task_id, reason: h.reason, computed_at: h.computed_at }));
+      expect(holdKeys(r.schedule)).toEqual(holdKeys(initial));
+      // 화면 표시용 과목 이름만 새 이름으로
+      expect(courseBlocks(r.schedule).every((b) => b.task.course_name === "금융공학 II")).toBe(true);
+    });
+
+    it("시험일·중요도를 같은 값으로 다시 보내면 재계획하지 않는다", async () => {
+      const r = await updateCourseAndReplan(repo, OWNER, course.course_id, { exam_date: course.exam_date, priority_level: course.priority_level }, at("00:00"));
+      expect(r.replanned).toBe(false);
+      expect(ids(r.schedule)).toEqual(ids(initial));
+    });
+
+    it("중요도를 바꾸면 재계획한다", async () => {
+      const r = await updateCourseAndReplan(repo, OWNER, course.course_id, { priority_level: "LOW" }, at("00:00"));
+      expect(r.replanned).toBe(true);
+      expect(r.course.priority_level).toBe("LOW");
+      // 과목이 하나라 배치는 같고 배정 ID만 새로 만들어짐
+      expect(r.schedule.blocks.length).toBe(initial.blocks.length);
+      expect(ids(r.schedule)).not.toEqual(ids(initial));
+    });
+
+    it("블록이 없는 과목의 시험일을 바꾸면 재계획하지 않는다 (다른 과목 배정 ID 그대로)", async () => {
+      const c2 = await addCourse("선형대수", true);
+      const r = await updateCourseAndReplan(repo, OWNER, c2.course_id, { exam_date: "2026-12-05" }, at("00:00"));
+      expect(r.replanned).toBe(false);
+      expect(r.course.exam_date).toBe("2026-12-05");
+      expect(ids(r.schedule)).toEqual(ids(initial));
+    });
+
+    it("실행 기록이 있는 과목 삭제는 409(COURSE_HAS_RECORDS)이고 기록이 남아 있다", async () => {
+      const first = initial.blocks[0]!;
+      const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("09:45").toISOString());
+      const done = await submitProgressAndReplan(repo, OWNER, { request_id: "req-del-rec-1", task_id: first.task_id, session_id: s.session_id, progress_percent: 70 }, at("09:46"));
+
+      const err = await deleteCourse(repo, OWNER, course.course_id, at("09:47")).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(CourseNotDeletableError);
+      expect((err as CourseNotDeletableError).code).toBe("COURSE_HAS_RECORDS");
+
+      expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
+      const detail = await getTaskDetail(repo, OWNER, first.task_id, at("09:47"));
+      expect(detail.progress_records).toHaveLength(1);
+      expect(detail.total_active_seconds).toBe(45 * 60);
+      expect(detail.task.remaining_percent).toBe(30);
+      expect((await repo.listScheduleBlocks(OWNER)).map((b) => b.block_id).sort()).toEqual(ids(done.schedule));
+    });
+
+    it("블록(계획)만 있는 과목 삭제는 409(COURSE_HAS_BLOCKS)이고 블록·배정이 그대로", async () => {
+      const before = await repo.loadPlanData(OWNER);
+      const err = await deleteCourse(repo, OWNER, course.course_id, at("00:00")).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(CourseNotDeletableError);
+      expect((err as CourseNotDeletableError).code).toBe("COURSE_HAS_BLOCKS");
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+      expect((await repo.listScheduleBlocks(OWNER)).map((b) => b.block_id).sort()).toEqual(ids(initial));
+    });
+
+    it("다른 사용자의 과목은 수정·삭제 모두 404, 원래 데이터 그대로", async () => {
+      await repo.ensureUser("other-web", "다른 사용자");
+      const c2 = await addCourse("선형대수", false);
+      await expect(updateCourseAndReplan(repo, "other-web", course.course_id, { exam_date: "2026-12-02" }, at("00:00"))).rejects.toBeInstanceOf(NotFoundError);
+      await expect(deleteCourse(repo, "other-web", c2.course_id, at("00:00"))).rejects.toBeInstanceOf(NotFoundError);
+      expect(await repo.listCourses(OWNER)).toEqual([course, c2]);
+      expect((await repo.listScheduleBlocks(OWNER)).map((b) => b.block_id).sort()).toEqual(ids(initial));
+    });
+
+    it("학습범위가 없는 과목을 지우면 최초 계획을 만들 수 있다 (#77 보류 항목), 재계획 없이 기존 배정 ID 그대로", async () => {
+      const scoped = await addCourse("선형대수", true);
+      const empty = await addCourse("확률론", false);
+      await expect(buildInitialPlan(repo, agent, OWNER, undefined, at("00:00"))).rejects.toThrow(/학습범위가 없는 과목/);
+
+      const r = await deleteCourse(repo, OWNER, empty.course_id, at("00:00"));
+      expect(r.course).toEqual(empty);
+      expect(r.replanned).toBe(false);
+      expect(ids(r.schedule)).toEqual(ids(initial));
+      expect((await repo.listCourses(OWNER)).map((c) => c.course_id)).toEqual([course.course_id, scoped.course_id]);
+
+      const v = await buildInitialPlan(repo, agent, OWNER, undefined, at("00:00"));
+      expect(v.blocks.some((b) => b.task.course_id === scoped.course_id) || v.holds.some((h) => h.task.course_id === scoped.course_id)).toBe(true);
+    });
+
+    it("과목 수정과 재계획이 동시에 와도 배정은 한 벌이고 새 시험일 전", async () => {
+      const [u] = await Promise.all([
+        updateCourseAndReplan(repo, OWNER, course.course_id, { exam_date: "2026-12-02" }, at("00:00")),
+        replan(repo, OWNER, at("00:00")),
+      ]);
+      expect(u.replanned).toBe(true);
+      const blocks = await repo.listScheduleBlocks(OWNER);
+      for (const b of blocks) expect(new Date(b.end).getTime()).toBeLessThanOrEqual(new Date("2026-12-02T00:00:00Z").getTime());
+      const sequential = await replan(repo, OWNER, at("00:00"));
+      const slots = (bs: { task_id: string; start: string; end: string }[]) => bs.map((b) => `${b.task_id}|${b.start}|${b.end}`).sort();
+      expect(slots(blocks)).toEqual(slots(sequential.blocks));
+    });
+
+    it("재계획이 실패하면 과목 수정도 롤백된다", async () => {
+      await expect(
+        updateCourseAndReplan(failingReplanOnce(repo), OWNER, course.course_id, { exam_date: "2026-12-02" }, at("00:00")),
+      ).rejects.toThrow("재계획 실패 주입");
+      expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
+      expect((await repo.listScheduleBlocks(OWNER)).map((b) => b.block_id).sort()).toEqual(ids(initial));
+    });
+  });
+
   describe("동시 요청 직렬화 (#84)", () => {
     type Slot = { task_id: string; start: string; end: string };
     const slotsOf = (blocks: Slot[]) => blocks.map((b) => `${b.task_id}|${b.start}|${b.end}`).sort();
     const expectNoOverlap = (blocks: Slot[]) => {
       const sorted = [...blocks].sort((a, b) => a.start.localeCompare(b.start));
       for (let i = 1; i < sorted.length; i++) expect(new Date(sorted[i]!.start) >= new Date(sorted[i - 1]!.end)).toBe(true);
-    };
-
-    /** 잠금 안 저장소의 replaceSchedule을 처음 한 번만 실패시키는 저장소 (재계획 실패 주입) */
-    const failingReplanOnce = (base: Repository): Repository => {
-      let failed = false;
-      return {
-        ...base,
-        runExclusive: (ownerId, fn, opts) =>
-          base.runExclusive(
-            ownerId,
-            (r) =>
-              fn({
-                ...r,
-                replaceSchedule: async (...args) => {
-                  if (!failed) {
-                    failed = true;
-                    throw new Error("재계획 실패 주입");
-                  }
-                  return r.replaceSchedule(...args);
-                },
-              }),
-            opts,
-          ),
-      };
     };
 
     /** n번의 buildInitialTasks 호출이 모두 도착할 때까지 붙잡아 두는 에이전트 → 모든 요청이 잠금 밖 사전 확인을 통과한 뒤 저장 단계에서 경합 */

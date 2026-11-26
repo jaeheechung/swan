@@ -14,6 +14,7 @@ import type { Course, PlanData, Task } from "@swan/contracts";
 import {
   type AvailabilityWindow,
   ConflictError,
+  type CourseUpdate,
   type ExternalSourceKind,
   type LockedRepository,
   NotFoundError,
@@ -100,6 +101,52 @@ export async function getScheduleView(repo: Repository | LockedRepository, owner
     repo.listHoldCandidates(ownerId),
   ]);
   return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds });
+}
+
+// ───────────────────────── F01 과목 수정·삭제 ─────────────────────────
+
+/** 과목 수정·삭제 응답: 화면이 다시 조회하지 않고 갱신하도록 일정도 함께 돌려줌 */
+export interface CourseChangeResult {
+  course: Course;
+  replanned: boolean;
+  schedule: ScheduleView;
+}
+
+/**
+ * 과목 수정 → 필요하면 재계획 (§4.5 재계획 트리거).
+ * 구현 가정(§11 재계획 트리거 세부): 시험일·중요도 값이 실제로 바뀌었고 그 과목에 블록이 있을 때만 재계획.
+ *  - 시험일은 배정 기한(§8.3.2, 스케줄러는 시험일 0시 UTC 전까지만 배치), 중요도는 배치 순서라 바뀌면 남은 계획을 다시 계산
+ *  - 이름은 스케줄러 입력이 아니어서 재계획하지 않음 → 배정 ID 그대로 (§4.5 "메모만 수정"과 같은 원칙)
+ *  - 같은 값으로 다시 보내거나 블록이 없는 과목이면 재계획하지 않음 (재계획은 앞으로의 배정 ID를 모두 바꿈)
+ * 구현 가정: 수정과 재계획은 한 잠금 트랜잭션(#84) — 재계획이 실패하면 수정도 롤백되어 그대로 다시 요청하면 됨.
+ */
+export async function updateCourseAndReplan(
+  repo: Repository,
+  ownerId: string,
+  courseId: string,
+  patch: CourseUpdate,
+  now: Date = new Date(),
+): Promise<CourseChangeResult> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const { before, course } = await r.updateCourse(ownerId, courseId, patch);
+    const affectsPlan = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
+    const replanned = affectsPlan && (await r.courseHasTasks(ownerId, courseId));
+    const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
+    return { course, replanned, schedule };
+  });
+}
+
+/**
+ * 과목 삭제. 구현 가정(이슈 #80 제안): 블록·실행 기록이 없는 과목만 지움 (repo.deleteCourse, 아니면 409).
+ * 지울 수 있는 과목에는 블록이 없어 배정·보류 후보도 없으므로 재계획하지 않음 — 재계획하면 다른 과목의
+ * 앞으로의 배정 ID만 바뀜. 응답 형식은 수정과 맞추고 replanned는 항상 false.
+ * 학습범위가 없는 과목을 지우면 최초 계획(POST /api/plan)의 "학습범위가 없는 과목" 409가 풀림 (#77 보류 항목).
+ */
+export async function deleteCourse(repo: Repository, ownerId: string, courseId: string, now: Date = new Date()): Promise<CourseChangeResult> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const course = await r.deleteCourse(ownerId, courseId);
+    return { course, replanned: false, schedule: await getScheduleView(r, ownerId, now) };
+  });
 }
 
 // ───────────────────────── F02·F03 외부 AI 텍스트 ─────────────────────────

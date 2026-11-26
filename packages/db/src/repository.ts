@@ -27,7 +27,7 @@ import {
 } from "@swan/contracts";
 import { z } from "zod";
 import type { Db } from "./client";
-import { ConflictError, NotFoundError, PlanValidationError, RepositoryError } from "./errors";
+import { ConflictError, CourseNotDeletableError, NotFoundError, PlanValidationError, RepositoryError } from "./errors";
 import { Prisma } from "./generated/prisma/client";
 import {
   fromIsoDate,
@@ -50,6 +50,7 @@ import { type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESS
 import { computeActiveSeconds, nextStatus } from "./timer";
 import {
   type AvailabilityWindow,
+  CourseUpdate,
   type ExecutionSession,
   ExternalSourceKind,
   type HoldCandidate,
@@ -71,7 +72,8 @@ export const newId = (prefix: string) => `${prefix}_${randomUUID()}`;
 
 const ACTIVE_SESSION_EXISTS = "이 블록에 이미 진행 중인 세션이 있습니다";
 const SESSION_PROGRESS_EXISTS = "이 세션에는 이미 수행률이 기록됐습니다";
-const isUniqueViolation = (e: unknown) => e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002";
+const isPrismaCode = (e: unknown, code: string) => e instanceof Prisma.PrismaClientKnownRequestError && e.code === code;
+const isUniqueViolation = (e: unknown) => isPrismaCode(e, "P2002");
 
 type Client = Db | Tx;
 /** null = 바깥(Db) 모드, 값이 있으면 그 소유자의 잠금을 잡은 트랜잭션 안 */
@@ -108,6 +110,12 @@ export interface ReplaceScheduleInput {
   now: string;
   blocks: z.input<typeof BlockInput>[];
   holds: z.input<typeof HoldInput>[];
+}
+
+/** 과목 수정 결과: 재계획이 필요한지 서비스가 판단하도록 수정 전 값도 돌려줌 */
+export interface CourseUpdateResult {
+  before: Course;
+  course: Course;
 }
 
 export interface ProgressResult {
@@ -201,14 +209,71 @@ function buildRepository(db: Db, scope: Scope) {
       return toCourse(row);
     },
 
+    /**
+     * 과목 수정 (F01). 보낸 필드만 바꿈. 시험일·중요도는 재계획 입력이라 소유자 잠금 안에서 처리(exclusive, #84).
+     * 다른 사용자·없는 과목은 NotFoundError(404, 존재 여부를 드러내지 않음).
+     */
+    async updateCourse(ownerId: string, courseId: string, patch: CourseUpdate): Promise<CourseUpdateResult> {
+      // 라우트 밖에서 불려도 기본값 없이 검증
+      const p = CourseUpdate.parse(patch);
+      return exclusive(ownerId, async (tx) => {
+        const row = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+        if (!row) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        const updated = await tx.course.update({
+          where: { course_id: courseId },
+          data: {
+            ...(p.name !== undefined ? { name: p.name } : {}),
+            ...(p.exam_date !== undefined ? { exam_date: fromIsoDate(p.exam_date) } : {}),
+            ...(p.priority_level !== undefined ? { priority_level: p.priority_level } : {}),
+          },
+        });
+        return { before: toCourse(row), course: toCourse(updated) };
+      });
+    },
+
+    /**
+     * 과목 삭제 (F01). 지운 과목을 돌려줌.
+     * 구현 가정(이슈 #80 제안대로): 블록·실행 기록이 없는 과목만 삭제. 판정은 실행 기록을 먼저 봄 →
+     *  - 실행 기록 = 이 과목 Task에 붙은 ExecutionSession(상태 무관, TimerEvent는 세션에 딸림) 또는 ProgressRecord(세션 유무 무관)
+     *    → CourseNotDeletableError("COURSE_HAS_RECORDS")
+     *  - 기록은 없고 블록(Task)만 있음 → CourseNotDeletableError("COURSE_HAS_BLOCKS")
+     *  - 둘 다 없으면 학습범위(챕터·단원)·문제 자료·외부 AI 원문을 연쇄 삭제(onDelete: Cascade). 블록이 없으므로 배정·보류 후보도 없음
+     * 확인과 삭제가 같은 소유자 잠금 트랜잭션 → 확인 뒤 블록 저장(savePlanAdditions)·타이머 시작·수행률 제출이 끼어들 수 없음
+     * (그 쓰기들도 모두 같은 잠금을 잡음).
+     * TODO(백엔드 파트): 블록·기록이 있는 과목도 숨기고 싶다는 요구가 생기면 소프트 삭제(archived_at)로 전환
+     */
+    async deleteCourse(ownerId: string, courseId: string): Promise<Course> {
+      return exclusive(ownerId, async (tx) => {
+        const row = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+        if (!row) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        const ofCourse = { task: { course_id: courseId } };
+        const [sessions, progress_records, tasks] = await Promise.all([
+          tx.executionSession.count({ where: ofCourse }),
+          tx.progressRecord.count({ where: ofCourse }),
+          tx.task.count({ where: { course_id: courseId } }),
+        ]);
+        const counts = { sessions, progress_records, tasks };
+        if (sessions + progress_records > 0) throw new CourseNotDeletableError("COURSE_HAS_RECORDS", counts);
+        if (tasks > 0) throw new CourseNotDeletableError("COURSE_HAS_BLOCKS", counts);
+        await tx.course.delete({ where: { course_id: courseId } });
+        return toCourse(row);
+      });
+    },
+
     // ── 외부 AI 아웃풋 원문 (구현 가정) ──
     async saveExternalSource(ownerId: string, courseId: string, kind: ExternalSourceKind, rawText: string): Promise<string> {
       ExternalSourceKind.parse(kind);
       const text = z.string().trim().min(1, "붙여넣은 텍스트가 비어 있습니다").parse(rawText);
       const course = await c.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
       if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
-      const row = await c.externalSource.create({ data: { source_id: newId("src"), course_id: courseId, kind, raw_text: text } });
-      return row.source_id;
+      try {
+        const row = await c.externalSource.create({ data: { source_id: newId("src"), course_id: courseId, kind, raw_text: text } });
+        return row.source_id;
+      } catch (e) {
+        // 잠금 없는 한 행 INSERT라, 확인 뒤 과목 삭제(deleteCourse)가 먼저 커밋되면 FK 위반(P2003) → 500이 아닌 404
+        if (isPrismaCode(e, "P2003")) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        throw e;
+      }
     },
 
     // ── 3·4·7번 계획 데이터 ──
