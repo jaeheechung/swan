@@ -110,6 +110,22 @@ describe("앱 에이전트(createSwanAgent)의 최초 과업은 규칙 기반 �
     expect(await rounds("REINFORCED")).toBe(3);
   });
 
+  it("단원별 주 수(unit_workloads)를 넘기면 학습 시간이 그 비율로 바뀐다 (#184)", async () => {
+    const ctx = await fullContext();
+    const [a, b, c] = ctx.units;
+    const { tasks, meta } = await createSwanAgent({}).buildInitialTasks(ctx, {
+      intensity: "FOCUSED",
+      unit_workloads: [{ unit_id: a!.unit_id, weeks: 3 }, { unit_id: b!.unit_id, weeks: 1 }, { unit_id: c!.unit_id, weeks: 2 }],
+    });
+    const learn = (unitId: string) => tasks.filter((t) => t.activity === "LEARN" && t.items[0]!.scope_ref.id === unitId)
+      .map((t) => meta.find((m) => m.task_id === t.task_id)!.estimated_minutes);
+    expect(learn(a!.unit_id)).toEqual([50, 40]);
+    expect(learn(b!.unit_id)).toEqual([30]);
+    expect(learn(c!.unit_id)).toEqual([60]);
+    await expect(createSwanAgent({}).buildInitialTasks(ctx, { intensity: "FOCUSED", unit_workloads: [{ unit_id: a!.unit_id, weeks: -1 }] }))
+      .rejects.toBeInstanceOf(AgentInputError);
+  });
+
   it("해석과 추가 요청은 아직 mock이다", async () => {
     const agent = createSwanAgent();
     const syl = await agent.parseSyllabus(fe, "SYLLABUS", "아무 텍스트", empty());

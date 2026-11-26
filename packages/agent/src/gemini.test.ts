@@ -150,10 +150,15 @@ describe("앱 에이전트 선택 (LLM_PROVIDER)", () => {
 describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
   const pdf = (name = "강의계획서.pdf", bytes = 1024) => ({ name, mime_type: "application/pdf" as const, data: new Uint8Array(bytes).fill(37) });
   const png = (name = "목차.png") => ({ name, mime_type: "image/png" as const, data: new Uint8Array([137, 80, 78, 71]) });
-  const read = (scope_source: string, extra: object = {}) => ({
-    chapters: [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }],
-    warnings: [], scope_source, chapters_in_source: true, ...extra,
-  });
+  type ReadChapter = { name: string; units: { name: string; weeks?: number | null }[] };
+  const read = (scope_source: string, extra: { chapters?: ReadChapter[]; [k: string]: unknown } = {}) => {
+    const chapters = extra.chapters ?? [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }];
+    return {
+      warnings: [], scope_source, chapters_in_source: true, ...extra,
+      // 모델 응답에는 단원마다 weeks가 있다(없으면 null)
+      chapters: chapters.map((c) => ({ ...c, units: c.units.map((u) => ({ weeks: null, ...u })) })),
+    };
+  };
 
   it("파일을 본문 앞에 함께 보내고(base64), 시험범위와 파일 이름을 지시에 넣는다", async () => {
     const { agent, calls } = agentWith(read("USER_INPUT"));
@@ -195,6 +200,24 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "기말고사" }, empty());
     expect(r.chapters.map((c) => c.name)).toEqual(["1. 탐색"]);
     expect(r.warnings.some((w) => w.includes("대단원 구분이 없어"))).toBe(false);
+  });
+
+  it("원문에 적힌 단원별 주 수를 단원 ID와 짝지어 돌려주고, 적혀 있지 않은 단원은 빼며 시간은 묻지 않는다 (#184)", async () => {
+    const { agent, calls } = agentWith(read("USER_INPUT", {
+      chapters_in_source: false,
+      chapters: [{ name: "묶음", units: [{ name: "Vectors and matrices", weeks: 2 }, { name: "Functions", weeks: null }, { name: "Differentiation", weeks: 1.5 }] }],
+    }));
+    const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+    const idOf = (name: string) => r.units.find((u) => u.name === name)!.unit_id;
+    expect(r.workloads).toEqual([{ unit_id: idOf("Vectors and matrices"), weeks: 2 }, { unit_id: idOf("Differentiation"), weeks: 1.5 }]);
+    const schema = JSON.parse(String(calls[0]!.init.body)).generationConfig.responseJsonSchema;
+    expect(JSON.stringify(schema)).toContain("weeks");
+    expect(JSON.stringify(schema)).not.toContain("minutes");
+  });
+
+  it("주 수가 하나도 없으면 workloads를 붙이지 않는다", async () => {
+    const r = await agentWith(read("USER_INPUT")).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+    expect(r.workloads).toBeUndefined();
   });
 
   it("파일 없이 붙여넣은 강의계획서 텍스트만으로도 읽는다", async () => {

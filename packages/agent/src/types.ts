@@ -43,7 +43,16 @@ export const DEFAULT_STUDY_INTENSITY: StudyIntensity = "STANDARD";
 /** 최초 블록 구성(F04) 옵션. 생략하면 { intensity: DEFAULT_STUDY_INTENSITY } */
 export interface InitialTaskOptions {
   intensity: StudyIntensity;
+  /** 실라버스 해석이 돌려준 중단원별 분량 근거(#184). 있으면 단원별 예상시간을 비율로 계산한다 */
+  unit_workloads?: UnitWorkload[];
 }
+
+/**
+ * 강의계획서에 적힌 중단원별 분량 근거 (#184). 시간이 아니라 원문의 사실(그 단원을 다루는 주 수)만 담는다.
+ * 예상시간은 최초 과업 정책(코드)이 이 비율로 계산한다. 공통 계약이 아닌 에이전트 입출력이다.
+ */
+export const UnitWorkload = z.object({ unit_id: Id, weeks: z.number().positive().max(52) }).strict();
+export type UnitWorkload = z.infer<typeof UnitWorkload>;
 
 /** 해석·구성에 필요한 기존 계획 맥락 (전부 검증된 공통 스키마) */
 export interface PlanContext {
@@ -59,6 +68,8 @@ export interface ParseSyllabusResult {
   units: StudyUnit[];
   /** 학습범위·참조가 빠졌거나 불명확한 부분 — 사용자 확인 UX로 전달 (세부 미정) */
   warnings: string[];
+  /** 실제 실라버스 직접 해석(readSyllabus)에서 원문에 적힌 중단원별 주 수 (#184). 적혀 있던 단원만 */
+  workloads?: UnitWorkload[];
 }
 
 export interface ParseProblemListResult {
