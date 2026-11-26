@@ -122,7 +122,13 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
   let cursor = windows[0]?.start ?? now;
   let studySinceBreak = 0;
 
-  for (const task of pending) {
+  while (pending.length) {
+    // Cursor may still point at the end of the previous window when the next task is picked.
+    const open = windows.slice(wi).find((w) => w.end - Math.max(w.start, cursor) >= 60_000);
+    const at = open ? Math.max(open.start, cursor) : Infinity;
+    const index = rotate && Number.isFinite(at)
+      ? nextReview(input, pending, blocks, at, new Set([...learnedUnits, ...scheduledLearnUnits])) : 0;
+    const task = pending.splice(index, 1)[0]!;
     const prereqOk = task.required_unit_ids.every((u) => learnedUnits.has(u) || scheduledLearnUnits.has(u));
     const phase = unfinishedByCourse.get(task.course_id);
     const waitingForLearning = task.activity !== "LEARN" && !!phase?.learning.size;

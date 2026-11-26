@@ -66,6 +66,7 @@ export async function replan(repo: Repository, ownerId: string, now: Date = new 
   const result = schedule({
     now: nowIso,
     courses: plan.courses,
+    units: plan.units,
     tasks,
     estimatedMinutes,
     inProgressTasks: plan.tasks.filter((t) => lockedTaskIds.has(t.task_id)),
