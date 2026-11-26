@@ -97,6 +97,8 @@ const SyllabusOutput = z.object({
 /** 실제 실라버스 직접 해석: 어느 근거로 시험범위를 정했는지 함께 받는다 */
 const SyllabusReadOutput = SyllabusOutput.extend({
   scope_source: z.enum(["USER_INPUT", "DOCUMENT", "WHOLE_COURSE"]),
+  /** 원문에 대단원(장·Part 등 상위 구분)이 적혀 있었는지. false면 코드가 과목명 한 묶음으로 정한다 */
+  chapters_in_source: z.boolean(),
 });
 const ProblemListOutput = z.object({
   problem_sets: z.array(z.object({
@@ -118,11 +120,14 @@ const SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. �
 
 const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 올린 강의계획서(실라버스) 파일·텍스트를 직접 읽고, 시험범위에 해당하는 학습 내용을 대단원(chapters)과 중단원(units)으로 옮긴다.
 규칙:
-- 강의계획서의 단원명·순서를 유지한다. 주차만 나뉘어 있으면 각 주차의 학습 주제를 중단원으로 본다.
-- 대단원은 주제가 이어지는 중단원을 묶어 2~6개 정도로 만들고, 이름은 학습 주제로 짓는다(예: "탐색", "논리와 추론"). "기말고사 범위", "1장"처럼 주제가 아닌 이름은 쓰지 않는다. 계획서에 대단원이 따로 없어서 묶었으면 warnings에 "대단원은 주제가 이어지는 주차를 묶어 만들었습니다"라고 알린다.
+- 중단원은 "이름이 있는 가장 작은 학습 주제"다. 강의계획서의 순서를 유지한다.
+  - 주차마다 학습 주제 이름이 있으면 그 주제가 중단원이다.
+  - 주차 표에 교재의 장·절 번호만 있고 절에는 이름이 없으면(예: "Chapter 1 (Vectors and matrices), sections 1, 2"), 이름이 있는 장 제목("Vectors and matrices")이 중단원이다. 같은 장이 여러 주차에 나뉘어 나와도 중단원은 한 번만 넣는다.
+  - 주차 행 전체, 절 번호, "Chapter 1"처럼 이름 없는 번호는 중단원 이름으로 쓰지 않는다.
+- 대단원: 원문에 중단원보다 한 단계 위의 이름 있는 구분(예: Part·단원군)이 명시되어 있으면 그 구분과 이름을 원문 그대로 쓰고 chapters_in_source는 true. 없으면 대단원을 새로 만들거나 주제별로 묶지 말고, 모든 중단원을 대단원 하나에 순서대로 넣고 chapters_in_source는 false(그 대단원 이름은 코드가 정한다).
 - 학습 단원에 넣지 않는 것: 강의 소개·오리엔테이션, 행정 안내, 출석·평가 방법, 휴강, 시험 주차 자체, 과제 공지.
 - 자료에 없는 내용을 그 과목의 일반 지식으로 보충하지 않는다. 읽을 수 없거나 서로 맞지 않는 부분은 warnings에 적는다.
-- 단원 이름은 원문 주제의 핵심 제목만 쓴다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수·교재 장 번호는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색").
+- 단원 이름은 원문 주제의 핵심 제목을 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자·문장부호를 고치지 않는다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수·교재 장 번호만 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색").
 - 시험범위 결정:
   1. 사용자가 적은 "시험범위"가 있으면 그 범위 안의 단원만 넣고 scope_source는 USER_INPUT. "기말고사"처럼 시험 이름만 적었으면 계획서에 적힌 그 시험의 범위를 쓴다.
   2. 사용자가 적지 않았고 계획서에 시험이 하나뿐이면 그 범위를 따르고 DOCUMENT.
@@ -200,7 +205,14 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         input.text?.trim() ? `붙여넣은 강의계획서 텍스트:\n${input.text.trim()}` : "",
       ].filter(Boolean).join("\n\n");
       const out = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
-      const { chapters, units, warnings } = toSyllabus(course, ctx, out);
+      // 원문에 대단원이 없으면 모델이 묶은 방식·이름을 쓰지 않고, 과목명 한 묶음으로 정한다.
+      // 같은 파일을 여러 번 넣어도 대단원이 매번 달라지던 문제(#166) 때문. 중단원 순서는 그대로 둔다.
+      const grouped = out.chapters_in_source ? out : {
+        ...out,
+        chapters: [{ name: course.name, units: out.chapters.flatMap((c) => c.units) }],
+      };
+      const { chapters, units, warnings } = toSyllabus(course, ctx, grouped);
+      if (!out.chapters_in_source && units.length) warnings.push(`강의계획서에 대단원 구분이 없어 중단원을 '${course.name}' 한 묶음으로 넣었습니다`);
       if (out.scope_source === "WHOLE_COURSE") {
         warnings.push("시험범위를 정하지 못해 강의계획서의 학습 단원을 모두 넣었습니다. 시험범위 칸에 '기말고사'·'3~7주차'처럼 적으면 그 범위만 넣습니다");
       } else if (out.scope_source === "DOCUMENT" && !scope) {
