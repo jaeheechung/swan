@@ -19,6 +19,7 @@ import {
 import { schedule } from "@swan/scheduler";
 import { completedUnitIds, remainingEstimate, subtractIntervals } from "@/lib/shared/plan-math";
 import { buildOverview, buildScheduleView, type ScheduleView, scopeLabels } from "./views";
+import { taskCompletionEnds } from "./task-completions";
 
 const contextOf = (plan: PlanData): PlanContext => ({
   courses: plan.courses,
@@ -68,6 +69,7 @@ export async function replan(repo: Repository, ownerId: string, now: Date = new 
     tasks,
     estimatedMinutes,
     completedUnitIds: completedUnitIds(plan.tasks),
+    completedTaskEnds: await taskCompletionEnds(repo, ownerId, plan.tasks),
     windows: subtractIntervals(availability, locked),
   });
 
