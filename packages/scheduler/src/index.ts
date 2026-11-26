@@ -18,6 +18,7 @@
 import type { Course, Task } from "@swan/contracts";
 
 import { spaceReviews } from "./review-spacing";
+import { missingFirstReviewIds } from "./review-target";
 
 export const MAX_BLOCK_MINUTES = 60;
 export const SLACK_RATIO = 0.1;
@@ -47,7 +48,7 @@ export interface ScheduleInput {
   completedUnitIds: string[];
   /** 100% 수행 응답에 연결된 종료 세션의 실제 종료 시각. 기록이 없으면 생략. */
   completedTaskEnds?: Record<string, string>;
-  /** 해당 계획에서 실제 첫 학습 시 표시한 중단원. 저장·조회 계약은 #134. */
+  /** 첫 학습부터 1차 복습까지 입력한 중단원별 최신 체크. 2차까지 유지하며 저장·조회 계약은 #134. */
   reviewNeededUnitIds?: string[];
   windows: AvailabilityWindow[];
 }
@@ -62,7 +63,11 @@ const PRIORITY_WEIGHT = { HIGH: 0, NORMAL: 1, LOW: 2 } as const; // 구현 가�
 const ACTIVITY_ORDER = { LEARN: 0, RECALL: 1, REVIEW: 2 } as const; // 학습 → 인출 선행관계
 
 export function schedule(input: ScheduleInput): ScheduleResult {
-  return spaceReviews(input, scheduleGreedy(input), scheduleGreedy);
+  const blocked = missingFirstReviewIds(input.tasks, input.completedTaskEnds);
+  const eligible = blocked.size ? { ...input, tasks: input.tasks.filter((t) => !blocked.has(t.task_id)) } : input;
+  const result = spaceReviews(eligible, scheduleGreedy(eligible), scheduleGreedy);
+  for (const task_id of blocked) result.unplaced.push({ task_id, reason: "PREREQUISITE" });
+  return result;
 }
 
 function scheduleGreedy(input: ScheduleInput): ScheduleResult {

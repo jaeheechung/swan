@@ -12,13 +12,30 @@ export function singleUnit(task: Task) {
 }
 
 export function reviewAnchor(task: Task, tasks: Task[]): string | undefined {
-  if (task.review_anchor_task_id) return task.review_anchor_task_id;
+  const explicit = task.review_anchor_task_id;
   const unit = singleUnit(task);
+  if (explicit && task.round_no !== 2) return explicit;
   if (!unit) return undefined;
   const previous = tasks.filter((other) => other.course_id === task.course_id && singleUnit(other) === unit &&
     (task.round_no === 1 ? other.activity === "LEARN" && other.round_no === 1
       : other.activity === "REVIEW" && other.round_no === task.round_no - 1));
-  return previous.length === 1 ? previous[0]!.task_id : undefined;
+  if (explicit && previous.some((t) => t.task_id === explicit)) return explicit;
+  if (previous.length === 1) return previous[0]!.task_id;
+  // A replan may omit the completed first review. Its explicit ID can still refer to completion history.
+  if (explicit && !previous.length && !tasks.some((t) => t.task_id === explicit)) return explicit;
+  return undefined;
+}
+
+/** Discard impossible second reviews before the allocator reserves any time for them. */
+export function missingFirstReviewIds(tasks: Task[], actual: Record<string, string> | undefined) {
+  const ids = new Set(tasks.map((t) => t.task_id));
+  const blocked = new Set<string>();
+  for (const t of tasks) {
+    if (t.activity !== "REVIEW" || t.round_no !== 2 || t.remaining_percent === 0) continue;
+    const first = reviewAnchor(t, tasks);
+    if (!first || (!ids.has(first) && !Number.isFinite(Date.parse(actual?.[first] ?? "")))) blocked.add(t.task_id);
+  }
+  return blocked;
 }
 
 /** Calendar-day estimates (including short/long extrapolation) are SWAN MVP design values. */
@@ -36,9 +53,10 @@ export function firstReviewGap(days: number): number {
 export function completionTimes(tasks: Task[], actual: Record<string, string> | undefined, blocks: ScheduleBlock[]) {
   const ends = new Map<string, number>();
   for (const block of blocks) ends.set(block.task_id, Math.max(ends.get(block.task_id) ?? -Infinity, Date.parse(block.end)));
-  for (const task of tasks) {
-    const at = actual?.[task.task_id];
-    if (task.remaining_percent === 0 && at && Number.isFinite(Date.parse(at))) ends.set(task.task_id, Date.parse(at));
+  const pending = new Set(tasks.filter((task) => task.remaining_percent > 0).map((task) => task.task_id));
+  for (const [id, timestamp] of Object.entries(actual ?? {})) {
+    const at = Date.parse(timestamp);
+    if (!pending.has(id) && Number.isFinite(at)) ends.set(id, at);
   }
   return ends;
 }

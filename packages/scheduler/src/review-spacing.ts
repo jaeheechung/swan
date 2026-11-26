@@ -165,12 +165,13 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
   const courses = new Map(input.courses.map((c) => [c.course_id, c]));
   const flagged = new Set(input.reviewNeededUnitIds ?? []);
   const initialHold = new Map(initial.unplaced.map((h) => [h.task_id, h.reason]));
-  const reviews = input.tasks.filter((t) => t.activity === "REVIEW" && t.tier !== "CORE" && t.remaining_percent > 0 &&
-    initialHold.get(t.task_id) !== "PREREQUISITE" && courses.has(t.course_id));
-  const dependency = new Map(input.tasks.filter((t) => t.activity === "REVIEW").map((t) => [t.task_id, reviewAnchor(t, input.tasks)]));
+  const allReviews = input.tasks.filter((t) => t.activity === "REVIEW");
+  const reviews = allReviews.filter((t) => t.tier !== "CORE" && t.remaining_percent > 0 &&
+    initialHold.get(t.task_id) !== "PREREQUISITE" && courses.has(t.course_id)).sort((a, b) => a.round_no - b.round_no);
+  const dependency = new Map(allReviews.map((t) => [t.task_id, reviewAnchor(t, input.tasks)]));
   const dependsOn = (task: Task, id: string) => dependency.get(task.task_id) === id;
   const priority = (t: Task) => courses.get(t.course_id)?.priority_level ?? "NORMAL";
-  const marked = (t: Task) => t.round_no === 1 && flagged.has(singleUnit(t) ?? "");
+  const marked = (t: Task) => flagged.has(singleUnit(t) ?? "");
   let blocks = initial.blocks;
   const facts = (calendar: ScheduleBlock[]) => {
     const ends = completionTimes(input.tasks, input.completedTaskEnds, calendar);
@@ -179,16 +180,32 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
     return { ends, starts, targets };
   };
   type Facts = ReturnType<typeof facts>;
-  const score = ({ starts, targets }: Facts, contestants: Task[], seatDay: number) => {
+  const score = ({ starts, targets, ends }: Facts, contestants: Task[], seatDay: number) => {
     const placed = reviews.filter((t) => starts.has(t.task_id));
     const error = (t: Task) => Math.abs(koreaDay(starts.get(t.task_id)!) - (targets.get(t.task_id) ?? koreaDay(starts.get(t.task_id)!)));
-    const values = [-placed.length];
+    const covered = (round: number) => new Set(allReviews.filter((t) => t.round_no === round &&
+      (t.remaining_percent === 0 || starts.has(t.task_id))).map((t) => t.course_id));
+    const firstCourses = covered(1);
+    for (const t of allReviews) {
+      const first = dependency.get(t.task_id);
+      if (t.round_no === 2 && first && !byId.has(first) && ends.has(first)) firstCourses.add(t.course_id);
+    }
     const levels = ["HIGH", "NORMAL", "LOW"] as const;
+    const values = [-firstCourses.size];
+    for (const level of levels) values.push(-[...firstCourses].filter((id) => courses.get(id)?.priority_level === level).length);
+    values.push(-covered(2).size, -placed.length);
+    if (contestants.every((t) => t.round_no === 2)) {
+      const checked = contestants.filter(marked);
+      if (checked.length === 1) {
+        const t = checked[0]!, start = starts.get(t.task_id);
+        // If both fit, the checked unit takes its closest date; with one seat it takes the seat.
+        values.push(start === undefined ? 0 : -1, start === undefined ? 0 : error(t), start === undefined ? 0 : koreaDay(start));
+      }
+    }
     for (const level of levels) values.push(-placed.filter((t) => priority(t) === level).length);
     const kept = contestants.filter((t) => starts.has(t.task_id));
-    // When only one fits, both contenders lose their only opportunity. The earlier target, then a
-    // first-review mark, decide the tie. A scheduled or partial first review does not consume the mark.
-    if (kept.length === 1) values.push(targets.get(kept[0]!.task_id) ?? Infinity, marked(kept[0]!) ? -1 : 0);
+    // At equal priority, the earlier target breaks a last-seat tie before the first-review check.
+    if (kept.length === 1) values.push(targets.get(kept[0]!.task_id) ?? Infinity, kept[0]!.round_no === 1 && marked(kept[0]!) ? -1 : 0);
     for (const level of levels) values.push(placed.filter((t) => priority(t) === level).reduce((sum, t) => sum + error(t), 0));
     if (kept.length === 2) {
       const atSeat = kept.filter((t) => koreaDay(starts.get(t.task_id)!) === seatDay);
@@ -223,9 +240,18 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
   };
   let state = facts(blocks);
   for (const task of reviews) {
-    const goal = state.targets.get(task.task_id), start = state.starts.get(task.task_id);
-    if (start !== undefined && (goal === undefined || koreaDay(start) === goal)) continue;
+    const goal = state.targets.get(task.task_id);
+    let start = state.starts.get(task.task_id);
     const freeOfTask = blocks.filter((b) => b.task_id !== task.task_id);
+    if (start === undefined) {
+      const available = bestFit(task, freeOfTask, state);
+      if (available.length) {
+        blocks = [...freeOfTask, ...available].sort(timeOrder);
+        state = facts(blocks);
+        start = state.starts.get(task.task_id);
+      }
+    }
+    if (start !== undefined && (goal === undefined || koreaDay(start) === goal)) continue;
     for (const other of reviews) {
       if (task === other || dependsOn(task, other.task_id) || dependsOn(other, task.task_id)) continue;
       const occupiedStart = state.starts.get(other.task_id);
@@ -250,6 +276,11 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
   }
   const candidateIds = new Set(reviews.map((t) => t.task_id));
   const unplaced = initial.unplaced.filter((h) => !candidateIds.has(h.task_id));
-  for (const t of reviews) if (!state.starts.has(t.task_id)) unplaced.push({ task_id: t.task_id, reason: "NO_CAPACITY" });
+  for (const t of reviews) {
+    if (state.starts.has(t.task_id)) continue;
+    const anchor = dependency.get(t.task_id);
+    const waiting = anchor && !state.ends.has(anchor) && byId.get(anchor)?.remaining_percent !== 0;
+    unplaced.push({ task_id: t.task_id, reason: waiting ? "PREREQUISITE" : "NO_CAPACITY" });
+  }
   return { ...initial, blocks, unplaced };
 }
