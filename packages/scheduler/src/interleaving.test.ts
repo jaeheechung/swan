@@ -42,6 +42,15 @@ it("같은 날 휴식과 여러 조각은 횟수를 늘리지 않으며 날짜·
     windows: [window(1, "11:00"), { start: iso(1, "12:00"), end: iso(1, "13:30") }] });
   expect(order(split)).toEqual(["A1", "B1", "A2"]);
 });
+it("자정에는 교차 순서를 이어가고 한국 시각 06:00에 새 학습일을 시작한다", () => {
+  const tasks = [done("A1"), done("B1"), reviews("A2"), reviews("B2")];
+  function next(start: string, end: string, lastReview: string) {
+    const earlier = new Date(Date.parse(lastReview) - 60_000).toISOString();
+    return order(input(tasks, { now: start, windows: [{ start, end }], completedTaskEnds: { B1: earlier, A1: lastReview } }));
+  }
+  expect(next(iso(2, "00:00"), iso(2, "00:10"), iso(1, "23:59"))).toEqual(["B2"]);
+  expect(next(iso(2, "06:00"), iso(2, "06:10"), iso(2, "05:59"))).toEqual(["A2"]);
+});
 it("목표일이 더 적절한 중단원과 핵심 과업을 교차보다 먼저 둔다", () => {
   const a = { ...task("la", "A", "LEARN"), remaining_percent: 0 }, b = { ...task("lb", "B", "LEARN"), remaining_percent: 0 };
   const history = { ...task("prior", "A", "REVIEW"), remaining_percent: 0 };

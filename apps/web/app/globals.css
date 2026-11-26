@@ -231,7 +231,7 @@ button.col:hover:not(:disabled) { background: none; border-color: var(--hair); }
 .exam-label { position: absolute; top: -6px; right: 6px; white-space: nowrap; font-size: 0.78rem; color: var(--ink); }
 .period-side .side-title { font-size: 1.35rem; margin: 6px 0 20px; }
 .side-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 18px; }
-.side-list li { display: grid; grid-template-columns: 46px 12px minmax(0, 1fr); gap: 8px; align-items: baseline; }
+.side-list li { display: grid; grid-template-columns: 100px 12px minmax(0, 1fr); gap: 8px; align-items: baseline; }
 .side-time { font-size: 0.85rem; color: var(--ink-2); }
 .side-name { font-weight: 600; color: var(--ink); text-decoration: none; }
 .side-name:hover { text-decoration: underline; }

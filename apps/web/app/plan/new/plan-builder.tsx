@@ -21,6 +21,7 @@ import {
   minutesBetween,
   PRIORITY_LABEL,
 } from "@/lib/client/format";
+import { groupStudyDays } from "@/lib/client/study-days";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../../stone";
 import SyllabusUpload, { isScopeWarning, type SyllabusLimits } from "./syllabus-upload";
@@ -445,8 +446,7 @@ function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: Sched
         <button className="primary lg" disabled={busy || courses.length === 0} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
       </div>
     );
-  const byDay = new Map<string, ScheduleView["blocks"]>();
-  for (const b of schedule.blocks) byDay.set(kstDateKey(b.start), [...(byDay.get(kstDateKey(b.start)) ?? []), b]);
+  const byDay = groupStudyDays(schedule.blocks);
   // 시험일까지 보이도록 과목 시험일도 범위에 넣음
   const keys = [...byDay.keys(), ...courses.map((c) => c.exam_date)].sort();
   const span = Math.min(daysBetween(keys[0]!, keys.at(-1)!), 20);
@@ -470,7 +470,7 @@ function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: Sched
           <div key={d} className="col">
             {courses.filter((c) => c.exam_date === d).map((c) => <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험</span></span>)}
             <span className="col-stones">
-              {(byDay.get(d) ?? []).map((b) => (
+              {(byDay.get(d)?.starts ?? []).map((b) => (
                 <Stone key={b.block_id} seed={b.block_id} size={20} fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} />
               ))}
             </span>
