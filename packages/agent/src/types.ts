@@ -81,37 +81,9 @@ export interface BuildTasksResult {
  *
  * ID는 LLM이 아니라 구현체의 코드가 생성합니다.
  */
-/** 실제 실라버스 직접 해석(#166)에 받을 수 있는 파일 형식 */
-export const SyllabusFileMime = z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp"]);
-export type SyllabusFileMime = z.infer<typeof SyllabusFileMime>;
-
-/**
- * 구현 가정(#166 운영 한도 결정 전): 파일 최대 5개·합계 20MB(Gemini에 파일을 요청 본문에 함께 보내는 방식의 한도 안),
- * 함께 붙여넣는 텍스트 최대 50,000자, 시험범위 입력 최대 200자. 더 큰 파일은 Files API가 필요해 후속.
- */
-export const SYLLABUS_INPUT_LIMITS = Object.freeze({ maxFiles: 5, maxTotalBytes: 20 * 1024 * 1024, maxTextChars: 50_000, maxScopeChars: 200 });
-
-export interface SyllabusFile {
-  /** 사용자가 올린 파일 이름 (안내 메시지용) */
-  name: string;
-  mime_type: SyllabusFileMime;
-  data: Uint8Array;
-}
-
-/** 실제 실라버스(강의계획서)를 서비스 LLM이 직접 읽을 때의 입력 (#166). 파일과 텍스트 중 하나 이상 */
-export interface ReadSyllabusInput {
-  files: SyllabusFile[];
-  /** 파일 대신 또는 함께 붙여넣은 강의계획서 텍스트 */
-  text?: string;
-  /** 사용자가 적은 시험범위 한 줄 (예: "3~7주차", "중간고사 이후 전부"). 비우면 계획서에 적힌 범위 → 없으면 전체 */
-  exam_scope?: string;
-}
-
 export interface SwanAgent {
   /** F02: 실라버스·짭라버스 텍스트 → 3번 Chapter / StudyUnit (course 소속) */
   parseSyllabus(course: Course, kind: SyllabusKind, text: string, ctx: PlanContext): Promise<ParseSyllabusResult>;
-  /** F02 (#166): 실제 실라버스 파일(PDF·이미지)·텍스트를 직접 읽어 3번 Chapter / StudyUnit으로. 시험범위 안의 단원만 */
-  readSyllabus(course: Course, input: ReadSyllabusInput, ctx: PlanContext): Promise<ParseSyllabusResult>;
   /** F03: 기보유 문제 태스크 리스트 → 4번 ProblemSet / QuestionItem (ctx의 단원에 연결) */
   parseProblemList(course: Course, text: string, ctx: PlanContext): Promise<ParseProblemListResult>;
   /** F04: 최초 블록 구성. ctx.courses 전체가 대상. options.intensity는 대상 과목 전체에 적용 (#113) */
