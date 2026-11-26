@@ -15,6 +15,7 @@ import type * as P from "./generated/prisma/client";
 import {
   AvailabilityWindow,
   ExecutionSession,
+  ExtraRequestRecord,
   HoldCandidate,
   ProgressRecord,
   ScheduleBlockRecord,
@@ -135,5 +136,19 @@ export const toProgressRecord = (row: P.ProgressRecord): ProgressRecord =>
     remaining_before: toNumber(row.remaining_before),
     remaining_after: toNumber(row.remaining_after),
     note: row.note,
+    created_at: iso(row.created_at),
+  });
+
+export const toExtraRequest = (row: P.ExtraRequest): ExtraRequestRecord =>
+  ExtraRequestRecord.parse({
+    request_id: row.request_id,
+    text: row.text,
+    course_id: row.course_id,
+    status: row.status,
+    attempt: row.attempt,
+    task_ids: row.task_ids,
+    error_code: row.error_code,
+    claimed_at: iso(row.claimed_at),
+    completed_at: row.completed_at ? iso(row.completed_at) : null,
     created_at: iso(row.created_at),
   });

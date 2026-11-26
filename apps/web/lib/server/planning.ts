@@ -1,8 +1,9 @@
 /**
  * 계획·재계획·조회 서비스 (백엔드)
  *
- * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03)과 최초 블록 구성(F04)에서만 부릅니다.
+ * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03)·최초 블록 구성(F04)·추가 블록 요청(F09)에서만 부릅니다.
  *   같은 과목+종류의 자료를 다시 내면 교체(#83, submitExternalSource) — 교체·판정은 코드.
+ *   추가 요청(#82, requestExtraBlocks)은 새 블록 구성만 LLM, 상한·재전송 판정·재배정은 코드.
  * - 재배정·보류 후보·시간 배치는 @swan/scheduler(코드), 수행률은 repo.submitProgress(applyProgress)만 씁니다.
  * - 저장소와 에이전트를 인자로 받아 테스트에서 테스트 DB·결정적 ID를 쓸 수 있게 합니다.
  * - 동시성(#84): 여러 단계를 읽고 쓰는 서비스는 repo.runExclusive 안에서 넘겨받은 r만 씁니다.
@@ -10,7 +11,7 @@
  *   구현 가정: 같은 사용자의 동시 요청은 병합하지 않고 직렬화 (§11 "중복 호출 병합" 미정) — 재계획은 코드라
  *   결정적이어서 순서대로 다시 해도 결과가 같음.
  */
-import type { PlanContext, SwanAgent } from "@swan/agent";
+import { AgentInputError, AgentOutputError, type PlanContext, type SwanAgent } from "@swan/agent";
 import type { Chapter, Course, PlanData, ProblemSet, QuestionItem, StudyUnit, Task } from "@swan/contracts";
 import {
   assertSourceReplaceable,
@@ -18,8 +19,13 @@ import {
   ConflictError,
   type CourseUpdate,
   type ExternalSourceKind,
+  assertSameExtraRequest,
+  ExtraRequestInput,
+  type ExtraRequestRecord,
   type LockedRepository,
+  LockTimeoutError,
   NotFoundError,
+  PlanValidationError,
   type ProgressRecord,
   type ProgressSubmission,
   type Repository,
@@ -32,7 +38,15 @@ import {
 } from "@swan/db";
 import { schedule } from "@swan/scheduler";
 import { completedUnitIds, remainingEstimate, subtractIntervals } from "@/lib/shared/plan-math";
-import { buildOverview, buildScheduleView, type ScheduleView, scopeLabels } from "./views";
+import {
+  type AddedTask,
+  buildOverview,
+  buildScheduleView,
+  describeAddedTasks,
+  type ScheduleView,
+  scopeLabels,
+  summarizeTasks,
+} from "./views";
 
 const contextOf = (plan: PlanData): PlanContext => ({
   courses: plan.courses,
@@ -41,6 +55,22 @@ const contextOf = (plan: PlanData): PlanContext => ({
   problemSets: plan.problemSets,
   questions: plan.questions,
 });
+
+/** 지정한 과목의 3·4번 데이터만 남긴 에이전트 맥락 (최초 계획·추가 요청 공용) */
+function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
+  const ids = new Set(courses.map((c) => c.course_id));
+  const chapters = plan.chapters.filter((c) => ids.has(c.course_id));
+  const chapterIds = new Set(chapters.map((c) => c.chapter_id));
+  const problemSets = plan.problemSets.filter((p) => ids.has(p.course_id));
+  const setIds = new Set(problemSets.map((p) => p.problem_set_id));
+  return {
+    courses,
+    chapters,
+    units: plan.units.filter((u) => chapterIds.has(u.chapter_id)),
+    problemSets,
+    questions: plan.questions.filter((q) => setIds.has(q.problem_set_id)),
+  };
+}
 
 // ───────────────────────── 재계획 (코드) ─────────────────────────
 
@@ -256,21 +286,16 @@ export async function buildInitialPlan(
 
   // 에이전트에는 대상 과목의 데이터만 넘깁니다
   const ids = new Set(targets.map((c) => c.course_id));
-  const chapters = plan.chapters.filter((c) => ids.has(c.course_id));
-  const chapterIds = new Set(chapters.map((c) => c.chapter_id));
-  const units = plan.units.filter((u) => chapterIds.has(u.chapter_id));
-  const problemSets = plan.problemSets.filter((p) => ids.has(p.course_id));
-  const setIds = new Set(problemSets.map((p) => p.problem_set_id));
-  const questions = plan.questions.filter((q) => setIds.has(q.problem_set_id));
+  const ctx = contextForCourses(plan, targets);
 
-  const courseOfChapter = new Map(chapters.map((c) => [c.chapter_id, c.course_id]));
-  const scoped = new Set(units.map((u) => courseOfChapter.get(u.chapter_id)));
+  const courseOfChapter = new Map(ctx.chapters.map((c) => [c.chapter_id, c.course_id]));
+  const scoped = new Set(ctx.units.map((u) => courseOfChapter.get(u.chapter_id)));
   const noScope = targets.filter((c) => !scoped.has(c.course_id));
   if (noScope.length > 0) {
     throw new ConflictError(`학습범위가 없는 과목이 있습니다: ${noScope.map((c) => c.name).join(", ")}. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요`);
   }
 
-  const out = await agent.buildInitialTasks({ courses: targets, chapters, units, problemSets, questions });
+  const out = await agent.buildInitialTasks(ctx);
 
   return repo.runExclusive(ownerId, async (r) => {
     // LLM을 기다리는 사이 같은 과목의 최초 계획이 먼저 저장됐을 수 있으므로 최신 상태로 다시 확인
@@ -297,6 +322,176 @@ function pickInitialTargets(plan: PlanData, courseIds: string[] | undefined): Co
   }
   if (targets.length === 0) throw new ConflictError("계획을 새로 만들 과목이 없습니다 (과목을 먼저 등록하거나, 이미 계획이 있습니다)");
   return targets;
+}
+
+// ───────────────────────── F09 추가 블록 요청 ─────────────────────────
+
+/** 구현 가정(§11 추가 요청 통제, 이슈 #82 제안): 한 요청으로 만드는 새 블록 최대 10개. 텍스트 상한은 db의 EXTRA_TEXT_MAX(2,000자) */
+export const EXTRA_MAX_NEW_TASKS = 10;
+/** 구현 가정(이슈 #82 제안): 에이전트가 새 블록을 하나도 만들지 않으면 200 + 이 문구 */
+export const EXTRA_EMPTY_MESSAGE = "추가할 블록이 없습니다";
+
+/** 에이전트 출력이 추가 요청 상한을 넘음 → 422 EXTRA_LIMIT, 아무것도 저장하지 않음 */
+export class ExtraRequestLimitError extends Error {
+  constructor(
+    public readonly count: number,
+    public readonly max: number = EXTRA_MAX_NEW_TASKS,
+  ) {
+    super(`한 번의 추가 요청으로 만들 수 있는 블록은 최대 ${max}개입니다 (에이전트 출력 ${count}개). 요청을 나눠 보내세요`);
+  }
+}
+
+export interface ExtraRequestResult {
+  request_id: string;
+  /** 같은 request_id 재전송이면 true (에이전트 재호출·저장·재계획 없음) */
+  duplicate: boolean;
+  /** 빈 결과면 EXTRA_EMPTY_MESSAGE, 아니면 null */
+  message: string | null;
+  /** 이번 요청으로 만든 블록과 지금 상태(배정·보류 후보) — 생성 순서 그대로 */
+  added: AddedTask[];
+  schedule: ScheduleView;
+}
+
+/** 실패 기록용 진단 코드 (응답 형식은 toErrorResponse가 따로 정함) */
+function extraErrorCode(e: unknown): string {
+  if (e instanceof AgentOutputError) return "AGENT_OUTPUT";
+  if (e instanceof AgentInputError) return "AGENT_INPUT";
+  if (e instanceof ExtraRequestLimitError) return "EXTRA_LIMIT";
+  if (e instanceof PlanValidationError) return "PLAN_VALIDATION";
+  if (e instanceof LockTimeoutError) return "LOCK_TIMEOUT";
+  if (e instanceof NotFoundError) return "NOT_FOUND";
+  if (e instanceof ConflictError) return "CONFLICT";
+  return "INTERNAL";
+}
+
+/** 저장된 요청 기록 + 현재 일정으로 응답을 만듦 (조회만, 재계획 없음). 잠금 안이면 r로 부름 */
+async function extraResponse(
+  repo: Repository | LockedRepository,
+  ownerId: string,
+  record: Pick<ExtraRequestRecord, "request_id" | "task_ids">,
+  duplicate: boolean,
+  now: Date,
+  view?: ScheduleView,
+): Promise<ExtraRequestResult> {
+  const [plan, meta, schedule] = await Promise.all([
+    repo.loadPlanData(ownerId),
+    repo.listTaskMeta(ownerId),
+    view ? Promise.resolve(view) : getScheduleView(repo, ownerId, now),
+  ]);
+  return {
+    request_id: record.request_id,
+    duplicate,
+    message: record.task_ids.length === 0 ? EXTRA_EMPTY_MESSAGE : null,
+    added: describeAddedTasks(record.task_ids, schedule, summarizeTasks(plan, meta)),
+    schedule,
+  };
+}
+
+/**
+ * 추가 대상 과목: 지정하면 존재(404)·최초 계획 있음(409)을 확인, 없으면 최초 계획이 있는 모든 과목(하나도 없으면 409).
+ * 구현 가정: 최초 계획(Task)이 있는 과목만 — 계획 전에 추가 블록이 생기면 그 과목의 최초 계획(F04, 과목당 한 번)이 409로 막힘.
+ */
+function pickExtraTargets(plan: PlanData, courseId: string | null): Course[] {
+  const planned = new Set(plan.tasks.map((t) => t.course_id));
+  if (courseId) {
+    const c = plan.courses.find((x) => x.course_id === courseId);
+    if (!c) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+    if (!planned.has(courseId)) throw new ConflictError(`과목(${c.name})에는 아직 최초 계획이 없습니다. 최초 계획을 먼저 만드세요`);
+    return [c];
+  }
+  const targets = plan.courses.filter((c) => planned.has(c.course_id));
+  if (targets.length === 0) throw new ConflictError("최초 계획이 있는 과목이 없습니다. 최초 계획을 먼저 만드세요");
+  return targets;
+}
+
+/**
+ * 추가 블록 요청 (F09, #82): 새 블록 구성(LLM) → 저장 → 재계획(코드, §4.5 트리거 "새 블록 추가").
+ * 기존 블록의 잔여율·메모·실행 기록은 바꾸지 않음(삽입만 하는 savePlanAdditions, 래퍼의 NOT_FRESH가 새 블록 잔여 100·메모 null 강제).
+ * 새 블록도 같은 시간 제약(60분·10% 여유·지난 시간 제외)으로 스케줄러가 배치하고, 자리가 없으면 보류 후보(정상 응답, §9-9).
+ *
+ * 같은 request_id(사용자별) 재전송은 extra_request 기록으로 판정 — 에이전트를 다시 부르지 않음:
+ *  완료(빈 결과 포함) → 처음 만든 task_ids + 현재 일정(duplicate) / 처리 중 → 409 REQUEST_IN_PROGRESS /
+ *  실패 → 다시 시도(attempt + 1) / 내용이 다름 → 409 REQUEST_ID_REUSED
+ *
+ * 동시성(#84): ①~③ 확인과 ⑤ LLM은 잠금 밖. ⑦ 잠금 안에서 기록이 아직 내 시도(PENDING·attempt)인지 다시 확인하고,
+ * 블록 저장(최신 계획 기준 validatePlanData 재확인) + 완료 표시 + 재계획을 한 트랜잭션으로 — 하나라도 실패하면 모두 롤백.
+ * 구현 가정: 같은 사용자의 다른 request_id 동시 요청은 병합하지 않고 잠금 순서대로, 늦은 쪽이 검증에 걸리면(같은 차수 등) 422.
+ * 실패하면 아무것도 저장하지 않았으므로 같은 request_id로 다시 보내면 최신 계획으로 다시 만듦.
+ */
+export async function requestExtraBlocks(
+  repo: Repository,
+  agent: SwanAgent,
+  ownerId: string,
+  body: ExtraRequestInput,
+  now: Date = new Date(),
+): Promise<ExtraRequestResult> {
+  // ① 입력 검증 (라우트 밖에서 불려도)
+  const input = ExtraRequestInput.parse(body);
+
+  // ② 빠른 재사용: 완료된 요청이면 에이전트·잠금 없이 결과 반환 (PENDING·FAILED는 ④가 판정)
+  const prev = await repo.getExtraRequest(ownerId, input.request_id);
+  if (prev) {
+    assertSameExtraRequest(prev, input);
+    if (prev.status === "COMPLETED") return extraResponse(repo, ownerId, prev, true, now);
+  }
+
+  // ③ 사전 확인 (LLM 비용 전에 실패, 기록을 만들지 않음)
+  const plan = await repo.loadPlanData(ownerId);
+  const targets = pickExtraTargets(plan, input.course_id);
+  const targetIds = new Set(targets.map((c) => c.course_id));
+
+  // ④ 접수 (같은 사용자의 접수는 잠금으로 직렬화)
+  const claim = await repo.claimExtraRequest(ownerId, input, now.toISOString());
+  if (claim.state === "COMPLETED") return extraResponse(repo, ownerId, claim.record, true, now);
+  const { attempt } = claim;
+
+  // 이후 실패는 모두 실패 표시(best-effort) 후 다시 던짐 — catch는 runExclusive 콜백 밖이어야 함
+  // (콜백 안에서는 바깥 repo를 쓸 수 없고, 롤백될 트랜잭션에 쓴 FAILED는 남지 않음)
+  try {
+    // ⑤ LLM (잠금 밖): 대상 과목의 맥락과 기존 블록만
+    const ctx = contextForCourses(plan, targets);
+    const existing = plan.tasks.filter((t) => targetIds.has(t.course_id));
+    const out = await agent.buildExtraTasks(ctx, existing, input.text);
+
+    // ⑥ 코드 상한·소속 검사 (저장 전)
+    if (out.tasks.length > EXTRA_MAX_NEW_TASKS) throw new ExtraRequestLimitError(out.tasks.length);
+    if (input.course_id) {
+      // 안전장치: 좁힌 맥락 때문에 보통은 래퍼의 validatePlanData(MISSING_REF)가 먼저 거름
+      const wrong = out.tasks.filter((t) => t.course_id !== input.course_id);
+      if (wrong.length > 0) {
+        throw new AgentOutputError(
+          "buildExtraTasks",
+          wrong.map((t) => ({ code: "WRONG_COURSE" as const, id: t.task_id, message: `요청한 과목이 아닌 과목(${t.course_id})의 블록입니다` })),
+        );
+      }
+    }
+
+    // ⑦ 잠금 안: 최신 상태로 다시 확인 → 저장 + 완료 표시 + 재계획 (한 트랜잭션)
+    return await repo.runExclusive(ownerId, async (r) => {
+      const row = await r.getExtraRequest(ownerId, input.request_id);
+      // LLM을 기다리는 사이 데모 초기화로 기록이 지워짐 → 저장하지 않음
+      if (!row) throw new ConflictError("추가 요청 기록이 지워졌습니다 (데모 초기화 등). 새 요청으로 다시 보내세요");
+      // 임대 만료로 이어받은 다른 시도가 먼저 끝냄 → 이번 결과는 버리고 그 결과를 돌려줌
+      if (row.status === "COMPLETED") return extraResponse(r, ownerId, row, true, now);
+      if (row.status !== "PENDING" || row.attempt !== attempt) {
+        throw new ConflictError("다른 시도가 이 추가 요청을 이어받았습니다. 같은 요청 ID로 다시 보내면 결과를 받습니다");
+      }
+
+      if (out.tasks.length === 0) {
+        // 새 블록 없음 = 재계획 트리거 아님 → 배정 ID 그대로
+        const done = await r.completeExtraRequest(ownerId, input.request_id, attempt, [], now.toISOString());
+        return extraResponse(r, ownerId, done, false, now);
+      }
+      // 최신 계획 기준 validatePlanData 재확인 — 그사이 같은 차수가 생겼으면 PlanValidationError(422)
+      await r.savePlanAdditions(ownerId, { tasks: out.tasks, taskMeta: out.meta });
+      const done = await r.completeExtraRequest(ownerId, input.request_id, attempt, out.tasks.map((t) => t.task_id), now.toISOString());
+      const view = await replanLocked(r, ownerId, now);
+      return extraResponse(r, ownerId, done, false, now, view);
+    });
+  } catch (e) {
+    await repo.failExtraRequest(ownerId, input.request_id, attempt, extraErrorCode(e)).catch(() => {});
+    throw e;
+  }
 }
 
 // ───────────────────────── F07 수행률 ─────────────────────────

@@ -175,3 +175,33 @@ export function buildOverview(input: OverviewInput): { now: string; courses: Ove
   });
   return { now: input.now, courses };
 }
+
+// ───────────────────────── F09 추가 블록 요청 응답 ─────────────────────────
+
+export interface AddedTask {
+  task: TaskSummary;
+  /**
+   * SCHEDULED: 앞으로의(또는 지난 기록) 배정이 있음 / HELD: 보류 후보(F10 — 자리 부족·선행 미충족도 정상 결과, 보류 ≠ 삭제)
+   * NONE: 둘 다 아님 (재전송 때 이미 완료했거나 실행 중이라 이번 배치에서 빠진 경우 등)
+   */
+  placement: "SCHEDULED" | "HELD" | "NONE";
+  hold_reason: HoldReason | null;
+  blocks: { block_id: string; start: string; end: string; is_past: boolean }[];
+}
+
+/**
+ * 추가 요청으로 만든 블록의 현재 상태 (순수 함수). task_ids 순서대로, view의 배정·보류 후보에서 찾음.
+ * summaries에 없는 ID(데모 초기화 등으로 사라짐)는 건너뜀. 배정과 보류 후보가 함께 있으면(정상 경로에서는 없음) 배정을 우선.
+ */
+export function describeAddedTasks(taskIds: string[], view: ScheduleView, summaries: Map<string, TaskSummary>): AddedTask[] {
+  return taskIds.flatMap((id): AddedTask[] => {
+    const task = summaries.get(id);
+    if (!task) return [];
+    const blocks = view.blocks
+      .filter((b) => b.task_id === id)
+      .map((b) => ({ block_id: b.block_id, start: b.start, end: b.end, is_past: b.is_past }));
+    const hold = view.holds.find((h) => h.task_id === id);
+    const placement = blocks.length > 0 ? "SCHEDULED" : hold ? "HELD" : "NONE";
+    return [{ task, placement, hold_reason: placement === "HELD" ? hold!.reason : null, blocks }];
+  });
+}
