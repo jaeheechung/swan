@@ -1,19 +1,7 @@
-/**
- * 스케줄링 엔진 (코드, LLM 아님) — 명세 §7, §9
- *
- * 입력: 7번 태스크 블록 + 과목(시험일·중요도) + 가용 시간 구간 + 현재 시각
- * 출력: 시각별 배정(ScheduleBlock) 또는 배치 불가 블록(보류 후보)
- *
- * ⚠️ 아래 greedy는 "끝까지 흐름이 돌게 하기 위한" 베이스라인입니다.
- *    우선순위 가중치·복습 간격·교차 배치·보류 순서(§11 미정)는 스케줄러 담당이 교체합니다.
- *
- * TODO(스케줄러 파트): 휴식의 기본 규칙은 #99에 따르며 추가 예외는 미정이다.
- *   - 정책: 우선순위 가중치, 복습 간격(review_anchor_task_id 활용), 교차 배치, 보류 순서, 블록 사이 휴식
- *   - 여유시간 10%가 최초 계획뿐 아니라 재계획 때마다 붙음 (명세는 "최초 계획 여유시간 10%")
- *   - F11 핵심 충돌(기본 학습·첫 인출끼리) 후보 비교 결과는 아직 없음 (unplaced만 반환)
- *
- * 계획 블록은 10분 단위로 최대 60분까지 배정한다 (#89·#90).
- */
+/** 규칙 기반 최초 배치·재계획 엔진 (§4.3, §4.5, §9). */
+import { resolveCoreConflicts } from "./core-conflicts";
+import { subtractBusyWindows, type TimeWindow } from "./availability-intervals";
+import { examDayPeriods } from "./exam-day";
 import { reserveFirstReviews } from "./first-review";
 import type { Course, Task } from "@swan/contracts";
 import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
@@ -41,6 +29,7 @@ export interface ScheduleInput extends AvailabilityChanges {
   estimatedMinutes: Record<string, number>;
   /** 실제 학습 완료가 확인된 unit_id (선행학습 판단용) */
   completedUnitIds: string[];
+  inProgressTasks?: Task[];
   completedTaskEnds?: Record<string, string>;
   windows: AvailabilityWindow[];
 }
@@ -68,25 +57,25 @@ function courseStage(task: Task): number {
 }
 
 export function schedule(input: ScheduleInput): ScheduleResult {
-  return reserveFirstReviews(input, (order) => allocateInOrder(input, order));
+  const spans = effectiveAvailability(input, Date.parse(input.now));
+  const exams = examDayPeriods(input.courses, input.examEndByCourseId);
+  const windows: TimeWindow[] = [];
+  for (const span of subtractBusyWindows(spans, [...exams.values()])) {
+    const last = windows.at(-1);
+    if (last?.end === span.start) last.end = span.end;
+    else windows.push(span);
+  }
+  const prepared = { ...input, windows: windows.map(w => ({
+    start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString(),
+  })) };
+  const base = resolveCoreConflicts(prepared, (promote, defer) => allocateInOrder(prepared, undefined, promote, defer));
+  return reserveFirstReviews(prepared, order => order ? allocateInOrder(prepared, order) : base);
 }
 
-function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>): ScheduleResult {
-  const now = new Date(input.now).getTime();
-  const courseById = new Map(input.courses.map((c) => [c.course_id, c]));
-
-  // 이미 지난 구간은 가용시간으로 쓰지 않는다 (§9-11)
-  const sortedWindows = input.windows
-    .map((w) => ({ start: Math.max(new Date(w.start).getTime(), now), end: new Date(w.end).getTime() }))
-    .filter((w) => w.end > w.start)
-    .sort((a, b) => a.start - b.start);
-  // 겹치거나 맞닿은 가용 구간은 연속된 시간이다. 입력 경계에서 10분 미만의 조각을 잃지 않는다.
-  const windows: typeof sortedWindows = [];
-  for (const window of sortedWindows) {
-    const previous = windows.at(-1);
-    if (previous && previous.end >= window.start) previous.end = Math.max(previous.end, window.end);
-    else windows.push(window);
-  }
+function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string): ScheduleResult {
+  const now = Date.parse(input.now);
+  const windows = input.windows.map(w => ({ start: Date.parse(w.start), end: Date.parse(w.end) }));
+  const courseById = new Map(input.courses.map(c => [c.course_id, c]));
 
   // 배정할 수 없었던 핵심 과업을 같은 자리의 다른 후보보다 먼저 시도한다.
   // 선행 학습과 같은 과목 내 활동 순서는 원래 비교 규칙으로 처리한다.
@@ -108,6 +97,11 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
         ACTIVITY_ORDER[a.activity] - ACTIVITY_ORDER[b.activity]
       );
     });
+
+  const pending = sorted;
+  const earlier = pending.findIndex(t => t.task_id === defer);
+  const later = pending.findIndex(t => t.task_id === promote);
+  if (earlier >= 0 && later > earlier) pending.splice(earlier, 0, pending.splice(later, 1)[0]!);
 
   const unfinishedByCourse = new Map<string, { learning: Set<string>; papers: Set<string> }>();
   for (const task of [...pending, ...(input.inProgressTasks ?? [])]) {
@@ -138,7 +132,6 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     // 구현 가정: 이 과목의 마지막 배정은 한국 시각 시험일 0시까지 끝나야 한다.
     const examDate = courseById.get(task.course_id)?.exam_date ?? "9999-12-31";
     const examDeadline = Date.parse(`${examDate}T00:00:00+09:00`);
-    // 구현 가정: 10% 여유는 가용시간을 따로 남기는 대신 블록마다 예상시간 × 1.1(올림)로 반영.
     // 구현 가정: 예상시간이 없는 블록은 60분(MAX_BLOCK_MINUTES)으로 봄
     const estimate = input.estimatedMinutes[task.task_id] ?? MAX_BLOCK_MINUTES;
     let minutesLeft = Math.ceil(estimate / ALLOCATION_MINUTES) * ALLOCATION_MINUTES;
@@ -153,7 +146,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
       let localCursor = localStudy === STUDY_BEFORE_BREAK ? lastStudyEnd + BREAK_MINUTES * 60000 : lastStudyEnd;
       const w = windows[localWi]!;
       localCursor = Math.max(localCursor, w.start);
-      const free = Math.floor((Math.min(w.end, examDeadline) - localCursor) / 60000);
+      const free = Math.floor((Math.min(w.end, examDeadline) - localCursor) / (60000 * ALLOCATION_MINUTES)) * ALLOCATION_MINUTES;
       if (free <= 0) {
         localWi++;
         continue;
