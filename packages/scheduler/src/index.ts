@@ -15,6 +15,7 @@
  *
  * 확정 운영값(§4.3): 계획 블록당 최대 60분, 최초 계획 10% 여유시간.
  */
+import { reserveFirstReviews } from "./first-review";
 import type { Course, Task } from "@swan/contracts";
 
 export const MAX_BLOCK_MINUTES = 60;
@@ -43,6 +44,7 @@ export interface ScheduleInput {
   estimatedMinutes: Record<string, number>;
   /** 실제 학습 완료가 확인된 unit_id (선행학습 판단용) */
   completedUnitIds: string[];
+  completedTaskEnds?: Record<string, string>;
   windows: AvailabilityWindow[];
 }
 
@@ -56,6 +58,10 @@ const PRIORITY_WEIGHT = { HIGH: 0, NORMAL: 1, LOW: 2 } as const; // 구현 가�
 const ACTIVITY_ORDER = { LEARN: 0, RECALL: 1, REVIEW: 2 } as const; // 학습 → 인출 선행관계
 
 export function schedule(input: ScheduleInput): ScheduleResult {
+  return reserveFirstReviews(input, (order) => allocateInOrder(input, order));
+}
+
+function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>): ScheduleResult {
   const now = new Date(input.now).getTime();
   const courseById = new Map(input.courses.map((c) => [c.course_id, c]));
 
@@ -68,6 +74,10 @@ export function schedule(input: ScheduleInput): ScheduleResult {
   const pending = input.tasks
     .filter((t) => t.remaining_percent > 0)
     .sort((a, b) => {
+      if (order) {
+        const rank = (order.get(a.task_id) ?? Infinity) - (order.get(b.task_id) ?? Infinity);
+        if (rank) return rank;
+      }
       const ca = courseById.get(a.course_id);
       const cb = courseById.get(b.course_id);
       return (
