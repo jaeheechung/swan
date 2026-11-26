@@ -10,7 +10,7 @@ import type { BuildTasksResult, PlanContext, TaskBlockMeta } from "./types";
 import { AgentInputError, checkTasks } from "./validated";
 
 export const INITIAL_TASK_POLICY = Object.freeze({
-  // 구현 가정: 이전 논의의 복습 기본 1회·기본 포함 최대 3회를 유지한다. 상한 폐지 여부는 미확정.
+  // 구현 가정: 복습 기본 1회, 요청 시 기본 포함 최대 3회 (LLM 파트 결정, #108 팀 확정 전).
   reviewCount: 1,
   maxReviewCount: 3,
   targetMinMinutes: 30,
