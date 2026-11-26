@@ -3,7 +3,7 @@
 // - 오늘: 점선 길 위에 블록마다 돌 하나. 지금 블록은 크게, 빈 시간은 "N시간 비어 있음"
 // - 전체 기간: 날마다 돌을 쌓은 기둥, 고른 날의 블록 목록, 추가 블록 요청(F09)
 // - 지난 배정의 기록이 없으면(UNRECORDED) 위에 하루 정리 패널 (§4.7, 미기록 ≠ 미수행, 자동 0% 없음)
-// TODO(프론트 파트): 핵심 충돌 시 두 후보 비교·선택(F11) 화면 — 시안 08
+// - 핵심 충돌(F11)이면 두 안 비교·선택 패널 (#102, 시안 08 → core-conflict.tsx)
 import { studyDayKey } from "@swan/scheduler/study-day";
 import type { Course } from "@swan/contracts";
 import Link from "next/link";
@@ -26,6 +26,7 @@ import {
 import { groupStudyDays, nextScheduleChange } from "@/lib/client/study-days";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../stone";
+import CoreConflictPanel from "./core-conflict";
 import DayEnd from "./day-end";
 import { useCourseColor } from "../course-colors";
 
@@ -105,6 +106,7 @@ export default function ScheduleList() {
       )}
 
       {view && pending.length > 0 && <ReviewPanel blocks={pending} todayKey={studyDayKey(view.now)} onDone={setView} />}
+      {view?.core_conflict && <CoreConflictPanel key={view.core_conflict.conflict_id} view={view} courses={courses} onChange={setView} />}
 
       {view && view.blocks.length > 0 && tab === "today" && <TodayLine view={view} onFinish={() => setTab("dayend")} />}
       {view && view.blocks.length > 0 && tab === "dayend" && <DayEnd view={view} courses={courses} onBack={() => setTab("today")} onTomorrow={() => setTab("period")} />}
