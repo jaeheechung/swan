@@ -50,6 +50,7 @@ model AppUser {
   created_at     DateTime             @default(now()) @db.Timestamptz(3)
   courses        Course[]
   windows        AvailabilityWindow[]
+  calendar_busy  CalendarBusyInterval[]
   blocks         ScheduleBlock[]
   extra_requests ExtraRequest[]
 
@@ -260,6 +261,20 @@ model AvailabilityWindow {
 
   @@index([user_id, start_at])
   @@map("availability_window")
+}
+
+/// 구현 가정(#93): 연동한 캘린더의 바쁜 시간(일정) 구간. 가용시간(availability_window)과 따로 저장해
+/// 캘린더를 다시 읽어 교체해도 사용자가 입력한 가용시간은 그대로 남음. 재계획 때 가용시간에서 뺌
+model CalendarBusyInterval {
+  busy_id  String   @id
+  user_id  String
+  start_at DateTime @db.Timestamptz(3)
+  end_at   DateTime @db.Timestamptz(3)
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id, start_at])
+  @@map("calendar_busy_interval")
 }
 
 /// 구현 가정: 시각별 배정 (Data §9 ScheduleBlock 참고안). 원본 Task와 구별되는 배정 단위

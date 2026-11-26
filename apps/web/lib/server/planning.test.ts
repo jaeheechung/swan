@@ -33,6 +33,7 @@ import {
   replan,
   requestExtraBlocks,
   saveAvailabilityAndReplan,
+  saveCalendarBusyAndReplan,
   saveWeeklyAvailabilityAndReplan,
   submitDailyReview,
   submitExternalSource,
@@ -1371,6 +1372,85 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
         ["2026-12-03T09:00:00.000Z", "2026-12-03T10:00:00.000Z"],
         ["2026-12-03T10:00:00.000Z", "2026-12-03T11:00:00.000Z"],
       ]);
+    });
+  });
+
+  describe("캘린더 일정 제외 (F01·F09, #93)", () => {
+    const NOW = new Date("2026-12-07T00:00:00.000Z"); // KST 12-07(월) 09:00
+    const MON_19_22 = [{ start: "2026-12-07T19:00:00+09:00", end: "2026-12-07T22:00:00+09:00" }];
+    const span = (w: { start: string; end: string }) => [w.start, w.end];
+    const overlaps = (a: { start: string; end: string }, b: { start: string; end: string }) =>
+      new Date(a.start) < new Date(b.end) && new Date(b.start) < new Date(a.end);
+    const futureBlocks = (v: ScheduleView) => v.blocks.filter((b) => !b.is_past);
+
+    it("월요일 19~22시가 가능하고 20~21시에 일정이 있으면 엔진에는 19~20시, 21~22시가 전달되고 배정도 일정과 겹치지 않는다", async () => {
+      await saveAvailabilityAndReplan(repo, OWNER, MON_19_22, NOW);
+      const meeting = { start: "2026-12-07T20:00:00+09:00", end: "2026-12-07T21:00:00+09:00" };
+      const r = await saveCalendarBusyAndReplan(repo, OWNER, [meeting], NOW);
+      expect(r.busy.map(span)).toEqual([["2026-12-07T11:00:00.000Z", "2026-12-07T12:00:00.000Z"]]);
+
+      const { input } = await loadReplanInput(repo, OWNER, NOW);
+      expect(input.windows).toEqual([
+        { start: "2026-12-07T10:00:00.000Z", end: "2026-12-07T11:00:00.000Z" },
+        { start: "2026-12-07T12:00:00.000Z", end: "2026-12-07T13:00:00.000Z" },
+      ]);
+      // 가용시간 자체는 그대로 (따로 저장)
+      expect((await repo.listAvailability(OWNER)).map(span)).toEqual([["2026-12-07T10:00:00.000Z", "2026-12-07T13:00:00.000Z"]]);
+      expect(futureBlocks(r.schedule).length).toBeGreaterThan(0);
+      for (const b of futureBlocks(r.schedule)) expect(overlaps(b, meeting)).toBe(false);
+    });
+
+    it("캘린더의 해당 일정이 바뀌거나 취소되면 갱신된 가용구간이 재계획에 반영된다", async () => {
+      await saveAvailabilityAndReplan(repo, OWNER, MON_19_22, NOW);
+      await saveCalendarBusyAndReplan(repo, OWNER, [{ start: "2026-12-07T11:00:00Z", end: "2026-12-07T12:00:00Z" }], NOW);
+
+      // 일정이 20:30~21:30으로 옮겨짐 → 다시 읽은 결과로 교체
+      const moved = { start: "2026-12-07T11:30:00Z", end: "2026-12-07T12:30:00Z" };
+      const r1 = await saveCalendarBusyAndReplan(repo, OWNER, [moved], NOW);
+      expect((await loadReplanInput(repo, OWNER, NOW)).input.windows.map(span)).toEqual([
+        ["2026-12-07T10:00:00.000Z", "2026-12-07T11:30:00.000Z"],
+        ["2026-12-07T12:30:00.000Z", "2026-12-07T13:00:00.000Z"],
+      ]);
+      for (const b of futureBlocks(r1.schedule)) expect(overlaps(b, moved)).toBe(false);
+      expect(futureBlocks(r1.schedule).some((b) => b.start === "2026-12-07T10:00:00.000Z")).toBe(true);
+
+      // 일정 취소 → 19~22시 전체가 다시 공부 가능, 20:30~21:30에도 배정
+      const r2 = await saveCalendarBusyAndReplan(repo, OWNER, [], NOW);
+      expect(r2.busy).toEqual([]);
+      expect((await loadReplanInput(repo, OWNER, NOW)).input.windows.map(span)).toEqual([["2026-12-07T10:00:00.000Z", "2026-12-07T13:00:00.000Z"]]);
+      expect(futureBlocks(r2.schedule).some((b) => overlaps(b, moved))).toBe(true);
+    });
+
+    it("가용시간을 다시 입력해도 캘린더 일정은 유지되고, 겹치는·가용시간 밖 일정도 처리한다", async () => {
+      await saveCalendarBusyAndReplan(
+        repo,
+        OWNER,
+        [
+          { start: "2026-12-07T10:30:00Z", end: "2026-12-07T11:30:00Z" },
+          { start: "2026-12-07T11:00:00Z", end: "2026-12-07T11:45:00Z" }, // 앞 일정과 겹침
+          { start: "2026-12-08T01:00:00Z", end: "2026-12-08T02:00:00Z" }, // 가용시간 밖
+        ],
+        NOW,
+      );
+      await saveAvailabilityAndReplan(repo, OWNER, MON_19_22, NOW);
+      expect(await repo.listCalendarBusy(OWNER)).toHaveLength(3);
+      expect((await loadReplanInput(repo, OWNER, NOW)).input.windows.map(span)).toEqual([
+        ["2026-12-07T10:00:00.000Z", "2026-12-07T10:30:00.000Z"],
+        ["2026-12-07T11:45:00.000Z", "2026-12-07T13:00:00.000Z"],
+      ]);
+    });
+
+    it("캘린더 일정은 소유자별이고, 재계획이 실패하면 바뀌지 않으며, 데모 초기화로 지워진다", async () => {
+      const busy = [{ start: "2026-12-07T11:00:00Z", end: "2026-12-07T12:00:00Z" }];
+      await saveCalendarBusyAndReplan(repo, OWNER, busy, NOW);
+      await repo.ensureUser("other-web", "다른 사용자");
+      expect(await repo.listCalendarBusy("other-web")).toEqual([]);
+
+      await expect(saveCalendarBusyAndReplan(failingReplanOnce(repo), OWNER, [], NOW)).rejects.toThrow("재계획 실패 주입");
+      expect((await repo.listCalendarBusy(OWNER)).map(span)).toEqual([["2026-12-07T11:00:00.000Z", "2026-12-07T12:00:00.000Z"]]);
+
+      await repo.resetUserData(OWNER);
+      expect(await repo.listCalendarBusy(OWNER)).toEqual([]);
     });
   });
 

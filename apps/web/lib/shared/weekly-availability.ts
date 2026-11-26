@@ -59,6 +59,13 @@ export const AvailabilityUpdate = z
   });
 export type AvailabilityUpdate = z.infer<typeof AvailabilityUpdate>;
 
+/** 구현 가정(#93): 캘린더 바쁜 구간은 한 번에 최대 1,000개 (계획 기간 최대 120일 × 하루 여러 일정) */
+export const CALENDAR_BUSY_MAX = 1000;
+
+/** PUT /api/calendar/busy 본문 (#93): 캘린더에서 읽은 바쁜 구간 전체. 구간 규칙은 날짜 구간 직접 입력과 같음 */
+export const CalendarBusyUpdate = z.object({ busy: z.array(DateWindow).max(CALENDAR_BUSY_MAX) });
+export type CalendarBusyUpdate = z.infer<typeof CalendarBusyUpdate>;
+
 // ───────────────────────── 날짜 계산 (UTC + 고정 오프셋) ─────────────────────────
 
 const parseDate = (date: string) => {

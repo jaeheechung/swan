@@ -46,6 +46,7 @@ import {
   iso,
   taskInclude,
   toAvailabilityWindow,
+  toCalendarBusyInterval,
   toChapter,
   toCourse,
   toExecutionSession,
@@ -64,6 +65,7 @@ import { type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESS
 import { computeActiveSeconds, nextStatus } from "./timer";
 import {
   type AvailabilityWindow,
+  type CalendarBusyInterval,
   CourseUpdate,
   type ExecutionSession,
   ExternalSourceKind,
@@ -443,6 +445,7 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.extraRequest.deleteMany({ where: { owner_id: userId } });
         await tx.scheduleBlock.deleteMany({ where: { user_id: userId } });
         await tx.availabilityWindow.deleteMany({ where: { user_id: userId } });
+        await tx.calendarBusyInterval.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
     },
@@ -680,6 +683,28 @@ function buildRepository(db: Db, scope: Scope) {
     async listAvailability(ownerId: string): Promise<AvailabilityWindow[]> {
       const rows = await c.availabilityWindow.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
       return rows.map(toAvailabilityWindow);
+    },
+
+    // ── 캘린더 바쁜 시간 (#93, 구현 가정: 가용시간과 따로 저장) ──
+    /**
+     * 연동한 캘린더에서 읽은 바쁜 구간으로 통째로 교체 (다시 읽은 결과가 최신 — 취소된 일정은 빠짐).
+     * 사용자가 입력한 가용시간(availability_window)은 건드리지 않음. 겹치는 구간도 그대로 저장(빼기 계산이 처리).
+     */
+    async replaceCalendarBusy(ownerId: string, intervals: WindowInput[]): Promise<CalendarBusyInterval[]> {
+      const parsed = z.array(WindowInput).parse(intervals);
+      return exclusive(ownerId, async (tx) => {
+        await tx.calendarBusyInterval.deleteMany({ where: { user_id: ownerId } });
+        await tx.calendarBusyInterval.createMany({
+          data: parsed.map((w) => ({ busy_id: newId("busy"), user_id: ownerId, start_at: new Date(w.start), end_at: new Date(w.end) })),
+        });
+        const rows = await tx.calendarBusyInterval.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }] });
+        return rows.map(toCalendarBusyInterval);
+      });
+    },
+
+    async listCalendarBusy(ownerId: string): Promise<CalendarBusyInterval[]> {
+      const rows = await c.calendarBusyInterval.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }] });
+      return rows.map(toCalendarBusyInterval);
     },
 
     // ── 배정·보류 후보 (구현 가정) ──

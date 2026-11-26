@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   addDays,
   AvailabilityUpdate,
+  CALENDAR_BUSY_MAX,
+  CalendarBusyUpdate,
   expandWeeklyPattern,
   kstDateOf,
   kstToUtcIso,
@@ -213,5 +215,19 @@ describe("요청 스키마 (AvailabilityUpdate)", () => {
     const s = { weekday: "MON", start: "19:00", end: "22:00" };
     expect(ok({ weekly: Array.from({ length: 28 }, () => s) })).toBe(true);
     expect(ok({ weekly: Array.from({ length: 29 }, () => s) })).toBe(false);
+  });
+});
+
+describe("CalendarBusyUpdate (#93)", () => {
+  it("바쁜 구간 배열을 받고, 비우기([])도 허용", () => {
+    expect(CalendarBusyUpdate.parse({ busy: [] })).toEqual({ busy: [] });
+    expect(CalendarBusyUpdate.parse({ busy: [{ start: "2026-12-07T20:00:00+09:00", end: "2026-12-07T21:00:00+09:00" }] }).busy).toHaveLength(1);
+  });
+
+  it("busy 없음·순서가 뒤집힌 구간·상한 초과는 거부", () => {
+    expect(CalendarBusyUpdate.safeParse({}).success).toBe(false);
+    expect(CalendarBusyUpdate.safeParse({ busy: [{ start: "2026-12-07T21:00:00Z", end: "2026-12-07T20:00:00Z" }] }).success).toBe(false);
+    const one = { start: "2026-12-07T20:00:00Z", end: "2026-12-07T21:00:00Z" };
+    expect(CalendarBusyUpdate.safeParse({ busy: Array.from({ length: CALENDAR_BUSY_MAX + 1 }, () => one) }).success).toBe(false);
   });
 });

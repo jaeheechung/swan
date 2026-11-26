@@ -45,6 +45,12 @@ export const AvailabilityWindow = z
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type AvailabilityWindow = z.infer<typeof AvailabilityWindow>;
 
+/** 구현 가정(#93): 연동한 캘린더의 바쁜 시간 구간. 재계획 때 가용시간에서 뺌 */
+export const CalendarBusyInterval = z
+  .object({ busy_id: Id, start: IsoDateTime, end: IsoDateTime })
+  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
+export type CalendarBusyInterval = z.infer<typeof CalendarBusyInterval>;
+
 /** 구현 가정: 시각별 배정 (Data §9 참고안) */
 export const ScheduleBlockRecord = z.object({
   block_id: Id,
