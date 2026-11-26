@@ -234,6 +234,21 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     expect(partial).toMatchObject({ is_partially_done: true, remaining_percent: 30, resume_note: "메모" });
   });
 
+  it("S03 중단원 묶음 (mock 계획, #104) — 대단원·중단원 아래와 unassigned를 합치면 모든 과업이 정확히 한 번, 첫 중단원의 학습과 인출이 같은 중단원 아래", async () => {
+    const plan = await repo.loadPlanData(OWNER);
+    const overview = await getOverview(repo, OWNER, at("08:00"));
+    const c = overview.courses[0]!;
+    const placed = [...c.chapters.flatMap((ch) => ch.units.flatMap((u) => u.activities.flatMap((a) => a.tasks))), ...c.unassigned];
+    expect(placed.map((t) => t.task_id).sort()).toEqual(plan.tasks.map((t) => t.task_id).sort());
+    expect(c.counts.tasks).toBe(plan.tasks.length);
+    expect(c.chapters.map((ch) => ch.chapter_id)).toEqual(plan.chapters.map((ch) => ch.chapter_id));
+
+    const firstUnit = c.chapters[0]!.units[0]!;
+    const activities = firstUnit.activities.filter((a) => a.tasks.length > 0).map((a) => a.activity);
+    expect(activities).toEqual(expect.arrayContaining(["LEARN", "RECALL"]));
+    for (const t of firstUnit.activities.flatMap((a) => a.tasks)) expect(t.unit_ids[0]).toBe(firstUnit.unit_id);
+  });
+
   describe("메모만 수정 (F07)", () => {
     const snapshot = async (now: Date) => {
       const v = await getScheduleView(repo, OWNER, now);
