@@ -15,6 +15,7 @@
  *
  * 확정 운영값(§4.3): 계획 블록당 최대 60분, 최초 계획 10% 여유시간.
  */
+import { resolveCoreConflicts } from "./core-conflicts";
 import type { Course, Task } from "@swan/contracts";
 
 export const MAX_BLOCK_MINUTES = 60;
@@ -57,16 +58,25 @@ export interface ScheduleInput {
   windows: AvailabilityWindow[];
 }
 
-export interface ScheduleResult {
+export interface SchedulePlan {
   blocks: ScheduleBlock[];
   /** 기한·가용시간 내 배치하지 못한 task_id → F10 보류 후보 */
   unplaced: { task_id: string; reason: "NO_CAPACITY" | "PREREQUISITE" }[];
+}
+
+export interface ScheduleResult extends SchedulePlan {
+  /** 우선조건까지 같은 두 핵심 과업의 배정·보류를 서로 바꿀 수 있을 때만 제공한다. */
+  conflict?: { taskIds: [string, string]; options: [SchedulePlan, SchedulePlan] };
 }
 
 const PRIORITY_WEIGHT = { HIGH: 0, NORMAL: 1, LOW: 2 } as const; // 구현 가정
 const ACTIVITY_ORDER = { LEARN: 0, RECALL: 1, REVIEW: 2 } as const; // 학습 → 인출 선행관계
 
 export function schedule(input: ScheduleInput): ScheduleResult {
+  return resolveCoreConflicts(input, (promote, defer) => allocate(input, promote, defer));
+}
+
+function allocate(input: ScheduleInput, promote?: string, defer?: string): SchedulePlan {
   const now = new Date(input.now).getTime();
   const courseById = new Map(input.courses.map((c) => [c.course_id, c]));
 
@@ -76,7 +86,9 @@ export function schedule(input: ScheduleInput): ScheduleResult {
     .filter((w) => w.end > w.start)
     .sort((a, b) => a.start - b.start);
 
-  const pending = input.tasks
+  // 배정할 수 없었던 핵심 과업을 같은 자리의 다른 후보보다 먼저 시도한다.
+  // 선행 학습과 같은 과목 내 활동 순서는 원래 비교 규칙으로 처리한다.
+  const sorted = input.tasks
     .filter((t) => t.remaining_percent > 0)
     .sort((a, b) => {
       const ca = courseById.get(a.course_id);
@@ -89,6 +101,14 @@ export function schedule(input: ScheduleInput): ScheduleResult {
         ACTIVITY_ORDER[a.activity] - ACTIVITY_ORDER[b.activity]
       );
     });
+
+  const pending = sorted.slice();
+  const early = pending.findIndex(t => t.task_id === defer);
+  const late = pending.findIndex(t => t.task_id === promote);
+  if (early >= 0 && late > early) {
+    const [preferred] = pending.splice(late, 1);
+    pending.splice(early, 0, preferred!);
+  }
 
   const learnedUnits = new Set(input.completedUnitIds);
   const scheduledLearnUnits = new Set<string>();
