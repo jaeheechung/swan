@@ -81,16 +81,18 @@ describe("mock 에이전트 (고정 예시, 명세 §8 형태)", () => {
 });
 
 describe("앱 에이전트(createSwanAgent)의 최초 과업은 규칙 기반 정책 (#110)", () => {
-  it("모든 중단원 학습 뒤 중단원별 복습 1회를 만들고, 기출 지정이 없으니 문제 자료는 1차 복습 지침에 들어간다", async () => {
+  it("모든 중단원 학습 뒤 중단원별 복습 1·2차를 만들고(기본 강도), 기출 지정이 없으니 문제 자료는 1차 복습 지침에 들어간다", async () => {
     const ctx = await fullContext();
     const { tasks, meta } = await createSwanAgent().buildInitialTasks(ctx);
     const learn = tasks.filter((t) => t.activity === "LEARN");
-    const reviews = tasks.filter((t) => t.activity === "REVIEW");
+    const reviews = tasks.filter((t) => t.activity === "REVIEW" && t.round_no === 1);
     expect(learn.map((t) => t.items[0]!.scope_ref.id)).toEqual(ctx.units.map((u) => u.unit_id));
     expect(reviews.map((t) => t.items[0]!.scope_ref.id)).toEqual(ctx.units.map((u) => u.unit_id));
+    // 기본 강도(STANDARD)는 중단원마다 2차 복습도 만든다 — 스케줄러의 1·2차 복습 확보와 맞춤 (설계 정리 D3)
+    expect(tasks.filter((t) => t.activity === "REVIEW" && t.round_no === 2).map((t) => t.items[0]!.scope_ref.id)).toEqual(ctx.units.map((u) => u.unit_id));
     // 앱에는 기출 지정을 저장할 곳이 아직 없어(#91) 기출문제풀이(RECALL) 과업이 생기지 않는다.
     expect(tasks.some((t) => t.activity === "RECALL")).toBe(false);
-    expect(reviews.every((t) => t.tier === "EXTRA" && t.round_no === 1 && t.required_unit_ids.length === ctx.units.length)).toBe(true);
+    expect(reviews.every((t) => t.tier === "EXTRA" && t.required_unit_ids.length === ctx.units.length)).toBe(true);
     // mock 자료: 3·4번은 첫 단원, 5번은 앞 두 단원에 연결
     const reviewText = (i: number) => meta.find((m) => m.task_id === reviews[i]!.task_id)!.instruction_text;
     expect(reviewText(0)).toContain("연습문제: 2025년 기출 3번, 4번, 5번");
@@ -98,6 +100,14 @@ describe("앱 에이전트(createSwanAgent)의 최초 과업은 규칙 기반 �
     expect(reviewText(2)).not.toContain("연습문제");
     expect(meta.every((m) => m.estimated_minutes % 10 === 0 && m.estimated_minutes <= 60)).toBe(true);
     expect(tasks.every((t) => t.remaining_percent === 100 && t.resume_note === null)).toBe(true);
+  });
+
+  it("학습 강도를 정책에 넘긴다: 핵심 위주는 복습 1회, 반복 강화는 3회 (#155)", async () => {
+    const ctx = await fullContext();
+    const rounds = async (intensity: "FOCUSED" | "REINFORCED") =>
+      Math.max(...(await createSwanAgent().buildInitialTasks(ctx, { intensity })).tasks.filter((t) => t.activity === "REVIEW").map((t) => t.round_no));
+    expect(await rounds("FOCUSED")).toBe(1);
+    expect(await rounds("REINFORCED")).toBe(3);
   });
 
   it("해석과 추가 요청은 아직 mock이다", async () => {
