@@ -113,6 +113,7 @@ const PROBLEM_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사
 - 텍스트에 있는 기존 문제만 옮긴다. 새 문제를 만들지 않는다.
 - label은 자료 이름(예: "2025년 기출"), question_range_raw는 원문의 문항 범위 표기(예: "3-5", "1,4,7")를 그대로 쓴다.
 - 문항 label은 원문의 문항 번호만 쓴다(예: "3", "5(a)"). "번"·"문제" 같은 말은 붙이지 않는다.
+- 한 자료 안에서 장·회차마다 번호가 다시 시작하면 구분 정보를 앞에 남긴다(예: "3장 2", "9장 1"). 같은 자료에 같은 label이 두 번 나오면 안 된다.
 - unit_refs에는 아래 "중단원 목록"의 참조(U1, U2 …)만 쓴다. 여러 단원에 걸친 종합 문항은 관련 단원을 모두 넣는다. 대단원 이름으로만 설명되어 있으면 그 대단원의 중단원을 모두 넣는다.
 - 어떤 단원과도 연결할 수 없는 문항만 빼고 warnings에 적는다.
 - 빠졌거나 불명확한 부분은 warnings에 한국어 한 문장씩 적는다. 없으면 빈 배열.`;
@@ -178,14 +179,21 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
       for (const set of out.problem_sets) {
         const problemSet = { problem_set_id: newId("ps"), course_id: course.course_id, label: set.label, question_range_raw: set.question_range_raw };
         const kept: QuestionItem[] = [];
+        const seen = new Set<string>();
         for (const q of set.questions) {
-          const unitIds = [...new Set(q.unit_refs.map((r) => refs.get(r.trim())).filter((id): id is string => !!id))];
-          if (!unitIds.length) {
-            warnings.push(`${set.label} ${q.label}번: 관련 중단원을 알 수 없어 넣지 않았습니다`);
-            continue;
-          }
           // 모델이 "3번"처럼 붙여도 번호만 남긴다 (화면에서 "번"을 붙여 보여줌)
           const label = q.label.replace(/\s*(번|문제)$/, "") || q.label;
+          const unitIds = [...new Set(q.unit_refs.map((r) => refs.get(r.trim())).filter((id): id is string => !!id))];
+          if (!unitIds.length) {
+            warnings.push(`${set.label} ${label}번: 관련 중단원을 알 수 없어 넣지 않았습니다`);
+            continue;
+          }
+          // 같은 자료에 같은 번호가 있으면 공통 검증이 결과 전체를 거부하므로, 뒤의 것만 빼고 알린다
+          if (seen.has(label)) {
+            warnings.push(`${set.label} ${label}번: 같은 번호가 두 번 나와 한 번만 넣었습니다. 장·회차 구분이 필요한지 확인하세요`);
+            continue;
+          }
+          seen.add(label);
           kept.push({ question_id: newId("q"), problem_set_id: problemSet.problem_set_id, label, unit_ids: unitIds });
         }
         if (!kept.length) {

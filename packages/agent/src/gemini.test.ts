@@ -114,6 +114,21 @@ describe("Gemini 실라버스·문제 목록 해석 (F02·F03)", () => {
     expect(r.warnings).toEqual(expect.arrayContaining([expect.stringContaining("3번"), expect.stringContaining("빈 자료")]));
   });
 
+  it("같은 자료에 같은 번호가 두 번 나오면 결과 전체를 거부하지 않고 뒤의 문항만 빼고 알린다", async () => {
+    const ctx = empty();
+    ctx.chapters.push({ chapter_id: "ch", course_id: ai.course_id, name: "탐색" });
+    ctx.units.push({ unit_id: "u-a", chapter_id: "ch", name: "비정보 탐색", display_order: 1 });
+    const { agent } = agentWith({
+      problem_sets: [{ label: "교안 연습문제", question_range_raw: "3장 2 / 9장 2", questions: [
+        { label: "2", unit_refs: ["U1"] }, { label: "2번", unit_refs: ["U1"] },
+      ] }],
+      warnings: [],
+    });
+    const r = await agent.parseProblemList(ai, "문제 텍스트", ctx);
+    expect(r.questions.map((q) => q.label)).toEqual(["2"]);
+    expect(r.warnings).toContainEqual(expect.stringContaining("같은 번호가 두 번"));
+  });
+
   it("학습범위가 없으면 모델을 부르지 않는다", async () => {
     const { agent, calls } = agentWith({ problem_sets: [], warnings: [] });
     const r = await agent.parseProblemList(ai, "문제", empty());
