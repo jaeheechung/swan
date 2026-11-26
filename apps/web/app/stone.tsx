@@ -1,6 +1,6 @@
 // 돌탑 선화 디자인의 돌 그림 (docs/design/stone). 공부 블록 하나 = 돌 하나.
 // 공부한 만큼 12시부터 시계 방향으로 빗금이 차고, 과목은 돌의 바탕색으로 구분합니다.
-import { type ReactNode, useId } from "react";
+import { type CSSProperties, type ReactNode, useId } from "react";
 
 export const INK = "#4a4038";
 const HATCH = "#70604f";
@@ -83,7 +83,30 @@ export interface StoneProps {
 }
 
 /** 공부 블록 하나 = 돌 하나 */
-export function Stone({ seed, size = 28, fill, color, focus, memo, hold, unrecorded, title }: StoneProps) {
+export function Stone({ size = 28, title, ...art }: StoneProps) {
+  return (
+    <svg className="stone" width={size * 1.6} height={size * 1.6} viewBox="0 0 64 64" role={title ? "img" : undefined} aria-label={title} aria-hidden={title ? undefined : true}>
+      <StoneArt {...art} />
+    </svg>
+  );
+}
+
+/**
+ * 큰 그림(SVG) 안에 바로 놓는 돌. (x, y)가 돌 중심, r이 반지름.
+ * 선 굵기도 같은 비율로 줄어들어 작은 화면 돌과 같은 그림체를 유지함
+ */
+export function StoneG({ x, y, r, className, style, ...art }: Omit<StoneProps, "size" | "title"> & { x: number; y: number; r: number; className?: string; style?: CSSProperties }) {
+  const k = r / 20;
+  return (
+    <g className={className} style={style}>
+      <g transform={`translate(${x - 32 * k} ${y - 34 * k}) scale(${k})`}>
+        <StoneArt {...art} />
+      </g>
+    </g>
+  );
+}
+
+function StoneArt({ seed, fill, color, focus, memo, hold, unrecorded }: Omit<StoneProps, "size" | "title">) {
   const uid = safeId(useId());
   const s = hashSeed(seed);
   const r = 20;
@@ -93,7 +116,7 @@ export function Stone({ seed, size = 28, fill, color, focus, memo, hold, unrecor
   const f = Math.max(0, Math.min(1, fill));
   const sw = focus ? 3 : 2.2;
   return (
-    <svg className="stone" width={size * 1.6} height={size * 1.6} viewBox="0 0 64 64" role={title ? "img" : undefined} aria-label={title} aria-hidden={title ? undefined : true}>
+    <>
       <defs>
         <Hatch id={`${uid}h`} gap={4.6} width={1.5} />
         <clipPath id={`${uid}c`}>
@@ -121,7 +144,18 @@ export function Stone({ seed, size = 28, fill, color, focus, memo, hold, unrecor
         })}
       {memo && <Slip cx={cx} cy={cy} r={r} />}
       {unrecorded && <circle cx={cx + r * 0.82} cy={cy - r * 0.82} r={4.2} fill={STORM} stroke="#fff" strokeWidth={1.4} />}
-    </svg>
+    </>
+  );
+}
+
+/** 꾸준히 쌓은 날 옆에 돋는 새싹 (x, y = 뿌리) */
+export function Sprout({ x, y, k = 1 }: { x: number; y: number; k?: number }) {
+  return (
+    <g stroke={INK} strokeLinecap="round" strokeLinejoin="round">
+      <path d={`M${x},${y} Q${x + 1},${y - 8 * k} ${x},${y - 13 * k}`} fill="none" strokeWidth={1.4} />
+      <path d={`M${x},${y - 10 * k} C${x - 4 * k},${y - 16 * k} ${x - 11 * k},${y - 15 * k} ${x - 11 * k},${y - 11 * k} C${x - 8 * k},${y - 8 * k} ${x - 3 * k},${y - 8 * k} ${x},${y - 10 * k} Z`} fill={SPROUT} strokeWidth={1.2} />
+      <path d={`M${x},${y - 12 * k} C${x + 4 * k},${y - 18 * k} ${x + 11 * k},${y - 17 * k} ${x + 11 * k},${y - 13 * k} C${x + 8 * k},${y - 10 * k} ${x + 3 * k},${y - 10 * k} ${x},${y - 12 * k} Z`} fill={SPROUT} strokeWidth={1.2} />
+    </g>
   );
 }
 

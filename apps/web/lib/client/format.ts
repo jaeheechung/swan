@@ -13,11 +13,11 @@ export const PRIORITY_LABEL = { HIGH: "높음", NORMAL: "보통", LOW: "낮음" 
 export const HOLD_REASON_LABEL = { NO_CAPACITY: "시간 부족", PREREQUISITE: "선행 학습 필요" } as const;
 
 // 돌탑 선화 디자인의 과목 돌 색 (docs/design/stone). 짙은 갈색 선 위에서 보이는 파스텔만 씀
-const COURSE_COLORS = ["#f5dde1", "#d3dfeb", "#dcdbae", "#cfc8da", "#c9e0dc", "#efd9c4"];
+export const COURSE_COLORS = ["#f5dde1", "#d3dfeb", "#dcdbae", "#cfc8da", "#c9e0dc", "#efd9c4"];
 
 /**
  * 과목 구분용 색 (화면 표시 전용, 과목 ID로 고정)
- * 구현 가정: 과목 ID 해시로 고르므로 과목이 여럿이면 색이 겹칠 수 있음. TODO(프론트 파트): 과목 순서대로 겹치지 않게 배정
+ * 화면에서는 app/course-colors.tsx가 과목 등록 순서대로 겹치지 않게 배정하고, 과목 목록을 아직 못 읽었을 때만 이 해시 값을 씀
  */
 export function courseColor(courseId: string): string {
   let h = 0;

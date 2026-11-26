@@ -365,3 +365,21 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .chapter { padding: 14px 0; border-bottom: 1.5px dotted var(--hair); }
 .units { display: flex; flex-wrap: wrap; gap: 6px 20px; margin-top: 8px; padding-left: 26px; }
 .unit { display: inline-flex; align-items: center; gap: 6px; font-size: 0.86rem; color: var(--ink-2); }
+
+/* ── 하루 마무리 (시안 10·11b) ─────────────────────── */
+.dayend { position: relative; }
+.dayend-text { position: absolute; left: 0; top: 0; max-width: 460px; z-index: 1; }
+.mountain { display: block; width: 100%; height: auto; margin-top: 60px; overflow: visible; }
+.svg-label { font-size: 13px; fill: var(--muted); font-family: inherit; }
+.svg-label.strong { fill: var(--ink); font-weight: 600; }
+.drop { animation: drop 0.75s cubic-bezier(0.25, 1.35, 0.5, 1) both; }
+@keyframes drop {
+  from { transform: translateY(-180px); opacity: 0; }
+  50% { opacity: 1; }
+  to { transform: none; opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) { .drop { animation: none; } }
+@media (max-width: 900px) {
+  .dayend-text { position: static; max-width: none; }
+  .mountain { margin-top: 24px; }
+}

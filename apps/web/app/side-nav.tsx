@@ -1,11 +1,10 @@
 "use client";
 // 위쪽 머리글 (시안 공통): 왼쪽 오늘 날짜·시각과 과목별 시험 D-day, 오른쪽 화면 탭
-import type { Course } from "@swan/contracts";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
-import { api } from "@/lib/client/api";
-import { courseColor, formatDateLong, formatDday, formatTime, kstDateKey } from "@/lib/client/format";
+import { useCourseColors } from "./course-colors";
+import { formatDateLong, formatDday, formatTime, kstDateKey } from "@/lib/client/format";
 
 const NAV = [
   { href: "/plan/new", label: "계획" },
@@ -16,20 +15,13 @@ const NAV = [
 export default function SideNav() {
   const pathname = usePathname();
   const [now, setNow] = useState<Date | null>(null);
-  const [courses, setCourses] = useState<Course[]>([]);
+  const { courses, color: courseColor } = useCourseColors();
 
   useEffect(() => {
     setNow(new Date());
     const t = setInterval(() => setNow(new Date()), 30_000);
     return () => clearInterval(t);
   }, []);
-
-  // 화면을 옮길 때마다 과목을 다시 읽음 (계획 화면에서 과목을 추가하면 바로 반영)
-  useEffect(() => {
-    api<{ courses: Course[] }>("/api/courses")
-      .then((r) => setCourses(r.courses))
-      .catch(() => setCourses([]));
-  }, [pathname]);
 
   // S04(/run)는 스케줄에서 들어가므로 스케줄을 활성으로 표시
   const current = pathname.startsWith("/run") ? "/schedule" : pathname;

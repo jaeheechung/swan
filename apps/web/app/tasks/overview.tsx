@@ -6,9 +6,10 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
-import { ACTIVITY_LABEL, courseColor, formatDate, formatDday, formatPercent, formatTime, HOLD_REASON_LABEL, kstDateKey, TIER_LABEL } from "@/lib/client/format";
+import { ACTIVITY_LABEL, formatDate, formatDday, formatPercent, formatTime, HOLD_REASON_LABEL, kstDateKey, TIER_LABEL } from "@/lib/client/format";
 import type { getOverview } from "@/lib/server/planning";
 import { Stone } from "../stone";
+import { useCourseColor } from "../course-colors";
 
 type OverviewData = Awaited<ReturnType<typeof getOverview>>;
 type OverviewTask = OverviewData["courses"][number]["activities"][number]["tasks"][number];
@@ -22,6 +23,7 @@ const LEGEND: { label: string; fill: number; memo?: boolean; hold?: boolean }[] 
 ];
 
 export default function Overview() {
+  const courseColor = useCourseColor();
   const [data, setData] = useState<OverviewData | null>(null);
   const [error, setError] = useState<string | null>(null);
 

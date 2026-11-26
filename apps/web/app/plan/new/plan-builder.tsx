@@ -9,7 +9,6 @@ import Link from "next/link";
 import { type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
 import {
-  courseColor,
   daysBetween,
   formatDayKey,
   formatDday,
@@ -24,6 +23,7 @@ import {
 } from "@/lib/client/format";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../../stone";
+import { useCourseColor, useCourseColors } from "../../course-colors";
 
 const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
   { kind: "SYLLABUS", title: "실라버스", hint: "실라버스 파일과 함께 다른 AI에 넣어 주세요" },
@@ -102,6 +102,7 @@ function windowsFromWeek(week: Week, lastExam: string | null): { start: string; 
 }
 
 export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutputKind, string> }) {
+  const { color: courseColor, refresh: refreshColors } = useCourseColors();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [courses, setCourses] = useState<Course[]>([]);
   const [selected, setSelected] = useState<string>("");
@@ -162,6 +163,7 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
       setCourses((cs) => [...cs, course]);
       setSelected(course.course_id);
       setForm((f) => ({ ...f, name: "" }));
+      refreshColors();
       return `과목 "${course.name}"을 등록했어요`;
     });
 
@@ -202,6 +204,7 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
       setWeek(defaultWeek());
       setSchedule(null);
       setStep(1);
+      refreshColors();
       return "데모 데이터를 초기화했어요";
     });
   };
@@ -412,6 +415,7 @@ function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void 
 
 /* 계획 확인 (시안 03): 날마다 놓인 돌 */
 function PlanResult({ schedule, courses, busy, onCreate }: { schedule: ScheduleView | null; courses: Course[]; busy: boolean; onCreate: () => void }) {
+  const courseColor = useCourseColor();
   if (!schedule) return <p className="muted">불러오는 중…</p>;
   if (schedule.blocks.length === 0)
     return (

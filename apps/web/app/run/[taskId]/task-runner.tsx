@@ -10,7 +10,6 @@ import { useCallback, useEffect, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
 import {
   ACTIVITY_LABEL,
-  courseColor,
   formatDate,
   formatDayKey,
   formatDuration,
@@ -25,6 +24,7 @@ import type { getTaskDetail, submitProgressAndReplan } from "@/lib/server/planni
 import type { ScheduleView } from "@/lib/server/views";
 import { remainingEstimate } from "@/lib/shared/plan-math";
 import { PomoStone, Stone } from "../../stone";
+import { useCourseColor } from "../../course-colors";
 
 type TaskDetail = Awaited<ReturnType<typeof getTaskDetail>>;
 type ProgressResponse = Awaited<ReturnType<typeof submitProgressAndReplan>>;
@@ -34,6 +34,7 @@ type Block = ScheduleView["blocks"][number];
 const CHECK_SECONDS = 60 * 60;
 
 export default function TaskRunner({ taskId, blockId }: { taskId: string; blockId: string | null }) {
+  const courseColor = useCourseColor();
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [dayBlocks, setDayBlocks] = useState<Block[]>([]);
   const [session, setSession] = useState<ExecutionSession | null>(null);
@@ -276,6 +277,7 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
 
 /* 그날의 돌을 완만한 호를 따라 놓은 길 (시안 05 왼쪽). 이 블록이 반짝 돌 */
 function StonePath({ blocks, taskId, blockId }: { blocks: Block[]; taskId: string; blockId: string | null }) {
+  const courseColor = useCourseColor();
   if (blocks.length === 0) return <aside className="run-path" />;
   let f = blocks.findIndex((b) => b.block_id === blockId);
   if (f < 0) f = Math.max(0, blocks.findIndex((b) => b.task_id === taskId));

@@ -10,7 +10,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
 import {
   ACTIVITY_LABEL,
-  courseColor,
   daysBetween,
   formatDateLong,
   formatDayKey,
@@ -24,6 +23,8 @@ import {
 } from "@/lib/client/format";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../stone";
+import DayEnd from "./day-end";
+import { useCourseColor } from "../course-colors";
 
 type Block = ScheduleView["blocks"][number];
 
@@ -35,7 +36,7 @@ const titleOf = (b: Block) => b.task.instruction_text ?? b.task.scope_labels.joi
 export default function ScheduleList() {
   const [view, setView] = useState<ScheduleView | null>(null);
   const [courses, setCourses] = useState<Course[]>([]);
-  const [tab, setTab] = useState<"today" | "period">("today");
+  const [tab, setTab] = useState<"today" | "period" | "dayend">("today");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -83,14 +84,16 @@ export default function ScheduleList() {
 
       {view && pending.length > 0 && <ReviewPanel blocks={pending} onDone={setView} />}
 
-      {view && view.blocks.length > 0 && tab === "today" && <TodayLine view={view} />}
+      {view && view.blocks.length > 0 && tab === "today" && <TodayLine view={view} onFinish={() => setTab("dayend")} />}
+      {view && view.blocks.length > 0 && tab === "dayend" && <DayEnd view={view} courses={courses} onBack={() => setTab("today")} onTomorrow={() => setTab("period")} />}
       {view && view.blocks.length > 0 && tab === "period" && <PeriodView view={view} courses={courses} onChange={setView} />}
     </div>
   );
 }
 
 /* ───────────── 오늘: 점선 길 위의 돌 (시안 04) ───────────── */
-function TodayLine({ view }: { view: ScheduleView }) {
+function TodayLine({ view, onFinish }: { view: ScheduleView; onFinish: () => void }) {
+  const courseColor = useCourseColor();
   const nowMs = new Date(view.now).getTime();
   const todayKey = kstDateKey(view.now);
   const byDay = new Map<string, Block[]>();
@@ -157,6 +160,11 @@ function TodayLine({ view }: { view: ScheduleView }) {
           );
         })}
       </ol>
+      {dayKey === todayKey && (
+        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+          <button onClick={onFinish}>오늘 마무리하기</button>
+        </div>
+      )}
       {view.holds.length > 0 && (
         <p className="muted small" style={{ marginTop: 28 }}>
           시간 안에 넣지 못해 옆에 놓아 둔 돌이 {view.holds.length}개 있어요. <Link href="/tasks">보류 보기 →</Link>
@@ -168,6 +176,7 @@ function TodayLine({ view }: { view: ScheduleView }) {
 
 /* ───────────── 전체 기간: 날마다 쌓은 돌 (시안 06) ───────────── */
 function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: Course[]; onChange: (v: ScheduleView) => void }) {
+  const courseColor = useCourseColor();
   const todayKey = kstDateKey(view.now);
   const nowMs = new Date(view.now).getTime();
   const byDay = new Map<string, Block[]>();
@@ -287,6 +296,7 @@ function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: 
 const PRESETS = [0, 25, 50, 75, 100];
 
 function ReviewPanel({ blocks, onDone }: { blocks: Block[]; onDone: (v: ScheduleView) => void }) {
+  const courseColor = useCourseColor();
   const [answers, setAnswers] = useState<Record<string, { percent: number | null; note: string }>>({});
   const [requestId, setRequestId] = useState(newRequestId);
   const [error, setError] = useState<string | null>(null);
