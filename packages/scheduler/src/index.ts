@@ -15,7 +15,9 @@
  *
  * 확정 운영값(§4.3): 계획 블록당 최대 60분, 최초 계획 10% 여유시간.
  */
-import type { Course, Task } from "@swan/contracts";
+import type { Course, Task, StudyUnit } from "@swan/contracts";
+
+import { nextReview, preservesCoverage } from "./interleaving";
 
 export const MAX_BLOCK_MINUTES = 60;
 export const SLACK_RATIO = 0.1;
@@ -38,11 +40,14 @@ export interface ScheduleBlock {
 export interface ScheduleInput {
   now: string;
   courses: Course[];
+  units?: StudyUnit[];
   tasks: Task[];
   /** task_id → 잔여 예상시간(분). 예상시간 보정(F08)은 별도 모듈 */
   estimatedMinutes: Record<string, number>;
   /** 실제 학습 완료가 확인된 unit_id (선행학습 판단용) */
   completedUnitIds: string[];
+  /** 100% 수행 응답에 연결된 종료 세션의 실제 종료 시각. 기록이 없으면 생략. */
+  completedTaskEnds?: Record<string, string>;
   windows: AvailabilityWindow[];
 }
 
@@ -56,6 +61,13 @@ const PRIORITY_WEIGHT = { HIGH: 0, NORMAL: 1, LOW: 2 } as const; // 구현 가�
 const ACTIVITY_ORDER = { LEARN: 0, RECALL: 1, REVIEW: 2 } as const; // 학습 → 인출 선행관계
 
 export function schedule(input: ScheduleInput): ScheduleResult {
+  const baseline = scheduleGreedy(input, false);
+  if (!input.units?.length) return baseline;
+  const rotated = scheduleGreedy(input, true);
+  return preservesCoverage(input.tasks, baseline.blocks, rotated.blocks) ? rotated : baseline;
+}
+
+function scheduleGreedy(input: ScheduleInput, rotate: boolean): ScheduleResult {
   const now = new Date(input.now).getTime();
   const courseById = new Map(input.courses.map((c) => [c.course_id, c]));
 
@@ -86,7 +98,13 @@ export function schedule(input: ScheduleInput): ScheduleResult {
   let wi = 0;
   let cursor = windows[0]?.start ?? now;
 
-  for (const task of pending) {
+  while (pending.length) {
+    // Cursor may still point at the end of the previous window when the next task is picked.
+    const open = windows.slice(wi).find((w) => w.end - Math.max(w.start, cursor) >= 60_000);
+    const at = open ? Math.max(open.start, cursor) : Infinity;
+    const index = rotate && Number.isFinite(at)
+      ? nextReview(input, pending, blocks, at, new Set([...learnedUnits, ...scheduledLearnUnits])) : 0;
+    const task = pending.splice(index, 1)[0]!;
     const prereqOk = task.required_unit_ids.every((u) => learnedUnits.has(u) || scheduledLearnUnits.has(u));
     if (!prereqOk) {
       unplaced.push({ task_id: task.task_id, reason: "PREREQUISITE" });
