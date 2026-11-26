@@ -23,10 +23,8 @@ export function remainingEstimate(estimatedMinutes: number, remainingPercent: nu
  *
  * - 한 단원의 첫 학습이 여러 블록으로 나뉠 수 있음(A1·A2, 서로 다른 series의 1회차) → 그 단원의 UNIT 범위를 가진
  *   LEARN 중 가장 낮은 회차(round_no)를 모두 봄. 2회독 이상은 다시 읽기라 선행학습 완료 판단에서 뺌.
- * - 구현 가정(#96): F09 추가 요청으로 만든 LEARN(supplementalTaskIds)은 보강이라 뺌 — 첫 학습을 끝낸 단원이 보강
- *   학습 때문에 다시 미완료가 되지 않게. 그 단원을 덮는 LEARN이 추가 요청 것뿐이면 그것들을 씀.
  */
-function learnBasisByUnit(tasks: Task[], supplementalTaskIds: ReadonlySet<string>): Map<string, Task[]> {
+function learnBasisByUnit(tasks: Task[]): Map<string, Task[]> {
   const all = new Map<string, Task[]>();
   for (const t of tasks) {
     if (t.activity !== "LEARN") continue;
@@ -39,10 +37,8 @@ function learnBasisByUnit(tasks: Task[], supplementalTaskIds: ReadonlySet<string
   }
   const out = new Map<string, Task[]>();
   for (const [unitId, list] of all) {
-    const base = list.filter((t) => !supplementalTaskIds.has(t.task_id));
-    const pool = base.length > 0 ? base : list;
-    const firstRound = Math.min(...pool.map((t) => t.round_no));
-    out.set(unitId, pool.filter((t) => t.round_no === firstRound));
+    const firstRound = Math.min(...list.map((t) => t.round_no));
+    out.set(unitId, list.filter((t) => t.round_no === firstRound));
   }
   return out;
 }
@@ -51,9 +47,9 @@ function learnBasisByUnit(tasks: Task[], supplementalTaskIds: ReadonlySet<string
  * 실제 학습 완료가 확인된 단원 = 그 단원의 학습 블록(learnBasisByUnit)이 모두 잔여율 0.
  * A1 100%·A2 70%처럼 첫 학습의 한 조각만 끝냈으면 미완료 (#96 인계 메모). 0% 응답·부분 수행·복습은 완료가 아님.
  */
-export function completedUnitIds(tasks: Task[], supplementalTaskIds: ReadonlySet<string> = new Set()): string[] {
+export function completedUnitIds(tasks: Task[]): string[] {
   const ids: string[] = [];
-  for (const [unitId, basis] of learnBasisByUnit(tasks, supplementalTaskIds)) {
+  for (const [unitId, basis] of learnBasisByUnit(tasks)) {
     if (basis.every((t) => t.remaining_percent === 0)) ids.push(unitId);
   }
   return ids;

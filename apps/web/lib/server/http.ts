@@ -8,7 +8,6 @@ import { InvalidProgressError } from "@swan/contracts";
 import {
   ConflictError,
   CourseNotDeletableError,
-  ExtraRequestInProgressError,
   InvalidTimerTransitionError,
   NotFoundError,
   PlanValidationError,
@@ -17,7 +16,7 @@ import {
   SourceNotReplaceableError,
 } from "@swan/db";
 import { z } from "zod";
-import { CoreConflictStaleError, ExtraRequestLimitError, NotInConflictError } from "./planning";
+import { CoreConflictStaleError, NotInConflictError } from "./planning";
 
 export class BadRequestError extends Error {}
 
@@ -48,8 +47,8 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof NotFoundError) return fail(404, "NOT_FOUND", e.message);
   // ConflictError보다 먼저: 잠금 대기 초과(CONFLICT, 다시 시도)와 영구 거부를 화면이 구분하도록 code를 따로 씀
   if (e instanceof CourseNotDeletableError || e instanceof SourceNotReplaceableError) return fail(409, e.code, e.message);
-  // 추가 요청(#82): 처리 중(같은 ID로 잠시 뒤 다시) / ID 재사용(새 ID로)을 code로 구분
-  if (e instanceof ExtraRequestInProgressError || e instanceof RequestIdReusedError) return fail(409, e.code, e.message);
+  // 같은 request_id에 다른 내용(하루 정리 #88 등) → 새 ID로 보내야 함
+  if (e instanceof RequestIdReusedError) return fail(409, e.code, e.message);
   // 하루 정리(#88): 어느 배정 때문에 전체가 거부됐는지 issues로 알림
   if (e instanceof ReviewBlockError) return fail(409, e.code, e.message, [{ block_id: e.blockId }]);
   // 핵심 충돌 선택(#101): 화면의 충돌이 지난 것(다시 조회) / 충돌한 두 과업이 아닌 과업을 고름
@@ -59,7 +58,6 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
   if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);
   if (e instanceof AgentOutputError) return fail(422, "AGENT_OUTPUT", "에이전트 출력 검증에 실패했습니다", e.issues);
-  if (e instanceof ExtraRequestLimitError) return fail(422, "EXTRA_LIMIT", e.message, [{ count: e.count, max: e.max }]);
   console.error("[api] 처리하지 못한 에러", e);
   return fail(500, "INTERNAL", "서버 오류가 발생했습니다");
 }

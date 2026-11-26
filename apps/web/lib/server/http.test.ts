@@ -1,7 +1,6 @@
 /** API 에러 → HTTP 응답 변환 (DB 불필요) */
 import {
   CourseNotDeletableError,
-  ExtraRequestInProgressError,
   LockTimeoutError,
   RequestIdReusedError,
   ReviewBlockError,
@@ -9,7 +8,7 @@ import {
 } from "@swan/db";
 import { describe, expect, it } from "vitest";
 import { toErrorResponse } from "./http";
-import { CoreConflictStaleError, ExtraRequestLimitError, NotInConflictError } from "./planning";
+import { CoreConflictStaleError, NotInConflictError } from "./planning";
 
 const body = async (r: Response) => ((await r.json()) as { error: { code: string; message: string } }).error;
 const counts = { sessions: 0, progress_records: 0, tasks: 0 };
@@ -39,18 +38,10 @@ describe("toErrorResponse", () => {
     expect((await body(records)).code).toBe("COURSE_HAS_RECORDS");
   });
 
-  it("추가 요청: 처리 중·ID 재사용은 409이고 code로 구분, 상한 초과는 422 EXTRA_LIMIT(issues에 count·max) (#82)", async () => {
-    const pending = toErrorResponse(new ExtraRequestInProgressError());
-    expect(pending.status).toBe(409);
-    expect((await body(pending)).code).toBe("REQUEST_IN_PROGRESS");
-
+  it("같은 request_id에 다른 내용이면 409 REQUEST_ID_REUSED", async () => {
     const reused = toErrorResponse(new RequestIdReusedError());
     expect(reused.status).toBe(409);
     expect((await body(reused)).code).toBe("REQUEST_ID_REUSED");
-
-    const limit = toErrorResponse(new ExtraRequestLimitError(11));
-    expect(limit.status).toBe(422);
-    expect(await limit.json()).toEqual({ error: { code: "EXTRA_LIMIT", message: expect.stringContaining("최대 10개"), issues: [{ count: 11, max: 10 }] } });
   });
 
   it("하루 정리 거부는 409이고 code(BLOCK_NOT_PAST·BLOCK_ALREADY_REVIEWED·TASK_COMPLETED·SESSION_ACTIVE)와 issues[block_id]를 돌려준다 (#88)", async () => {
