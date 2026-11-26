@@ -4,6 +4,7 @@
  * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03)·최초 블록 구성(F04)·추가 블록 요청(F09)에서만 부릅니다.
  *   같은 과목+종류의 자료를 다시 내면 교체(#83, submitExternalSource) — 교체·판정은 코드.
  *   추가 요청(#82, requestExtraBlocks)은 새 블록 구성만 LLM, 상한·재전송 판정·재배정은 코드.
+ * - 하루 정리(#88, submitDailyReview): 지난 배정마다 명시적 수행률을 recordProgress로 적용 + 재계획 한 번 (LLM 없음).
  * - 재배정·보류 후보·시간 배치는 @swan/scheduler(코드), 수행률은 repo.submitProgress(applyProgress)만 씁니다.
  * - 저장소와 에이전트를 인자로 받아 테스트에서 테스트 DB·결정적 ID를 쓸 수 있게 합니다.
  * - 동시성(#84): 여러 단계를 읽고 쓰는 서비스는 repo.runExclusive 안에서 넘겨받은 r만 씁니다.
@@ -30,6 +31,8 @@ import {
   type ProgressSubmission,
   type Repository,
   type ResumeNoteUpdate,
+  type ReviewInput,
+  type ReviewStatus,
   computeActiveSeconds,
   hasReplacementTargets,
   type SourceRemovedCounts,
@@ -43,6 +46,7 @@ import {
   buildOverview,
   buildScheduleView,
   describeAddedTasks,
+  reviewStatusOf,
   type ScheduleView,
   scopeLabels,
   summarizeTasks,
@@ -123,19 +127,22 @@ export async function replanLocked(r: LockedRepository, ownerId: string, now: Da
   });
 
   const saved = await r.replaceSchedule(ownerId, { now: nowIso, blocks: result.blocks, holds: result.unplaced });
-  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks: saved.blocks, holds: saved.holds });
+  // 같은 트랜잭션이라 방금 쓴 수행률 기록(하루 정리 등)도 보임. 지워진 앞으로의 배정에 붙었던 연결은 SET NULL로 빠짐
+  const marks = await r.listReviewMarks(ownerId);
+  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks });
 }
 
 /** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */
 export async function getScheduleView(repo: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  const [plan, meta, availability, blocks, holds] = await Promise.all([
+  const [plan, meta, availability, blocks, holds, marks] = await Promise.all([
     repo.loadPlanData(ownerId),
     repo.listTaskMeta(ownerId),
     repo.listAvailability(ownerId),
     repo.listScheduleBlocks(ownerId),
     repo.listHoldCandidates(ownerId),
+    repo.listReviewMarks(ownerId),
   ]);
-  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds });
+  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds, marks });
 }
 
 // ───────────────────────── F01 과목 수정·삭제 ─────────────────────────
@@ -507,6 +514,39 @@ export async function submitProgressAndReplan(repo: Repository, ownerId: string,
   const result = await repo.submitProgress(ownerId, submission);
   const scheduleView = await replan(repo, ownerId, now);
   return { ...result, schedule: scheduleView };
+}
+
+// ───────────────────────── F07·§4.7 하루 정리 (#88) ─────────────────────────
+
+export interface ReviewResponse {
+  request_id: string;
+  /** 같은 request_id·같은 내용 재전송이면 true (적용·재계획 없음, schedule은 현재 조회) */
+  duplicate: boolean;
+  /** 요청 순서. review_status는 이 기록으로 본 그 배정의 상태 (0% → CONFIRMED_ZERO, 양수 → RECORDED) */
+  items: { block_id: string; task_id: string; review_status: ReviewStatus; record: ProgressRecord }[];
+  schedule: ScheduleView;
+}
+
+/**
+ * 하루 정리: 지난 배정 여러 건의 명시적 수행률(안 했으면 0%)을 한 번에 적용(코드, recordProgress) → 재계획 한 번(§4.5 "전날 미처리 과업 정리").
+ * 0% 항목의 블록은 잔여율 그대로(완료 아님) 앞으로의 가용시간에 다시 배치되고(지난 구간 재사용 없음 — 스케줄러가 now로 자름),
+ * 자리가 없으면 보류 후보(보류 ≠ 삭제).
+ * 구현 가정: 미응답 자동 0%·다음 날 잠금·알림 강제는 하지 않음 (§11 하루 정리 UX 미정) — 응답하지 않은 지난 배정은 UNRECORDED로 남음.
+ * 구현 가정: 저장 + 재계획을 한 잠금 트랜잭션(#84) — 재계획이 실패하면 정리도 롤백되어 같은 request_id로 다시 보내면 처음부터 적용.
+ * 단건 수행률(submitProgressAndReplan, #74)은 별도 트랜잭션이지만, 여기서는 여러 항목 + 재계획 한 번을 원자적으로 묶고
+ * 재전송(duplicate)은 앞 요청이 재계획까지 커밋했으므로 재계획 없이 현재 일정만 돌려줌.
+ */
+export async function submitDailyReview(repo: Repository, ownerId: string, input: ReviewInput, now: Date = new Date()): Promise<ReviewResponse> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const res = await r.submitReview(ownerId, input, now.toISOString());
+    const schedule = res.duplicate ? await getScheduleView(r, ownerId, now) : await replanLocked(r, ownerId, now);
+    return {
+      request_id: res.request_id,
+      duplicate: res.duplicate,
+      items: res.items.map((i) => ({ ...i, review_status: reviewStatusOf([i.record.progress_percent]) })),
+      schedule,
+    };
+  });
 }
 
 // ───────────────────────── 가용시간 ─────────────────────────

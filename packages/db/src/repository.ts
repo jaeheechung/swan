@@ -37,6 +37,7 @@ import {
   PlanValidationError,
   RepositoryError,
   RequestIdReusedError,
+  ReviewBlockError,
   SourceNotReplaceableError,
 } from "./errors";
 import { Prisma } from "./generated/prisma/client";
@@ -73,6 +74,7 @@ import {
   type ProgressRecord,
   ProgressSubmission,
   ResumeNoteUpdate,
+  ReviewInput,
   type ScheduleBlockRecord,
   TaskPlanMeta,
   type TimerEventType,
@@ -176,6 +178,23 @@ export interface ProgressResult {
   /** 같은 request_id가 이미 적용돼 있어 아무것도 바꾸지 않았음 */
   duplicate: boolean;
 }
+
+/** 하루 정리 결과 (#88). items는 요청 순서 */
+export interface ReviewResult {
+  request_id: string;
+  /** 같은 request_id·같은 내용이 이미 적용돼 있어 아무것도 바꾸지 않았음 */
+  duplicate: boolean;
+  items: { block_id: string; task_id: string; record: ProgressRecord }[];
+}
+
+/** 하루 정리 판정용: 배정에 연결된 수행률 기록의 배정·수행률 (조회 전용) */
+export interface ReviewMark {
+  block_id: string;
+  progress_percent: number;
+}
+
+/** 하루 정리 항목 기록의 request_id (progress_record.request_id는 전역 유일 — block_id가 전역 유일이라 사용자 간 충돌 없음) */
+export const reviewItemRequestId = (requestId: string, blockId: string) => `${requestId}#${blockId}`;
 
 // ───────────────────────── 자료 교체 규칙 (F02·F03, #83) ─────────────────────────
 
@@ -336,6 +355,56 @@ function buildRepository(db: Db, scope: Scope) {
     const t = await tx.task.findFirst({ where: { task_id: taskId, ...courseWhere(ownerId) }, include: taskInclude });
     if (!t) throw new NotFoundError(`블록(${taskId})을 찾을 수 없습니다`);
     return t;
+  }
+
+  /**
+   * 수행률 한 건 적용 (submitProgress·submitReview 공용, 같은 트랜잭션 안에서만): recordProgress(= applyProgress + 메모 유지)
+   * → 기록 생성 → 낙관적 갱신 → 재조회. 완료(잔여 0)·세션·배정 확인은 부르는 쪽에서 먼저 함.
+   */
+  async function applyProgressTx(
+    tx: Tx,
+    before: Task,
+    s: {
+      request_id: string;
+      session_id: string | null;
+      block_id: string | null;
+      review_request_id: string | null;
+      progress_percent: number;
+      note: string | null;
+    },
+  ): Promise<{ task: Task; record: ProgressRecord }> {
+    const taskId = before.task_id;
+    const after = recordProgress(before, { task_id: taskId, progress_percent: s.progress_percent, note: s.note });
+
+    const record = await tx.progressRecord.create({
+      data: {
+        record_id: newId("prg"),
+        request_id: s.request_id,
+        task_id: taskId,
+        session_id: s.session_id,
+        block_id: s.block_id,
+        review_request_id: s.review_request_id,
+        progress_percent: s.progress_percent,
+        remaining_before: new Prisma.Decimal(before.remaining_percent),
+        remaining_after: new Prisma.Decimal(after.remaining_percent),
+        note: s.note?.trim() || null,
+      },
+    });
+    // 갱신 전 잔여율이 그대로일 때만 갱신 (낙관적 동시성 제어 — 잠금을 거치지 않는 경로 대비)
+    const { count } = await tx.task.updateMany({
+      where: { task_id: taskId, remaining_percent: new Prisma.Decimal(before.remaining_percent) },
+      // 메모가 있는 응답일 때만 resume_note를 씀. 메모 없는 응답이 트랜잭션 시작 때 읽은 옛 메모를 다시 써서
+      // 그사이 메모 수정 API(updateResumeNote)로 저장한 메모를 덮어쓰지 않게 함 (결정적 재현이 어려워 경합 테스트는 생략).
+      // 구현 가정: 메모가 있는 응답과 메모 수정이 동시에 오면 나중 커밋이 이김 (둘 다 사용자가 명시한 메모)
+      data: {
+        remaining_percent: new Prisma.Decimal(after.remaining_percent),
+        ...(s.note?.trim() ? { resume_note: after.resume_note } : {}),
+      },
+    });
+    if (count !== 1) throw new ConflictError("다른 수행률 응답이 먼저 적용됐습니다. 새로고침 후 다시 입력하세요");
+
+    const fresh = await tx.task.findUniqueOrThrow({ where: { task_id: taskId }, include: taskInclude });
+    return { task: toTask(fresh), record: toProgressRecord(record) };
   }
 
   /** 생성 순(같은 시각이면 ID 순)으로 정렬해 갱신 후에도 순서가 흔들리지 않게 함 */
@@ -784,8 +853,11 @@ function buildRepository(db: Db, scope: Scope) {
           const prev = await tx.progressRecord.findUnique({ where: { request_id: s.request_id } });
           if (prev) {
             if (prev.task_id !== s.task_id) throw new ConflictError("같은 요청 ID가 다른 블록에 이미 쓰였습니다");
-            // 재전송이 아니라 내용을 바꾼 새 응답이면 조용히 무시하지 않고 알림
-            if (prev.progress_percent !== s.progress_percent || prev.session_id !== s.session_id || prev.note !== (s.note?.trim() || null)) {
+            // 재전송이 아니라 내용을 바꾼 새 응답이면 조용히 무시하지 않고 알림.
+            // block_id는 둘 다 값이 있을 때만 비교 — 생략한 재전송(세션의 배정을 복사한 기록)과, 그사이 재계획으로 앞으로의
+            // 배정이 지워져 연결이 끊긴(SET NULL) 기록의 재전송은 같은 응답으로 봄
+            const blockChanged = s.block_id !== null && prev.block_id !== null && prev.block_id !== s.block_id;
+            if (prev.progress_percent !== s.progress_percent || prev.session_id !== s.session_id || prev.note !== (s.note?.trim() || null) || blockChanged) {
               throw new ConflictError("같은 요청 ID로 다른 내용이 왔습니다. 새로고침 후 다시 입력하세요");
             }
             const task = await tx.task.findFirst({ where: { task_id: s.task_id, ...courseWhere(ownerId) }, include: taskInclude });
@@ -797,6 +869,7 @@ function buildRepository(db: Db, scope: Scope) {
           const before = toTask(row);
           if (before.remaining_percent === 0) throw new ConflictError("이미 완료된 블록입니다 (잔여율 0)");
 
+          let sessionBlockId: string | null = null;
           if (s.session_id) {
             const session = await tx.executionSession.findFirst({ where: { session_id: s.session_id, task_id: s.task_id } });
             if (!session) throw new NotFoundError(`세션(${s.session_id})을 찾을 수 없습니다`);
@@ -804,43 +877,139 @@ function buildRepository(db: Db, scope: Scope) {
             // 트랜잭션 안에서는 유일 제약 위반(P2002) 뒤 다시 조회할 수 없으므로(트랜잭션 abort) 삽입 전에 확인
             const recorded = await tx.progressRecord.findUnique({ where: { session_id: s.session_id } });
             if (recorded) throw new ConflictError(SESSION_PROGRESS_EXISTS);
+            sessionBlockId = session.block_id;
+          }
+          if (s.block_id) {
+            // 이 사용자·이 블록(Task)의 배정이어야 함 (다른 사용자·다른 Task면 존재를 드러내지 않고 404)
+            const block = await tx.scheduleBlock.findFirst({ where: { block_id: s.block_id, task_id: s.task_id, user_id: ownerId } });
+            if (!block) throw new NotFoundError(`배정(${s.block_id})을 찾을 수 없습니다`);
+            if (sessionBlockId !== null && sessionBlockId !== s.block_id) {
+              throw new ConflictError("세션의 배정과 다른 배정(block_id)이 왔습니다. 새로고침 후 다시 입력하세요");
+            }
           }
 
-          const after = recordProgress(before, { task_id: s.task_id, progress_percent: s.progress_percent, note: s.note });
-
-          const record = await tx.progressRecord.create({
-            data: {
-              record_id: newId("prg"),
-              request_id: s.request_id,
-              task_id: s.task_id,
-              session_id: s.session_id,
-              progress_percent: s.progress_percent,
-              remaining_before: new Prisma.Decimal(before.remaining_percent),
-              remaining_after: new Prisma.Decimal(after.remaining_percent),
-              note: s.note?.trim() || null,
-            },
+          const res = await applyProgressTx(tx, before, {
+            request_id: s.request_id,
+            session_id: s.session_id,
+            // 구현 가정(#88): 보낸 배정 → 세션의 배정 → 없음. 둘 다 없으면 어느 배정인지 추측하지 않음
+            block_id: s.block_id ?? sessionBlockId ?? null,
+            review_request_id: null,
+            progress_percent: s.progress_percent,
+            note: s.note,
           });
-          // 갱신 전 잔여율이 그대로일 때만 갱신 (낙관적 동시성 제어 — 잠금을 거치지 않는 경로 대비)
-          const { count } = await tx.task.updateMany({
-            where: { task_id: s.task_id, remaining_percent: new Prisma.Decimal(before.remaining_percent) },
-            // 메모가 있는 응답일 때만 resume_note를 씀. 메모 없는 응답이 트랜잭션 시작 때 읽은 옛 메모를 다시 써서
-            // 그사이 메모 수정 API(updateResumeNote)로 저장한 메모를 덮어쓰지 않게 함 (결정적 재현이 어려워 경합 테스트는 생략).
-            // 구현 가정: 메모가 있는 응답과 메모 수정이 동시에 오면 나중 커밋이 이김 (둘 다 사용자가 명시한 메모)
-            data: {
-              remaining_percent: new Prisma.Decimal(after.remaining_percent),
-              ...(s.note?.trim() ? { resume_note: after.resume_note } : {}),
-            },
-          });
-          if (count !== 1) throw new ConflictError("다른 수행률 응답이 먼저 적용됐습니다. 새로고침 후 다시 입력하세요");
-
-          const fresh = await tx.task.findUniqueOrThrow({ where: { task_id: s.task_id }, include: taskInclude });
-          return { task: toTask(fresh), record: toProgressRecord(record), duplicate: false };
+          return { ...res, duplicate: false };
         });
       } catch (e) {
         // 정상 경로에서는 잠금 안 확인이 먼저 걸러 냄. 남는 경우(다른 사용자가 같은 request_id를 동시에 쓰는 등)는 충돌로만 알림
         if (isUniqueViolation(e)) throw new ConflictError("같은 요청 ID나 세션의 수행률이 이미 기록됐습니다. 새로고침 후 다시 확인하세요");
         throw e;
       }
+    },
+
+    /**
+     * 하루 정리 (F07·§4.7, #88): 지난 배정마다 사용자가 명시적으로 응답한 이번 수행률(안 했으면 0%)을 한 번에 적용합니다.
+     * 소유자 잠금 안(exclusive)에서 쓰기 전에 모두 확인하고, 하나라도 걸리면 아무것도 적용하지 않음(같은 트랜잭션).
+     *  1) 같은 request_id(사용자별)가 이미 적용됐으면: 같은 내용이면 처음 기록 그대로(duplicate), 다르면 RequestIdReusedError
+     *  2) 배정이 이 사용자의 것이 아니거나 없으면 NotFoundError
+     *  3) 끝나지 않은 배정(end > now) → BLOCK_NOT_PAST, 실행 중 세션 → SESSION_ACTIVE, 이미 연결된 기록 → BLOCK_ALREADY_REVIEWED
+     *  4) 배정 시작 시각 순(같으면 split_index, 그다음 요청 순)으로 현재 잔여분에 recordProgress — 잔여 0이면 TASK_COMPLETED
+     * 각 기록은 block_id·review_request_id를 남기고 request_id는 `${request_id}#${block_id}`.
+     * 구현 가정: 그 배정에 수행률 없이 끝난(ENDED) 세션이 있으면 가장 늦게 끝난 것 하나에 기록을 연결 —
+     * 나중에 같은 세션으로 수행률을 다시 내면 "세션당 수행률 하나"(409)로 막혀 같은 실행이 두 번 반영되지 않음.
+     * 재계획은 하지 않음 — 서비스(submitDailyReview)가 같은 잠금 트랜잭션에서 한 번 함.
+     */
+    async submitReview(ownerId: string, input: ReviewInput, nowIso: string): Promise<ReviewResult> {
+      const inp = ReviewInput.parse(input);
+      const now = new Date(z.iso.datetime({ offset: true }).parse(nowIso));
+      const rid = inp.request_id;
+      const ids = inp.items.map((i) => i.block_id);
+
+      try {
+        return await exclusive(ownerId, async (tx): Promise<ReviewResult> => {
+          // 1) 재전송 판정 (트랜잭션 안에서는 P2002 뒤 다시 조회할 수 없으므로 삽입 전에 확인)
+          const prevRows = await tx.progressRecord.findMany({ where: { review_request_id: rid, task: courseWhere(ownerId) } });
+          if (prevRows.length > 0) {
+            // 배정은 기록의 block_id가 아니라 항목 request_id로 찾음 (배정이 지워져 SET NULL이 돼도 비교 가능)
+            const byBlock = new Map(prevRows.map((r) => [r.request_id.slice(rid.length + 1), r]));
+            const same =
+              byBlock.size === inp.items.length &&
+              inp.items.every((i) => {
+                const r = byBlock.get(i.block_id);
+                return r !== undefined && r.progress_percent === i.progress_percent && r.note === (i.note?.trim() || null);
+              });
+            if (!same) throw new RequestIdReusedError();
+            return {
+              request_id: rid,
+              duplicate: true,
+              items: inp.items.map((i) => {
+                const r = byBlock.get(i.block_id)!;
+                return { block_id: i.block_id, task_id: r.task_id, record: toProgressRecord(r) };
+              }),
+            };
+          }
+
+          // 2) 소유 확인
+          const blocks = await tx.scheduleBlock.findMany({
+            where: { block_id: { in: ids }, user_id: ownerId },
+            include: { sessions: { include: { progress: { select: { record_id: true } } } } },
+          });
+          const blockById = new Map(blocks.map((b) => [b.block_id, b]));
+          const missing = ids.filter((id) => !blockById.has(id));
+          if (missing.length > 0) throw new NotFoundError(`배정(${missing.join(", ")})을 찾을 수 없습니다`);
+
+          // 3) 배정 상태 확인 (요청 순)
+          for (const id of ids) {
+            const b = blockById.get(id)!;
+            if (b.end_at.getTime() > now.getTime()) throw new ReviewBlockError("BLOCK_NOT_PAST", id);
+            if (b.sessions.some((x) => x.status !== "ENDED")) throw new ReviewBlockError("SESSION_ACTIVE", id);
+          }
+          const reviewed = await tx.progressRecord.findFirst({ where: { block_id: { in: ids } }, select: { block_id: true } });
+          if (reviewed?.block_id) throw new ReviewBlockError("BLOCK_ALREADY_REVIEWED", reviewed.block_id);
+
+          // 4) 적용 — 구현 가정: 같은 Task의 여러 배정은 시작 시각 순 (곱셈이라 최종 잔여율은 같고, 기록 이력이 시간 순서를 따름)
+          const order = inp.items
+            .map((item, idx) => ({ item, idx, block: blockById.get(item.block_id)! }))
+            .sort((a, b) => a.block.start_at.getTime() - b.block.start_at.getTime() || a.block.split_index - b.block.split_index || a.idx - b.idx);
+          const records = new Map<string, ProgressRecord>();
+          for (const { item, block } of order) {
+            const before = toTask(await assertTaskOwned(tx, ownerId, block.task_id));
+            if (before.remaining_percent === 0) throw new ReviewBlockError("TASK_COMPLETED", block.block_id);
+            const endedSession = block.sessions
+              .filter((x) => x.status === "ENDED" && x.progress === null)
+              .sort((a, b) => (b.ended_at?.getTime() ?? 0) - (a.ended_at?.getTime() ?? 0))[0];
+            const { record } = await applyProgressTx(tx, before, {
+              request_id: reviewItemRequestId(rid, block.block_id),
+              session_id: endedSession?.session_id ?? null,
+              block_id: block.block_id,
+              review_request_id: rid,
+              progress_percent: item.progress_percent,
+              note: item.note,
+            });
+            records.set(block.block_id, record);
+          }
+          return {
+            request_id: rid,
+            duplicate: false,
+            items: inp.items.map((i) => {
+              const record = records.get(i.block_id)!;
+              return { block_id: i.block_id, task_id: record.task_id, record };
+            }),
+          };
+        });
+      } catch (e) {
+        // 잠금을 거치지 않은 경로와 겹쳐 유일 제약(request_id·session_id)에 걸린 경우
+        if (isUniqueViolation(e)) throw new ConflictError("같은 배정이나 세션의 수행률이 이미 기록됐습니다. 새로고침 후 다시 확인하세요");
+        throw e;
+      }
+    },
+
+    /** 하루 정리 판정용: 배정에 연결된 수행률 기록의 (block_id, 수행률). 소유자 범위, 조회만 */
+    async listReviewMarks(ownerId: string): Promise<ReviewMark[]> {
+      const rows = await c.progressRecord.findMany({
+        where: { block_id: { not: null }, task: courseWhere(ownerId) },
+        select: { block_id: true, progress_percent: true },
+      });
+      return rows.flatMap((r) => (r.block_id ? [{ block_id: r.block_id, progress_percent: r.progress_percent }] : []));
     },
 
     // ── 추가 블록 요청 기록 (F09, #82) — 모두 소유자 범위 (PK = owner_id + request_id) ──
@@ -924,7 +1093,8 @@ function buildRepository(db: Db, scope: Scope) {
     async listProgressRecords(ownerId: string, taskId?: string): Promise<ProgressRecord[]> {
       const rows = await c.progressRecord.findMany({
         where: { task: courseWhere(ownerId), ...(taskId ? { task_id: taskId } : {}) },
-        orderBy: { created_at: "asc" },
+        // 한 트랜잭션(하루 정리)의 기록은 created_at이 같으므로 잔여율 내림차순으로 적용 순서를 복원 (같은 Task의 잔여율은 늘지 않음)
+        orderBy: [{ created_at: "asc" }, { remaining_before: "desc" }, { remaining_after: "desc" }],
       });
       return rows.map(toProgressRecord);
     },

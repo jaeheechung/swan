@@ -1,5 +1,12 @@
 /** API 에러 → HTTP 응답 변환 (DB 불필요) */
-import { CourseNotDeletableError, ExtraRequestInProgressError, LockTimeoutError, RequestIdReusedError, SourceNotReplaceableError } from "@swan/db";
+import {
+  CourseNotDeletableError,
+  ExtraRequestInProgressError,
+  LockTimeoutError,
+  RequestIdReusedError,
+  ReviewBlockError,
+  SourceNotReplaceableError,
+} from "@swan/db";
 import { describe, expect, it } from "vitest";
 import { toErrorResponse } from "./http";
 import { ExtraRequestLimitError } from "./planning";
@@ -44,5 +51,13 @@ describe("toErrorResponse", () => {
     const limit = toErrorResponse(new ExtraRequestLimitError(11));
     expect(limit.status).toBe(422);
     expect(await limit.json()).toEqual({ error: { code: "EXTRA_LIMIT", message: expect.stringContaining("최대 10개"), issues: [{ count: 11, max: 10 }] } });
+  });
+
+  it("하루 정리 거부는 409이고 code(BLOCK_NOT_PAST·BLOCK_ALREADY_REVIEWED·TASK_COMPLETED·SESSION_ACTIVE)와 issues[block_id]를 돌려준다 (#88)", async () => {
+    for (const code of ["BLOCK_NOT_PAST", "BLOCK_ALREADY_REVIEWED", "TASK_COMPLETED", "SESSION_ACTIVE"] as const) {
+      const r = toErrorResponse(new ReviewBlockError(code, "blk_1"));
+      expect(r.status).toBe(409);
+      expect(await r.json()).toEqual({ error: { code, message: expect.stringContaining("blk_1"), issues: [{ block_id: "blk_1" }] } });
+    }
   });
 });
