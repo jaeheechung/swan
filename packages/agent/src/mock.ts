@@ -67,17 +67,25 @@ export function createMockAgent(opts: MockAgentOptions = {}): SwanAgent {
     return ctx.units.filter((u) => chapterIds.has(u.chapter_id)).sort((a, b) => a.display_order - b.display_order);
   };
 
+  const fixedSyllabus = (course: Course, ctx: PlanContext) => {
+    const chapters = FIXED_SYLLABUS.map((c) => ({ chapter_id: newId("chapter"), course_id: course.course_id, name: c.chapter }));
+    const start = unitsOfCourse(ctx, course.course_id).reduce((m, u) => Math.max(m, u.display_order), 0);
+    let order = start;
+    const units = FIXED_SYLLABUS.flatMap((c, i) =>
+      c.units.map((name) => ({ unit_id: newId("unit"), chapter_id: chapters[i]!.chapter_id, name, display_order: ++order })),
+    );
+    return { chapters, units };
+  };
+
   return {
     async parseSyllabus(course, kind, _text, ctx) {
-      const chapters = FIXED_SYLLABUS.map((c) => ({ chapter_id: newId("chapter"), course_id: course.course_id, name: c.chapter }));
-      const start = unitsOfCourse(ctx, course.course_id).reduce((m, u) => Math.max(m, u.display_order), 0);
-      let order = start;
-      const units = FIXED_SYLLABUS.flatMap((c, i) =>
-        c.units.map((name) => ({ unit_id: newId("unit"), chapter_id: chapters[i]!.chapter_id, name, display_order: ++order })),
-      );
       const warnings = ["[mock] 붙여넣은 텍스트를 해석하지 않고 고정 예시(금융공학)를 돌려줬습니다"];
       if (kind === "PSEUDO_SYLLABUS") warnings.push("가상 실라버스(짭라버스)에서 만든 학습범위입니다. 실제 강의계획서와 다를 수 있습니다");
-      return { chapters, units, warnings };
+      return { ...fixedSyllabus(course, ctx), warnings };
+    },
+
+    async readSyllabus(course, _input, ctx) {
+      return { ...fixedSyllabus(course, ctx), warnings: ["[mock] 올린 파일과 텍스트를 읽지 않고 고정 예시(금융공학)를 돌려줬습니다"] };
     },
 
     async parseProblemList(course, _text, ctx) {
