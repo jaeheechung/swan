@@ -383,3 +383,27 @@ input.range { width: 100%; margin: 8px 0 4px; }
   .dayend-text { position: static; max-width: none; }
   .mountain { margin-top: 24px; }
 }
+
+/* ── 실라버스 파일 올리기 (#169) ───────────────────── */
+.dropzone {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center;
+  min-height: 150px; padding: 22px; border: 1.8px dashed var(--ink-2); border-radius: 16px; cursor: pointer; color: var(--ink);
+}
+.dropzone:hover, .dropzone:focus-visible { background: rgba(74, 64, 56, 0.04); outline: none; }
+.dropzone.over { border-style: solid; border-width: 2px; background: var(--oat); }
+.file-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.file-list li { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto auto; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1.5px dotted var(--hair); }
+.file-list li.file-total { display: block; border-bottom: none; text-align: right; }
+.file-kind { font-size: 0.72rem; font-weight: 700; border: 1.4px solid var(--ink-2); border-radius: 6px; padding: 1px 6px; text-align: center; }
+.file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scope-input { width: 100%; }
+.scope-input.attn { border: 2px dashed var(--storm); }
+.paste-more { margin-top: 16px; }
+.paste-more summary { color: var(--ink-2); }
+.paste-more .paste-box { margin-top: 10px; min-height: 120px; }
+.reading { display: inline-flex; align-items: center; gap: 4px; font-size: 0.82rem; color: var(--ink-2); }
+.reading i { width: 7px; height: 7px; border-radius: 50%; background: var(--chestnut); display: inline-block; animation: reading 1s ease-in-out infinite; }
+.reading i:nth-child(2) { animation-delay: 0.15s; }
+.reading i:nth-child(3) { animation-delay: 0.3s; margin-right: 8px; }
+@keyframes reading { 0%, 100% { transform: translateY(0); opacity: 0.4; } 50% { transform: translateY(-4px); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .reading i { animation: none; } }

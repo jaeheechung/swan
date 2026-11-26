@@ -16,7 +16,10 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           <div className="shell">
             <SideNav />
             <main className="content">{children}</main>
-            <footer className="foot">SWAN · 데모 모드 — 가짜 AI 응답(mock)으로 동작 중</footer>
+            <footer className="foot">
+            {/* LLM_PROVIDER=gemini면 실제 서비스 AI, 아니면 데모(규칙 기반·고정 예시) (#165·#169) */}
+            {process.env.LLM_PROVIDER === "gemini" ? "SWAN · 서비스 AI(Gemini) 연결됨" : "SWAN · 데모 모드 — 서비스 AI 없이 규칙 기반·고정 예시로 동작 중"}
+          </footer>
           </div>
         </CourseColorProvider>
       </body>

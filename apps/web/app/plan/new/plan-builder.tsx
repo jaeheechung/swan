@@ -23,6 +23,7 @@ import {
 } from "@/lib/client/format";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../../stone";
+import SyllabusUpload, { isScopeWarning, type SyllabusLimits } from "./syllabus-upload";
 import { useCourseColor, useCourseColors } from "../../course-colors";
 
 const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
@@ -101,7 +102,7 @@ function windowsFromWeek(week: Week, lastExam: string | null): { start: string; 
   return out.slice(0, 500);
 }
 
-export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutputKind, string> }) {
+export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: Record<ExternalOutputKind, string>; syllabusLimits: SyllabusLimits; ai: "gemini" | "mock" }) {
   const { color: courseColor, refresh: refreshColors } = useCourseColors();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [courses, setCourses] = useState<Course[]>([]);
@@ -298,7 +299,7 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
       {step === 2 && (
         <div className="two-col">
           <section>
-            <span className="label">외부 AI에게 맡기기</span>
+            <span className="label">{kind === "SYLLABUS" ? "강의계획서 올리기" : "외부 AI에게 맡기기"}</span>
             <div className="course-tabs">
               {courses.map((c) => (
                 <button key={c.course_id} className={`course-tab${c.course_id === selected ? " on" : ""}`} onClick={() => setSelected(c.course_id)}>
@@ -313,22 +314,40 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
               ))}
               <span className="label" style={{ marginLeft: "auto" }}>실라버스가 없으면 짭라버스</span>
             </div>
-            <p className="step-line">① 이 프롬프트를 복사해, {KINDS.find((k) => k.kind === kind)!.hint}</p>
-            <div className="prompt-box">
-              <pre>{prompts[kind]}</pre>
-              <button className="sm copy" onClick={() => void navigator.clipboard?.writeText(prompts[kind]).then(() => setMessage({ type: "ok", text: "프롬프트를 복사했어요" }))}>복사</button>
-            </div>
-            <p className="step-line">② 받은 결과를 그대로 붙여 넣어 주세요</p>
-            <textarea className="paste-box" value={texts[kind] ?? ""} onChange={(e) => setTexts({ ...texts, [kind]: e.target.value })} placeholder="외부 AI 결과 텍스트" />
-            <div className="row" style={{ marginTop: 12, gap: 14 }}>
-              <button className="primary" disabled={busy || !selected || !(texts[kind] ?? "").trim()} onClick={submitSource}>해석하기</button>
-              <span className="label">서비스 AI가 읽고, 저장 전에 형식을 확인해요</span>
-            </div>
+            {kind === "SYLLABUS" ? (
+              // 실라버스: 강의계획서 파일을 서비스 AI가 직접 읽음 (#169) — 외부 AI 프롬프트는 이 탭에서 뺌
+              <SyllabusUpload<SourceResult>
+                key={selected}
+                courseId={selected}
+                limits={syllabusLimits}
+                ai={ai}
+                scopeHint={(results[selected] ?? []).some((r) => r.kind === "SYLLABUS" && r.warnings.some(isScopeWarning))}
+                onResult={(r) => {
+                  setResults((all) => ({ ...all, [selected]: [...(all[selected] ?? []).filter((x) => x.kind !== r.kind), r] }));
+                  setMessage({ type: "ok", text: "강의계획서를 읽어서 학습 범위에 연결했어요" });
+                }}
+                onError={(text) => setMessage({ type: "error", text })}
+              />
+            ) : (
+              <>
+                <p className="step-line">① 이 프롬프트를 복사해, {KINDS.find((k) => k.kind === kind)!.hint}</p>
+                <div className="prompt-box">
+                  <pre>{prompts[kind]}</pre>
+                  <button className="sm copy" onClick={() => void navigator.clipboard?.writeText(prompts[kind]).then(() => setMessage({ type: "ok", text: "프롬프트를 복사했어요" }))}>복사</button>
+                </div>
+                <p className="step-line">② 받은 결과를 그대로 붙여 넣어 주세요</p>
+                <textarea className="paste-box" value={texts[kind] ?? ""} onChange={(e) => setTexts({ ...texts, [kind]: e.target.value })} placeholder="외부 AI 결과 텍스트" />
+                <div className="row" style={{ marginTop: 12, gap: 14 }}>
+                  <button className="primary" disabled={busy || !selected || !(texts[kind] ?? "").trim()} onClick={submitSource}>해석하기</button>
+                  <span className="label">서비스 AI가 읽고, 저장 전에 형식을 확인해요</span>
+                </div>
+              </>
+            )}
           </section>
 
           <section>
             <span className="label">해석 결과</span>
-            {(results[selected] ?? []).length === 0 && <p className="muted" style={{ marginTop: 14 }}>아직 해석한 결과가 없어요. 왼쪽에서 결과를 붙여 넣고 해석하세요.</p>}
+            {(results[selected] ?? []).length === 0 && <p className="muted" style={{ marginTop: 14 }}>아직 해석한 결과가 없어요. 왼쪽에서 자료를 넣고 해석하세요.</p>}
             {(results[selected] ?? []).map((r) => (
               <div key={r.kind} className="result">
                 {r.chapters?.map((ch, i) => (
@@ -359,7 +378,7 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
         </div>
       )}
 
-      {step === 3 && <PlanResult schedule={schedule} courses={courses} busy={busy} onCreate={createPlan} />}
+      {step === 3 && <PlanResult schedule={schedule} courses={courses} busy={busy} ai={ai} onCreate={createPlan} />}
     </div>
   );
 }
@@ -414,7 +433,7 @@ function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void 
 }
 
 /* 계획 확인 (시안 03): 날마다 놓인 돌 */
-function PlanResult({ schedule, courses, busy, onCreate }: { schedule: ScheduleView | null; courses: Course[]; busy: boolean; onCreate: () => void }) {
+function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: ScheduleView | null; courses: Course[]; busy: boolean; ai: "gemini" | "mock"; onCreate: () => void }) {
   const courseColor = useCourseColor();
   if (!schedule) return <p className="muted">불러오는 중…</p>;
   if (schedule.blocks.length === 0)
@@ -422,7 +441,7 @@ function PlanResult({ schedule, courses, busy, onCreate }: { schedule: ScheduleV
       <div className="empty">
         <strong>돌을 만들 준비가 됐어요</strong>
         <p>학습 범위가 있고 아직 계획이 없는 과목으로 블록을 만들고, 한 주 시간표의 빈 시간에 놓아요.</p>
-        <p className="small">지금은 가짜 AI의 고정 예시로 만들어요.</p>
+        {ai === "mock" && <p className="small">지금은 서비스 AI 대신 규칙 기반 예시로 만들어요.</p>}
         <button className="primary lg" disabled={busy || courses.length === 0} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
       </div>
     );
