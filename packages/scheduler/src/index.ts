@@ -5,7 +5,7 @@ import { subtractBusyWindows, type TimeWindow } from "./availability-intervals";
 import { examDayPeriods } from "./exam-day";
 import { reserveReviewRounds } from "./first-review";
 import { nextReview, preservesCoverage } from "./interleaving";
-import { reviewAnchor, singleUnit } from "./review-target";
+import { missingFirstReviewIds, reviewAnchor, singleUnit } from "./review-target";
 import { spaceReviews } from "./review-spacing";
 import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
 export type { AvailabilityWindow, WeeklyAvailability } from "./dated-availability";
@@ -29,6 +29,7 @@ export interface ScheduleInput extends AvailabilityChanges {
   examEndByCourseId?: Readonly<Record<string, string>>;
   tasks: Task[];
   units?: StudyUnit[];
+  /** 첫 학습부터 1차 복습까지 받은 중단원별 체크. 1차 완료 후에도 2차에서 사용한다. */
   reviewNeededUnitIds?: string[];
   /** task_id → 잔여 예상시간(분). 예상시간 보정(F08)은 별도 모듈 */
   estimatedMinutes: Record<string, number>;
@@ -70,7 +71,14 @@ export function schedule(input: ScheduleInput): ScheduleResult {
     if (last?.end === span.start) last.end = span.end;
     else windows.push(span);
   }
-  const prepared = { ...input, windows: windows.map(w => ({
+  const blocked = missingFirstReviewIds(input.tasks, input.completedTaskEnds);
+  const locked = input.inProgressTasks ?? [];
+  for (const t of input.tasks) {
+    if (t.activity === "REVIEW" && t.round_no === 2 && t.remaining_percent > 0 &&
+        locked.some(p => p.remaining_percent > 0 && p.course_id === t.course_id && p.activity === "REVIEW" &&
+          p.round_no === 1 && singleUnit(p) === singleUnit(t))) blocked.add(t.task_id);
+  }
+  const prepared = { ...input, tasks: input.tasks.filter(t => !blocked.has(t.task_id)), windows: windows.map(w => ({
     start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString(),
   })) };
   const base = resolveCoreConflicts(prepared, (promote, defer) => {
@@ -79,11 +87,14 @@ export function schedule(input: ScheduleInput): ScheduleResult {
     const rotated = allocateInOrder(prepared, undefined, promote, defer, true);
     return preservesCoverage(prepared.tasks, normal.blocks, rotated.blocks) ? rotated : normal;
   });
-  const finish = (plan: SchedulePlan) => reserveReviewRounds(
-    prepared,
-    order => order ? allocateInOrder(prepared, order) : plan,
-    ordinary => spaceReviews(prepared, ordinary, single => allocateInOrder(single)),
-  );
+  const finish = (plan: SchedulePlan) => {
+    const result = reserveReviewRounds(
+      prepared,
+      order => order ? allocateInOrder(prepared, order) : plan,
+      ordinary => spaceReviews(prepared, ordinary, single => allocateInOrder(single)),
+    );
+    return { ...result, unplaced: [...result.unplaced, ...[...blocked].map(task_id => ({ task_id, reason: "PREREQUISITE" as const }))] };
+  };
   if (!base.conflict) return finish(base);
   const [left, right] = base.conflict.options.map(finish) as [SchedulePlan, SchedulePlan];
   const [a, b] = base.conflict.taskIds;
