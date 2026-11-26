@@ -2,9 +2,9 @@
  * 계획·재계획·수행률 서비스 테스트 — 테스트용 DB(TEST_DATABASE_URL), mock 에이전트(검증 래퍼 포함).
  * 명세 §10.2 사례를 이름에 그대로 씁니다. 마이그레이션은 packages/db의 global setup이 적용합니다.
  */
-import { createMockAgent, withValidation } from "@swan/agent";
+import { createMockAgent, type SwanAgent, withValidation } from "@swan/agent";
 import type { Course } from "@swan/contracts";
-import { ConflictError, createPrismaClient, createRepository, NotFoundError, ResumeNoteUpdate } from "@swan/db";
+import { ConflictError, createPrismaClient, createRepository, NotFoundError, type Repository, ResumeNoteUpdate } from "@swan/db";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
   buildInitialPlan,
@@ -12,6 +12,7 @@ import {
   getScheduleView,
   getTaskDetail,
   replan,
+  saveAvailabilityAndReplan,
   submitExternalSource,
   submitProgressAndReplan,
   updateTaskNote,
@@ -217,6 +218,152 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       await submitProgressAndReplan(repo, OWNER, { request_id: "req-note-50", task_id: taskId, progress_percent: 50, note: "3번까지" }, at("09:51"));
       const r = await updateTaskNote(repo, OWNER, taskId, { note: null });
       expect(r.task).toMatchObject({ remaining_percent: 50, resume_note: null });
+    });
+  });
+
+  describe("동시 요청 직렬화 (#84)", () => {
+    type Slot = { task_id: string; start: string; end: string };
+    const slotsOf = (blocks: Slot[]) => blocks.map((b) => `${b.task_id}|${b.start}|${b.end}`).sort();
+    const expectNoOverlap = (blocks: Slot[]) => {
+      const sorted = [...blocks].sort((a, b) => a.start.localeCompare(b.start));
+      for (let i = 1; i < sorted.length; i++) expect(new Date(sorted[i]!.start) >= new Date(sorted[i - 1]!.end)).toBe(true);
+    };
+
+    /** 잠금 안 저장소의 replaceSchedule을 처음 한 번만 실패시키는 저장소 (재계획 실패 주입) */
+    const failingReplanOnce = (base: Repository): Repository => {
+      let failed = false;
+      return {
+        ...base,
+        runExclusive: (ownerId, fn, opts) =>
+          base.runExclusive(
+            ownerId,
+            (r) =>
+              fn({
+                ...r,
+                replaceSchedule: async (...args) => {
+                  if (!failed) {
+                    failed = true;
+                    throw new Error("재계획 실패 주입");
+                  }
+                  return r.replaceSchedule(...args);
+                },
+              }),
+            opts,
+          ),
+      };
+    };
+
+    /** n번의 buildInitialTasks 호출이 모두 도착할 때까지 붙잡아 두는 에이전트 → 모든 요청이 잠금 밖 사전 확인을 통과한 뒤 저장 단계에서 경합 */
+    const barrierAgent = (n: number) => {
+      let arrived = 0;
+      let open!: () => void;
+      const allArrived = new Promise<void>((resolve) => (open = resolve));
+      const taskCounts: number[] = [];
+      const wrapped: SwanAgent = {
+        ...agent,
+        async buildInitialTasks(ctx) {
+          if (++arrived === n) open();
+          await allArrived;
+          const out = await agent.buildInitialTasks(ctx);
+          taskCounts.push(out.tasks.length);
+          return out;
+        },
+      };
+      return { agent: wrapped, taskCounts };
+    };
+
+    const addSecondCourse = async () => {
+      const c2 = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18", priority_level: "NORMAL" });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c2.course_id, kind: "SYLLABUS", text: "Ch.1 벡터공간 ..." });
+      return c2;
+    };
+    const tasksOfCourse = async (courseId: string) => (await repo.loadPlanData(OWNER)).tasks.filter((t) => t.course_id === courseId);
+
+    it("동시 재계획 3회 → 모두 성공, 배정 한 벌·겹침 없음, 보류 후보 충돌(500) 없음 (#68)", async () => {
+      // 가용시간을 줄여 보류 후보가 여럿 생기게 함 (수정 전에는 hold_candidate_pkey P2002가 재현되던 조건)
+      await repo.replaceAvailability(OWNER, [{ start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z" }]);
+      const results = await Promise.allSettled([replan(repo, OWNER, at("08:00")), replan(repo, OWNER, at("08:00")), replan(repo, OWNER, at("08:00"))]);
+      expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+
+      const blocks = await repo.listScheduleBlocks(OWNER);
+      const holds = await repo.listHoldCandidates(OWNER);
+      expect(holds.length).toBeGreaterThan(0);
+      expect(new Set(holds.map((h) => h.task_id)).size).toBe(holds.length);
+      expectNoOverlap(blocks);
+
+      // 이어서 순차로 한 번 더 한 결과와 같음 (배정 한 벌)
+      const sequential = await replan(repo, OWNER, at("08:00"));
+      expect(slotsOf(blocks)).toEqual(slotsOf(sequential.blocks));
+      expect(blocks).toHaveLength(sequential.blocks.length);
+    });
+
+    it("수행률 기록과 가용시간 변경이 동시에 와도 둘 다 반영된 배정 한 벌 (#68)", async () => {
+      const taskId = initial.blocks[0]!.task_id;
+      const windows = [{ start: "2026-12-02T09:00:00Z", end: "2026-12-02T12:00:00Z" }];
+      await Promise.all([
+        submitProgressAndReplan(repo, OWNER, { request_id: "req-race-0001", task_id: taskId, progress_percent: 100 }, at("08:00")),
+        saveAvailabilityAndReplan(repo, OWNER, windows, at("08:00")),
+      ]);
+      const blocks = await repo.listScheduleBlocks(OWNER);
+      expect(blocks.length).toBeGreaterThan(0);
+      expect(blocks.filter((b) => b.task_id === taskId)).toHaveLength(0);
+      expectNoOverlap(blocks);
+      for (const b of blocks) {
+        expect(new Date(b.start) >= new Date(windows[0]!.start)).toBe(true);
+        expect(new Date(b.end) <= new Date(windows[0]!.end)).toBe(true);
+      }
+      expect(slotsOf(blocks)).toEqual(slotsOf((await replan(repo, OWNER, at("08:00"))).blocks));
+    });
+
+    it("최초 계획 요청이 동시에 2번 오면 블록은 한 벌, 두 번째는 ConflictError (#71)", async () => {
+      const c2 = await addSecondCourse();
+      const barrier = barrierAgent(2);
+      const results = await Promise.allSettled([
+        buildInitialPlan(repo, barrier.agent, OWNER, [c2.course_id], at("00:00")),
+        buildInitialPlan(repo, barrier.agent, OWNER, [c2.course_id], at("00:00")),
+      ]);
+      // LLM(에이전트)은 잠금 밖이라 두 요청 모두 호출됨, 저장은 한 번만
+      expect(barrier.taskCounts).toHaveLength(2);
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]!.reason).toBeInstanceOf(ConflictError);
+      expect(await tasksOfCourse(c2.course_id)).toHaveLength(barrier.taskCounts[0]!);
+    });
+
+    it("최초 계획 저장 후 재계획이 실패하면 블록도 저장되지 않아 다시 요청할 수 있다 (#71)", async () => {
+      const c2 = await addSecondCourse();
+      await expect(buildInitialPlan(failingReplanOnce(repo), agent, OWNER, [c2.course_id], at("00:00"))).rejects.toThrow("재계획 실패 주입");
+      expect(await tasksOfCourse(c2.course_id)).toHaveLength(0);
+
+      const v = await buildInitialPlan(repo, agent, OWNER, [c2.course_id], at("00:00"));
+      expect((await tasksOfCourse(c2.course_id)).length).toBeGreaterThan(0);
+      expect(v.blocks.some((b) => b.task.course_id === c2.course_id)).toBe(true);
+    });
+
+    it("수행률 저장 후 재계획만 실패해도 같은 request_id 재전송이 재계획까지 한다 (#74)", async () => {
+      const taskId = initial.blocks[0]!.task_id;
+      const sub = { request_id: "req-74-retry", task_id: taskId, progress_percent: 100 };
+      await expect(submitProgressAndReplan(failingReplanOnce(repo), OWNER, sub, at("08:00"))).rejects.toThrow("재계획 실패 주입");
+      // 수행률은 확정됐지만 배정은 옛 그대로 (완료한 블록이 앞으로 배정에 남아 있음)
+      expect((await repo.loadPlanData(OWNER)).tasks.find((t) => t.task_id === taskId)?.remaining_percent).toBe(0);
+      expect(await repo.listProgressRecords(OWNER, taskId)).toHaveLength(1);
+      expect((await repo.listScheduleBlocks(OWNER)).filter((b) => b.task_id === taskId).length).toBeGreaterThan(0);
+
+      const again = await submitProgressAndReplan(repo, OWNER, sub, at("08:01"));
+      expect(again.duplicate).toBe(true);
+      expect(blocksOf(again.schedule, taskId)).toHaveLength(0);
+      expect((await repo.listScheduleBlocks(OWNER)).filter((b) => b.task_id === taskId)).toHaveLength(0);
+      expect(await repo.listProgressRecords(OWNER, taskId)).toHaveLength(1);
+    });
+
+    it("가용시간 저장 후 재계획이 실패하면 가용시간도 바뀌지 않는다", async () => {
+      const before = await repo.listAvailability(OWNER);
+      await expect(
+        saveAvailabilityAndReplan(failingReplanOnce(repo), OWNER, [{ start: "2026-12-03T09:00:00Z", end: "2026-12-03T10:00:00Z" }], at("08:00")),
+      ).rejects.toThrow("재계획 실패 주입");
+      expect(await repo.listAvailability(OWNER)).toEqual(before);
+      expect(before).toHaveLength(2);
     });
   });
 });

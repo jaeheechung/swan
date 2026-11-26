@@ -115,11 +115,12 @@ packages/db (백엔드) — Prisma 스키마·마이그레이션·저장소 계�
 | mock 예상시간 | 학습 60분, 문항당 20분, 복습 30분 | `agent/src/mock.ts` |
 | 잔여 예상시간 (F08) | 초기 예상시간 × 잔여율 (선형 비례, 올림, 최소 1분) | `web/lib/shared/plan-math.ts` |
 | 스케줄러 | 정렬: 시험일 → 중요도(HIGH>NORMAL>LOW) → CORE 먼저 → 차수 → 학습·인출·복습, 시험일 0시(UTC) 전까지만 배정, 10% 여유는 블록마다 예상시간 × 1.1(올림)이며 재계획 때도 붙음, 예상시간 없으면 60분 | `scheduler/src/index.ts` |
-| 재계획 | 끝난 배정은 기록으로 남기고 앞으로의 배정만 교체, 일찍 끝낸 배정은 종료 시각을 줄여 남김, 실행 중 세션의 배정은 보호, 동시 재계획은 병합하지 않음 | `db/src/repository.ts`, `web/lib/server/planning.ts` |
-| 최초 계획 | 과목당 한 번 (이미 블록이 있는 과목은 제외, 학습범위 없는 과목은 거부) | `web/lib/server/planning.ts` |
-| 타이머 | 이벤트 시각은 서버 시각, 60분 확인은 안내만 하고 추가시간도 실제 학습시간에 포함, 새로고침 시 진행 중 세션만 이어받음 | `web/app/api/sessions`, `web/app/api/tasks/[taskId]/sessions`, `db/src/timer.ts`, `web/app/run/[taskId]` |
-| 수행 응답 | 클라이언트가 만든 `request_id`로 1회 적용, 같은 ID에 다른 내용이면 409, 세션당 수행률 하나 | `db/src/repository.ts` |
+| 재계획 | 끝난 배정은 기록으로 남기고 앞으로의 배정만 교체, 일찍 끝낸 배정은 종료 시각을 줄여 남김, 실행 중 세션의 배정은 보호, 같은 사용자의 쓰기·재계획은 병합하지 않고 직렬화(advisory 잠금, 대기 5초 초과 409) | `db/src/repository.ts`, `web/lib/server/planning.ts` |
+| 최초 계획 | 과목당 한 번 (이미 블록이 있는 과목은 제외, 학습범위 없는 과목은 거부). LLM 호출은 잠금 밖, 저장 직전 잠금 안에서 다시 확인(그사이 계획이 생겼으면 409), 저장과 재계획은 한 트랜잭션(재계획 실패 시 블록도 저장 안 됨, 다시 요청하면 LLM 재호출) | `web/lib/server/planning.ts` |
+| 타이머 | 이벤트 시각은 서버 시각, 60분 확인은 안내만 하고 추가시간도 실제 학습시간에 포함, 새로고침 시 진행 중 세션만 이어받음, Task당 진행 중(RUNNING·PAUSED) 세션 하나(DB 부분 유일 인덱스), 마이그레이션 시 기존 중복은 가장 늦게 시작한 것만 남기고 마지막 이벤트 시각에 END 이벤트를 덧붙여 종료(실제시간 0) | `db/prisma/migrations/20261124000000_execution_session_one_active`, `web/app/api/sessions`, `web/app/api/tasks/[taskId]/sessions`, `db/src/timer.ts`, `web/app/run/[taskId]` |
+| 수행 응답 | 클라이언트가 만든 `request_id`로 1회 적용, 같은 ID에 다른 내용이면 409, 세션당 수행률 하나, 수행률 확정과 재계획은 별도 트랜잭션이고 같은 ID 재전송(duplicate)도 재계획 | `db/src/repository.ts`, `web/lib/server/planning.ts` |
 | 메모 수정 | `PATCH /api/tasks/:taskId/note` → `{ task }`, `note` 필수(빈 본문은 400)·2,000자·빈 값/공백은 null·다른 키 거부, 수행률 기록·재계획 없음, 실행 중 세션·완료 블록도 수정 가능. 메모 없는 수행률 제출은 `resume_note`를 다시 쓰지 않고, 메모가 있는 제출과 메모 수정이 동시에 오면 나중 커밋이 이김 | `web/app/api/tasks/[taskId]/note`, `db/src/types.ts`, `db/src/repository.ts` |
+| 동시성 (#84) | 같은 사용자의 쓰기는 트랜잭션 수준 advisory 잠금 `(0x5357414E, hashtext(ownerId))`으로 직렬화, 잠금 대기 5초(초과 시 409)·트랜잭션 15초·연결 대기 5초, 격리 수준 READ COMMITTED 유지. 재계획 입력을 바꾸는 쓰기 메서드(계획 추가·가용시간·배정·타이머·수행률·초기화)는 단독 호출 때도 스스로 잠금, 메모 수정·과목 등록·원문 저장·조회는 잠금 없음. 가용시간 변경은 저장과 재계획을 한 트랜잭션으로 | `db/src/lock.ts`, `db/src/repository.ts`, `web/lib/server/planning.ts` |
 | 입력 상한 | 붙여넣기 100,000자, 가용시간 한 번에 500구간 | `api/courses/[courseId]/sources`, `api/availability` |
 | 에이전트 운영 | 출력 검증 실패 시 재시도·호출 상한 없음 | `agent/src/validated.ts` |
 | 배포 | 인스턴스당 DB 연결 풀 기본 5 (`DATABASE_POOL_MAX`) | `db/src/client.ts` |
