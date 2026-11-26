@@ -82,6 +82,32 @@ export type HoldReason = z.infer<typeof HoldReason>;
 export const HoldCandidate = z.object({ task_id: Id, reason: HoldReason, computed_at: IsoDateTime });
 export type HoldCandidate = z.infer<typeof HoldCandidate>;
 
+// ───────────────────────── 핵심 충돌 선택 (F11·F09, #101) ─────────────────────────
+
+/** 스케줄러가 계산한 실행 가능한 배정안 하나 (배정 + 보류). 저장 전 배정이라 block_id 없음 */
+export const ConflictPlan = z.object({
+  blocks: z.array(z.object({ task_id: Id, start: IsoDateTime, end: IsoDateTime, split_index: z.number().int().min(0) })),
+  holds: z.array(z.object({ task_id: Id, reason: HoldReason })),
+});
+export type ConflictPlan = z.infer<typeof ConflictPlan>;
+
+/**
+ * 구현 가정(#101): 마지막 재계획의 핵심 충돌. task_ids·options는 스케줄러 순서 그대로 — [0] 기본안(지금 배정된 쪽 유지),
+ * [1] 교환안. chosen_task_id는 저장된 선택을 적용했을 때 남긴 과업(아직 고르지 않았으면 null).
+ */
+export const CoreConflictRecord = z.object({
+  conflict_id: Id,
+  task_ids: z.tuple([Id, Id]),
+  options: z.tuple([ConflictPlan, ConflictPlan]),
+  chosen_task_id: Id.nullable(),
+  computed_at: IsoDateTime,
+});
+export type CoreConflictRecord = z.infer<typeof CoreConflictRecord>;
+
+/** 사용자가 고른 해결안: 두 과업 쌍(순서 무관)에서 남길 과업 */
+export const CoreConflictChoice = z.object({ task_ids: z.tuple([Id, Id]), kept_task_id: Id, chosen_at: IsoDateTime });
+export type CoreConflictChoice = z.infer<typeof CoreConflictChoice>;
+
 export const SessionStatus = z.enum(["RUNNING", "PAUSED", "ENDED"]);
 export type SessionStatus = z.infer<typeof SessionStatus>;
 export const TimerEventType = z.enum(["START", "PAUSE", "RESUME", "END"]);

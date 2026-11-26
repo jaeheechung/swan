@@ -17,7 +17,7 @@ import {
   SourceNotReplaceableError,
 } from "@swan/db";
 import { z } from "zod";
-import { ExtraRequestLimitError } from "./planning";
+import { CoreConflictStaleError, ExtraRequestLimitError, NotInConflictError } from "./planning";
 
 export class BadRequestError extends Error {}
 
@@ -52,6 +52,9 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof ExtraRequestInProgressError || e instanceof RequestIdReusedError) return fail(409, e.code, e.message);
   // 하루 정리(#88): 어느 배정 때문에 전체가 거부됐는지 issues로 알림
   if (e instanceof ReviewBlockError) return fail(409, e.code, e.message, [{ block_id: e.blockId }]);
+  // 핵심 충돌 선택(#101): 화면의 충돌이 지난 것(다시 조회) / 충돌한 두 과업이 아닌 과업을 고름
+  if (e instanceof CoreConflictStaleError) return fail(409, e.code, e.message);
+  if (e instanceof NotInConflictError) return fail(400, e.code, e.message);
   if (e instanceof ConflictError) return fail(409, "CONFLICT", e.message);
   if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
   if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);

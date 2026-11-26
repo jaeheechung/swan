@@ -9,7 +9,7 @@ import {
 } from "@swan/db";
 import { describe, expect, it } from "vitest";
 import { toErrorResponse } from "./http";
-import { ExtraRequestLimitError } from "./planning";
+import { CoreConflictStaleError, ExtraRequestLimitError, NotInConflictError } from "./planning";
 
 const body = async (r: Response) => ((await r.json()) as { error: { code: string; message: string } }).error;
 const counts = { sessions: 0, progress_records: 0, tasks: 0 };
@@ -59,5 +59,14 @@ describe("toErrorResponse", () => {
       expect(r.status).toBe(409);
       expect(await r.json()).toEqual({ error: { code, message: expect.stringContaining("blk_1"), issues: [{ block_id: "blk_1" }] } });
     }
+  });
+
+  it("핵심 충돌 선택: 지난 충돌은 409 CONFLICT_STALE, 두 과업이 아닌 과업은 400 NOT_IN_CONFLICT (#101)", async () => {
+    const stale = toErrorResponse(new CoreConflictStaleError());
+    expect(stale.status).toBe(409);
+    expect((await body(stale)).code).toBe("CONFLICT_STALE");
+    const notIn = toErrorResponse(new NotInConflictError("task_x"));
+    expect(notIn.status).toBe(400);
+    expect(await body(notIn)).toEqual({ code: "NOT_IN_CONFLICT", message: expect.stringContaining("task_x") });
   });
 });

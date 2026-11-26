@@ -47,6 +47,8 @@ import {
   taskInclude,
   toAvailabilityWindow,
   toCalendarBusyInterval,
+  toCoreConflict,
+  toCoreConflictChoice,
   toChapter,
   toCourse,
   toExecutionSession,
@@ -66,6 +68,9 @@ import { computeActiveSeconds, nextStatus } from "./timer";
 import {
   type AvailabilityWindow,
   type CalendarBusyInterval,
+  type ConflictPlan,
+  CoreConflictRecord,
+  type CoreConflictChoice,
   CourseUpdate,
   type ExecutionSession,
   ExternalSourceKind,
@@ -137,6 +142,15 @@ const WindowInput = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type WindowInput = z.input<typeof WindowInput>;
+
+/**
+ * 두 과업 쌍을 순서와 무관하게 다루기 위한 정렬 (core_conflict_choice의 task_a_id < task_b_id).
+ * JS 문자열 비교(UTF-16 코드 단위) — ID는 ASCII라 DB CHECK의 COLLATE "C"(바이트 순)와 같은 순서.
+ */
+function sortedPair([x, y]: readonly [string, string]): [string, string] {
+  return x < y ? [x, y] : [y, x];
+}
+const pairKey = (ids: readonly string[]) => sortedPair([ids[0]!, ids[1]!]).join("\u0000");
 
 /** 요일·시작 순 (같은 입력이면 같은 순서) */
 async function listWeekly(db: Pick<Db, "weeklyAvailabilitySlot">, ownerId: string): Promise<WeeklyAvailabilitySlot[]> {
@@ -457,6 +471,8 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.scheduleBlock.deleteMany({ where: { user_id: userId } });
         await tx.availabilityWindow.deleteMany({ where: { user_id: userId } });
         await tx.calendarBusyInterval.deleteMany({ where: { user_id: userId } });
+        await tx.coreConflict.deleteMany({ where: { owner_id: userId } });
+        await tx.coreConflictChoice.deleteMany({ where: { owner_id: userId } });
         await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
@@ -695,6 +711,63 @@ function buildRepository(db: Db, scope: Scope) {
     async listAvailability(ownerId: string): Promise<AvailabilityWindow[]> {
       const rows = await c.availabilityWindow.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
       return rows.map(toAvailabilityWindow);
+    },
+
+    // ── 핵심 충돌 선택 (#101, 구현 가정) ──
+    async getCoreConflict(ownerId: string): Promise<CoreConflictRecord | null> {
+      const row = await c.coreConflict.findUnique({ where: { owner_id: ownerId } });
+      return row ? toCoreConflict(row) : null;
+    },
+
+    /**
+     * 마지막 재계획의 핵심 충돌로 교체 (null이면 지움). 재계획(replanLocked)이 replaceSchedule과 같은 잠금 트랜잭션에서 부름.
+     * 직전 충돌과 같은 두 과업(순서 무관)이면 conflict_id를 유지 — 화면이 들고 있는 ID로 고른 요청이 재계획 뒤에도 유효.
+     */
+    async replaceCoreConflict(
+      ownerId: string,
+      conflict: { task_ids: [string, string]; options: [ConflictPlan, ConflictPlan]; chosen_task_id: string | null; computed_at: string } | null,
+    ): Promise<CoreConflictRecord | null> {
+      return exclusive(ownerId, async (tx) => {
+        const prev = await tx.coreConflict.findUnique({ where: { owner_id: ownerId } });
+        if (!conflict) {
+          if (prev) await tx.coreConflict.delete({ where: { owner_id: ownerId } });
+          return null;
+        }
+        const parsed = CoreConflictRecord.omit({ conflict_id: true }).parse(conflict);
+        const samePair = prev !== null && pairKey(prev.task_ids) === pairKey(parsed.task_ids);
+        const data = {
+          conflict_id: samePair ? prev.conflict_id : newId("conflict"),
+          task_ids: parsed.task_ids,
+          options: parsed.options,
+          chosen_task_id: parsed.chosen_task_id,
+          computed_at: new Date(parsed.computed_at),
+        };
+        const row = await tx.coreConflict.upsert({ where: { owner_id: ownerId }, create: { owner_id: ownerId, ...data }, update: data });
+        return toCoreConflict(row);
+      });
+    },
+
+    /** 그 두 과업 쌍(순서 무관)에 저장된 선택 */
+    async getCoreConflictChoice(ownerId: string, taskIds: [string, string]): Promise<CoreConflictChoice | null> {
+      const [a, b] = sortedPair(taskIds);
+      const row = await c.coreConflictChoice.findUnique({ where: { owner_id_task_a_id_task_b_id: { owner_id: ownerId, task_a_id: a, task_b_id: b } } });
+      return row ? toCoreConflictChoice(row) : null;
+    },
+
+    /** 선택 저장 (같은 쌍이면 덮어씀 — 마음을 바꿔 다른 안을 고를 수 있음). 남길 과업은 쌍 중 하나여야 함 */
+    async saveCoreConflictChoice(ownerId: string, taskIds: [string, string], keptTaskId: string, at: string): Promise<CoreConflictChoice> {
+      const [a, b] = sortedPair(taskIds);
+      if (a === b || (keptTaskId !== a && keptTaskId !== b)) throw new ConflictError("남길 과업은 충돌한 두 과업 중 하나여야 합니다");
+      const chosen_at = new Date(z.iso.datetime({ offset: true }).parse(at));
+      return exclusive(ownerId, async (tx) => {
+        const key = { owner_id: ownerId, task_a_id: a, task_b_id: b };
+        const row = await tx.coreConflictChoice.upsert({
+          where: { owner_id_task_a_id_task_b_id: key },
+          create: { ...key, kept_task_id: keptTaskId, chosen_at },
+          update: { kept_task_id: keptTaskId, chosen_at },
+        });
+        return toCoreConflictChoice(row);
+      });
     },
 
     // ── 캘린더 바쁜 시간 (#93, 구현 가정: 가용시간과 따로 저장) ──

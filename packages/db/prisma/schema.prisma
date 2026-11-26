@@ -53,6 +53,8 @@ model AppUser {
   calendar_busy  CalendarBusyInterval[]
   weekly_slots   WeeklyAvailabilitySlot[]
   blocks         ScheduleBlock[]
+  core_conflict  CoreConflict?
+  core_choices   CoreConflictChoice[]
   extra_requests ExtraRequest[]
 
   @@map("app_user")
@@ -276,6 +278,39 @@ model CalendarBusyInterval {
 
   @@index([user_id, start_at])
   @@map("calendar_busy_interval")
+}
+
+/// 구현 가정(#101): 마지막 재계획의 핵심 충돌(F11) — 사용자당 하나 (스케줄러가 하나만 돌려줌), 재계획마다 교체.
+/// task_ids·options는 스케줄러 결과 순서 그대로 [기본안(지금 배정된 쪽 유지), 교환안]. options는 화면 미리보기용 JSON
+/// ({blocks, holds} 두 개). 같은 두 과업의 충돌이 이어지면 conflict_id를 유지해 같은 선택 요청을 다시 보내도 됨
+model CoreConflict {
+  owner_id       String   @id
+  conflict_id    String   @unique
+  task_ids       String[]
+  options        Json
+  /// 저장된 선택(core_conflict_choice)을 적용했으면 남긴 과업, 아직 고르지 않았으면 null
+  chosen_task_id String?
+  computed_at    DateTime @db.Timestamptz(3)
+
+  owner AppUser @relation(fields: [owner_id], references: [user_id], onDelete: Cascade)
+
+  @@map("core_conflict")
+}
+
+/// 구현 가정(#101): 사용자가 고른 핵심 충돌 해결안 — 두 과업 쌍(정렬한 task_a_id < task_b_id)마다 남길 과업 하나.
+/// 이후 재계획에서 같은 쌍이 다시 최종 동률이면 이 선택대로 배정·보류. Task FK는 두지 않음(과업이 있는 과목은 지울 수 없고,
+/// 데모 초기화가 함께 지움)
+model CoreConflictChoice {
+  owner_id     String
+  task_a_id    String
+  task_b_id    String
+  kept_task_id String
+  chosen_at    DateTime @db.Timestamptz(3)
+
+  owner AppUser @relation(fields: [owner_id], references: [user_id], onDelete: Cascade)
+
+  @@id([owner_id, task_a_id, task_b_id])
+  @@map("core_conflict_choice")
 }
 
 /// 구현 가정: 요일별 공부 가능 시간 패턴 (#92, 설계 정리 D1). 공통 스키마 아님.
