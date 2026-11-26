@@ -1,6 +1,16 @@
 import { Course, type Task } from "@swan/contracts";
 import { describe, expect, it } from "vitest";
-import { AgentInputError, AgentOutputError, createMockAgent, createSwanAgent, type PlanContext, type SwanAgent, withValidation } from "./index";
+import {
+  AgentInputError,
+  AgentOutputError,
+  createMockAgent,
+  createSwanAgent,
+  DEFAULT_STUDY_INTENSITY,
+  type PlanContext,
+  type StudyIntensity,
+  type SwanAgent,
+  withValidation,
+} from "./index";
 
 const fe = Course.parse({ course_id: "c-fe", name: "금융공학", exam_date: "2026-12-10", priority_level: "HIGH" });
 const la = Course.parse({ course_id: "c-la", name: "선형대수", exam_date: "2026-12-12" });
@@ -142,5 +152,40 @@ describe("출력 검증 (zod + validatePlanData) — 실패하면 에러", () =>
     });
     const err = await agent.buildInitialTasks(ctx).catch((e) => e);
     expect((err as AgentOutputError).issues.map((i) => i.code)).toEqual(expect.arrayContaining(["META_MISMATCH", "NOT_FRESH"]));
+  });
+});
+
+describe("학습 강도 전달 (F04, #113)", () => {
+  /** 구현체가 받은 options를 기록하는 에이전트 (검증 래퍼 안쪽) */
+  const recording = () => {
+    const inner = createMockAgent();
+    const seen: unknown[] = [];
+    const agent = withValidation({
+      ...inner,
+      async buildInitialTasks(c, options) {
+        seen.push(options);
+        return inner.buildInitialTasks(c, options);
+      },
+    });
+    return { agent, seen };
+  };
+
+  it("명시한 강도는 구현체에 그대로, 생략하면 기본값(STANDARD)으로 채워 넘긴다", async () => {
+    const ctx = await fullContext();
+    const { agent, seen } = recording();
+    await agent.buildInitialTasks(ctx, { intensity: "REINFORCED" });
+    await agent.buildInitialTasks(ctx, { intensity: "FOCUSED" });
+    await agent.buildInitialTasks(ctx);
+    expect(seen).toEqual([{ intensity: "REINFORCED" }, { intensity: "FOCUSED" }, { intensity: DEFAULT_STUDY_INTENSITY }]);
+    expect(DEFAULT_STUDY_INTENSITY).toBe("STANDARD");
+  });
+
+  it("허용하지 않은 강도는 구현체를 부르지 않고 AgentInputError", async () => {
+    const ctx = await fullContext();
+    const { agent, seen } = recording();
+    const err = await agent.buildInitialTasks(ctx, { intensity: "MAX" as StudyIntensity }).catch((e) => e);
+    expect(err).toBeInstanceOf(AgentInputError);
+    expect((err as Error).message).toContain("FOCUSED, STANDARD, REINFORCED");
+    expect(seen).toEqual([]);
   });
 });

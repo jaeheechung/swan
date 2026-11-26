@@ -12,7 +12,7 @@
  *   구현 가정: 같은 사용자의 동시 요청은 병합하지 않고 직렬화 (§11 "중복 호출 병합" 미정) — 재계획은 코드라
  *   결정적이어서 순서대로 다시 해도 결과가 같음.
  */
-import { AgentInputError, AgentOutputError, type PlanContext, type SwanAgent } from "@swan/agent";
+import { AgentInputError, AgentOutputError, DEFAULT_STUDY_INTENSITY, type PlanContext, type StudyIntensity, type SwanAgent } from "@swan/agent";
 import type { Chapter, Course, PlanData, ProblemSet, QuestionItem, StudyUnit, Task } from "@swan/contracts";
 import {
   assertSourceReplaceable,
@@ -315,6 +315,10 @@ export async function submitExternalSource(
  * ③ 잠금 안에서 최신 계획을 다시 읽어 대상 과목이 그사이 사라졌거나(404) 계획이 생겼으면(409) 저장하지 않고,
  * 아니면 저장과 재계획을 한 트랜잭션으로 → 동시에 두 번 와도 블록은 한 벌, 재계획이 실패하면 블록도 저장되지 않음.
  * 구현 가정: request_id가 없어 재전송을 구분할 수 없으므로 실패 후 다시 요청하면 LLM을 다시 부름.
+ *
+ * 학습 강도(#113): options.intensity를 대상 과목 전체의 에이전트 입력으로 그대로 넘김, 생략하면 DEFAULT_STUDY_INTENSITY.
+ * 구현 가정(#109 결정 전): 요청 한 번에 하나, 저장하지 않음(재계획·추가 요청에는 쓰지 않음). 과목 중요도와 별개.
+ * 허용하지 않은 값은 라우트의 zod 검증(400 VALIDATION)과 에이전트 래퍼(400 AGENT_INPUT)가 막음.
  */
 export async function buildInitialPlan(
   repo: Repository,
@@ -322,6 +326,7 @@ export async function buildInitialPlan(
   ownerId: string,
   courseIds: string[] | undefined,
   now: Date = new Date(),
+  options: { intensity?: StudyIntensity } = {},
 ): Promise<ScheduleView> {
   const plan = await repo.loadPlanData(ownerId);
   const targets = pickInitialTargets(plan, courseIds);
@@ -337,7 +342,7 @@ export async function buildInitialPlan(
     throw new ConflictError(`학습범위가 없는 과목이 있습니다: ${noScope.map((c) => c.name).join(", ")}. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요`);
   }
 
-  const out = await agent.buildInitialTasks(ctx);
+  const out = await agent.buildInitialTasks(ctx, { intensity: options.intensity ?? DEFAULT_STUDY_INTENSITY });
 
   return repo.runExclusive(ownerId, async (r) => {
     // LLM을 기다리는 사이 같은 과목의 최초 계획이 먼저 저장됐을 수 있으므로 최신 상태로 다시 확인
