@@ -1,0 +1,201 @@
+/**
+ * Gemini 연결 (#5 결정: gemini-3.5-flash-lite, 구조화 출력) — #164
+ *
+ * - 외부 AI 텍스트 해석(F02·F03)을 Gemini로 한다. 응답은 JSON 스키마로 형식을 지정하고 zod로 다시 확인한다.
+ * - ID는 모델이 아니라 코드가 만든다. 결과는 바깥의 withValidation(zod + validatePlanData)을 한 번 더 통과한다.
+ * - 최초 과업(F04)은 규칙 기반 정책, 추가 요청(F09)은 아직 mock이다.
+ *
+ * 구현 가정(#164 운영 한도 결정 전): 요청당 타임아웃 30초, 429·5xx·네트워크 오류만 1번 다시 시도,
+ *   붙여넣은 텍스트는 최대 50,000자, 응답 최대 8,192토큰. 키와 원문은 기록하지 않는다.
+ * TODO(LLM 파트): 추가 요청(F09)과 최초 생성 전 자연어 요청(interpretRequest, #105) 연결.
+ */
+import { randomUUID } from "node:crypto";
+import type { Chapter, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
+import { z } from "zod";
+import { createRuleBasedAgent } from "./rule-based";
+import type { ParseProblemListResult, ParseSyllabusResult, PlanContext, SwanAgent } from "./types";
+import { AgentInputError, AgentOutputError } from "./validated";
+
+/** #5에서 정한 모델. `gemini-3.5-flash`는 다른 모델(3.6 Flash)로 넘어가므로 쓰지 않는다. */
+export const GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+export const GEMINI_LIMITS = Object.freeze({ timeoutMs: 30_000, retries: 1, maxInputChars: 50_000, maxOutputTokens: 8192 });
+
+export interface GeminiClientOptions {
+  apiKey: string;
+  model?: string;
+  /** 테스트에서 실제 API 대신 가짜 응답을 넣을 때 */
+  fetch?: typeof fetch;
+}
+
+type Step = AgentOutputError["step"];
+
+/** JSON 스키마로 응답 형식을 지정해 Gemini를 한 번 부르고, zod로 다시 확인한 값을 돌려준다. */
+export function createGeminiClient(opts: GeminiClientOptions) {
+  if (!opts.apiKey) throw new Error("GEMINI_API_KEY가 비어 있습니다. 저장소 루트 .env에 키를 넣으세요");
+  const model = opts.model || GEMINI_DEFAULT_MODEL;
+  const doFetch = opts.fetch ?? fetch;
+
+  async function call(body: unknown): Promise<unknown> {
+    for (let attempt = 0; ; attempt++) {
+      let res: Response;
+      try {
+        res = await doFetch(`${API_BASE}/${model}:generateContent`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-goog-api-key": opts.apiKey },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(GEMINI_LIMITS.timeoutMs),
+        });
+      } catch (e) {
+        if (attempt < GEMINI_LIMITS.retries) continue;
+        throw new Error(`Gemini 호출 실패(네트워크·시간 초과): ${(e as Error).message}`);
+      }
+      if (res.ok) return res.json();
+      if ((res.status === 429 || res.status >= 500) && attempt < GEMINI_LIMITS.retries) continue;
+      const detail = await res.json().then((d: { error?: { status?: string; message?: string } }) => d.error, () => undefined);
+      throw new Error(`Gemini 호출 실패(HTTP ${res.status}${detail?.status ? ` ${detail.status}` : ""}): ${(detail?.message ?? "").slice(0, 200)}`);
+    }
+  }
+
+  return {
+    model,
+    async generateJson<T>(step: Step, schema: z.ZodType<T>, system: string, user: string): Promise<T> {
+      const { $schema: _, ...jsonSchema } = z.toJSONSchema(schema) as Record<string, unknown>;
+      const data = (await call({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: "user", parts: [{ text: user }] }],
+        generationConfig: { responseMimeType: "application/json", responseJsonSchema: jsonSchema, maxOutputTokens: GEMINI_LIMITS.maxOutputTokens },
+      })) as { candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
+      const candidate = data.candidates?.[0];
+      const text = (candidate?.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
+      const fail = (message: string) => new AgentOutputError(step, [{ code: "SCHEMA", message }]);
+      if (!text) throw fail(`모델 응답이 비어 있습니다 (finishReason: ${candidate?.finishReason ?? "없음"})`);
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw fail(`모델 응답이 JSON이 아닙니다 (finishReason: ${candidate?.finishReason ?? "없음"})`);
+      }
+      const parsed = schema.safeParse(json);
+      if (!parsed.success) throw fail(`모델 응답 형식 오류: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(" / ")}`);
+      return parsed.data;
+    },
+  };
+}
+export type GeminiClient = ReturnType<typeof createGeminiClient>;
+
+// ── 모델이 채우는 형식 (ID 없음: ID는 코드가 만든다) ──
+const Name = z.string().trim().min(1);
+const SyllabusOutput = z.object({
+  chapters: z.array(z.object({ name: Name, units: z.array(z.object({ name: Name })) })),
+  warnings: z.array(z.string()),
+});
+const ProblemListOutput = z.object({
+  problem_sets: z.array(z.object({
+    label: Name,
+    question_range_raw: Name,
+    questions: z.array(z.object({ label: Name, unit_refs: z.array(z.string()) })),
+  })),
+  warnings: z.array(z.string()),
+});
+
+const SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 붙여넣은 외부 AI의 실라버스 정리 텍스트를 대단원(chapters)과 중단원(units) 목록으로 옮긴다.
+규칙:
+- 텍스트에 나온 순서를 지킨다. 텍스트에 없는 단원을 만들거나 내용을 추측하지 않는다.
+- 단원 이름은 원문의 제목만 쓴다. 번호(예: "1.1")는 있어도 되지만 "대단원"·"중단원" 같은 표시어는 빼고, 제목 뒤에 붙은 세부 주제 나열(콜론·괄호 뒤의 키워드 목록)과 출처(주차·교안 쪽수)도 쓰지 않는다.
+- 소단원은 따로 단원으로 만들지 않는다.
+- 시험범위가 표시되어 있으면 범위 안의 단원만 옮긴다.
+- 대단원 구분이 없으면 대단원 하나에 모든 중단원을 넣고 warnings에 알린다.
+- 빠졌거나 불명확한 부분은 warnings에 한국어 한 문장씩 적는다. 없으면 빈 배열.`;
+
+const PROBLEM_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 붙여넣은 외부 AI의 문제 목록 텍스트를 문제 자료(problem_sets)와 문항(questions)으로 옮긴다.
+규칙:
+- 텍스트에 있는 기존 문제만 옮긴다. 새 문제를 만들지 않는다.
+- label은 자료 이름(예: "2025년 기출"), question_range_raw는 원문의 문항 범위 표기(예: "3-5", "1,4,7")를 그대로 쓴다.
+- 문항 label은 원문의 문항 번호만 쓴다(예: "3", "5(a)"). "번"·"문제" 같은 말은 붙이지 않는다.
+- unit_refs에는 아래 "중단원 목록"의 참조(U1, U2 …)만 쓴다. 여러 단원에 걸친 종합 문항은 관련 단원을 모두 넣는다. 대단원 이름으로만 설명되어 있으면 그 대단원의 중단원을 모두 넣는다.
+- 어떤 단원과도 연결할 수 없는 문항만 빼고 warnings에 적는다.
+- 빠졌거나 불명확한 부분은 warnings에 한국어 한 문장씩 적는다. 없으면 빈 배열.`;
+
+function requireLength(text: string) {
+  if (text.length > GEMINI_LIMITS.maxInputChars) {
+    throw new AgentInputError(`붙여넣은 텍스트가 너무 깁니다(${text.length}자). ${GEMINI_LIMITS.maxInputChars}자 이하로 나눠 제출하세요`);
+  }
+}
+
+const unitsOfCourse = (ctx: PlanContext, courseId: string) => {
+  const chapterIds = new Set(ctx.chapters.filter((c) => c.course_id === courseId).map((c) => c.chapter_id));
+  return ctx.units.filter((u) => chapterIds.has(u.chapter_id)).sort((a, b) => a.display_order - b.display_order);
+};
+
+export interface GeminiAgentOptions {
+  client: GeminiClient;
+  newId?: (prefix: string) => string;
+}
+
+/** 해석(F02·F03)은 Gemini, 최초 과업(F04)은 규칙 기반 정책, 추가 요청(F09)은 아직 mock. */
+export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
+  const newId = opts.newId ?? ((prefix: string) => `${prefix}_${randomUUID()}`);
+  const base = createRuleBasedAgent({ newId });
+
+  return {
+    ...base,
+
+    async parseSyllabus(course, kind, text, ctx): Promise<ParseSyllabusResult> {
+      requireLength(text);
+      const out = await opts.client.generateJson("parseSyllabus", SyllabusOutput, SYLLABUS_SYSTEM, `과목: ${course.name}\n\n${text}`);
+      // 같은 과목의 기존 단원 뒤에 이어서 번호를 매긴다 (과목 안에서 순서가 겹치지 않게)
+      let order = unitsOfCourse(ctx, course.course_id).reduce((m, u) => Math.max(m, u.display_order), 0);
+      const chapters: Chapter[] = [];
+      const units: StudyUnit[] = [];
+      for (const c of out.chapters) {
+        if (!c.units.length) continue;
+        const chapter = { chapter_id: newId("chapter"), course_id: course.course_id, name: c.name };
+        chapters.push(chapter);
+        for (const u of c.units) units.push({ unit_id: newId("unit"), chapter_id: chapter.chapter_id, name: u.name, display_order: ++order });
+      }
+      const warnings = [...out.warnings];
+      if (out.chapters.some((c) => !c.units.length)) warnings.push("중단원이 없는 대단원은 학습범위에서 뺐습니다");
+      if (!units.length) warnings.push("텍스트에서 중단원을 찾지 못했습니다. 실라버스 정리 텍스트인지 확인하세요");
+      if (kind === "PSEUDO_SYLLABUS") warnings.push("가상 실라버스(짭라버스)에서 만든 학습범위입니다. 실제 강의계획서와 다를 수 있습니다");
+      return { chapters, units, warnings };
+    },
+
+    async parseProblemList(course, text, ctx): Promise<ParseProblemListResult> {
+      requireLength(text);
+      const units = unitsOfCourse(ctx, course.course_id);
+      if (!units.length) {
+        return { problemSets: [], questions: [], warnings: ["연결할 학습범위가 없습니다. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요"] };
+      }
+      const refs = new Map(units.map((u, i) => [`U${i + 1}`, u.unit_id]));
+      const unitList = units.map((u, i) => `U${i + 1}: ${u.name}`).join("\n");
+      const out = await opts.client.generateJson("parseProblemList", ProblemListOutput, PROBLEM_SYSTEM,
+        `과목: ${course.name}\n\n중단원 목록:\n${unitList}\n\n문제 목록 텍스트:\n${text}`);
+
+      const problemSets: ProblemSet[] = [];
+      const questions: QuestionItem[] = [];
+      const warnings = [...out.warnings];
+      for (const set of out.problem_sets) {
+        const problemSet = { problem_set_id: newId("ps"), course_id: course.course_id, label: set.label, question_range_raw: set.question_range_raw };
+        const kept: QuestionItem[] = [];
+        for (const q of set.questions) {
+          const unitIds = [...new Set(q.unit_refs.map((r) => refs.get(r.trim())).filter((id): id is string => !!id))];
+          if (!unitIds.length) {
+            warnings.push(`${set.label} ${q.label}번: 관련 중단원을 알 수 없어 넣지 않았습니다`);
+            continue;
+          }
+          // 모델이 "3번"처럼 붙여도 번호만 남긴다 (화면에서 "번"을 붙여 보여줌)
+          const label = q.label.replace(/\s*(번|문제)$/, "") || q.label;
+          kept.push({ question_id: newId("q"), problem_set_id: problemSet.problem_set_id, label, unit_ids: unitIds });
+        }
+        if (!kept.length) {
+          warnings.push(`${set.label}: 넣을 수 있는 문항이 없어 자료를 만들지 않았습니다`);
+          continue;
+        }
+        problemSets.push(problemSet);
+        questions.push(...kept);
+      }
+      return { problemSets, questions, warnings };
+    },
+  };
+}
