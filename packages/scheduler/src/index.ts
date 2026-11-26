@@ -10,7 +10,6 @@
  * TODO(스케줄러 파트):
  *   - 정책: 우선순위 가중치, 복습 간격(review_anchor_task_id 활용), 교차 배치, 보류 순서, 블록 사이 휴식
  *   - 여유시간 10%가 최초 계획뿐 아니라 재계획 때마다 붙음 (명세는 "최초 계획 여유시간 10%")
- *   - 시험일 마감을 UTC 0시로 계산 → 한국 시각으로는 시험 당일 오전 9시 전까지 배정될 수 있음
  *   - F11 핵심 충돌(기본 학습·첫 인출끼리) 후보 비교 결과는 아직 없음 (unplaced만 반환)
  *
  * 확정 운영값(§4.3): 계획 블록당 최대 60분, 최초 계획 10% 여유시간.
@@ -102,7 +101,9 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
       unplaced.push({ task_id: task.task_id, reason: "PREREQUISITE" });
       continue;
     }
-    const examEnd = new Date(`${courseById.get(task.course_id)?.exam_date ?? "9999-12-31"}T00:00:00Z`).getTime(); // 구현 가정: 시험 당일 0시 전까지만 배정 (시간대 정책 미정)
+    // 구현 가정: 이 과목의 마지막 배정은 한국 시각 시험일 0시까지 끝나야 한다.
+    const examDate = courseById.get(task.course_id)?.exam_date ?? "9999-12-31";
+    const examDeadline = Date.parse(`${examDate}T00:00:00+09:00`);
     // 구현 가정: 10% 여유는 가용시간을 따로 남기는 대신 블록마다 예상시간 × 1.1(올림)로 반영.
     // 구현 가정: 예상시간이 없는 블록은 60분(MAX_BLOCK_MINUTES)으로 봄
     let minutesLeft = Math.ceil((input.estimatedMinutes[task.task_id] ?? MAX_BLOCK_MINUTES) * (1 + SLACK_RATIO));
@@ -114,7 +115,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     while (minutesLeft > 0 && localWi < windows.length) {
       const w = windows[localWi]!;
       localCursor = Math.max(localCursor, w.start);
-      const free = Math.floor((Math.min(w.end, examEnd) - localCursor) / 60000);
+      const free = Math.floor((Math.min(w.end, examDeadline) - localCursor) / 60000);
       if (free <= 0) {
         localWi++;
         continue;
