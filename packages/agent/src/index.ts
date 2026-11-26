@@ -28,3 +28,5 @@ export function createSwanAgent(): SwanAgent {
 }
 
 export { EXTERNAL_PROMPTS } from "./external-prompts";
+
+export * from "./initial-task-policy";
