@@ -15,6 +15,8 @@
  *
  * 확정 운영값(§4.3): 계획 블록당 최대 60분, 최초 계획 10% 여유시간.
  */
+import { subtractBusyWindows } from "./availability-intervals";
+import { examDayPeriods } from "./exam-day";
 import type { Course, Task } from "@swan/contracts";
 
 export const MAX_BLOCK_MINUTES = 60;
@@ -38,6 +40,8 @@ export interface ScheduleBlock {
 export interface ScheduleInput {
   now: string;
   courses: Course[];
+  /** 과목별로 확인된 시험 종료 시각(시간대 포함 ISO 8601). */
+  examEndByCourseId?: Readonly<Record<string, string>>;
   tasks: Task[];
   /** task_id → 잔여 예상시간(분). 예상시간 보정(F08)은 별도 모듈 */
   estimatedMinutes: Record<string, number>;
@@ -79,12 +83,14 @@ export function schedule(input: ScheduleInput): ScheduleResult {
       );
     });
 
+  const exams = examDayPeriods(input.courses, input.examEndByCourseId);
+  const studyWindows = exams.size ? subtractBusyWindows(windows, [...exams.values()]) : windows;
   const learnedUnits = new Set(input.completedUnitIds);
   const scheduledLearnUnits = new Set<string>();
   const blocks: ScheduleBlock[] = [];
   const unplaced: ScheduleResult["unplaced"] = [];
   let wi = 0;
-  let cursor = windows[0]?.start ?? now;
+  let cursor = studyWindows[0]?.start ?? now;
 
   for (const task of pending) {
     const prereqOk = task.required_unit_ids.every((u) => learnedUnits.has(u) || scheduledLearnUnits.has(u));
@@ -101,8 +107,10 @@ export function schedule(input: ScheduleInput): ScheduleResult {
     let localWi = wi;
     let localCursor = cursor;
 
-    while (minutesLeft > 0 && localWi < windows.length) {
-      const w = windows[localWi]!;
+    const ownExam = exams.get(task.course_id);
+    while (minutesLeft > 0 && localWi < studyWindows.length) {
+      const w = studyWindows[localWi]!;
+      if (ownExam && w.start >= ownExam.end) break;
       localCursor = Math.max(localCursor, w.start);
       const free = Math.floor((Math.min(w.end, examEnd) - localCursor) / 60000);
       if (free <= 0) {
