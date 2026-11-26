@@ -25,14 +25,18 @@ import {
 } from "@/lib/client/format";
 import { groupStudyDays, nextScheduleChange } from "@/lib/client/study-days";
 import type { ScheduleView } from "@/lib/server/views";
-import { Stone } from "../stone";
+import { Stone, stoneBox } from "../stone";
 import DayEnd from "./day-end";
 import { useCourseColor } from "../course-colors";
 
 type Block = ScheduleView["blocks"][number];
 
-/** 블록 길이로 돌 크기를 정함 (최대 60분) */
-const stoneSize = (b: Block) => 26 + (Math.min(60, minutesBetween(b.start, b.end)) / 60) * 10;
+/** 오늘 목록 타임라인: 돌 높이를 배정 시간에 비례시킴 (20분 이하는 동그라미) */
+const LINE_SIZE = 30;
+const PX_PER_MIN = 2.1;
+const lineStretch = (mins: number) => Math.max(1, (mins * PX_PER_MIN) / (LINE_SIZE * 1.6));
+/** 블록 길이(분): 돌이 그만큼 길쭉해짐 */
+const blockMinutes = (b: Block) => minutesBetween(b.start, b.end);
 const needsReview = (b: Block) => b.review_status === "UNRECORDED" && b.task.remaining_percent > 0;
 const titleOf = (b: Block) => b.task.instruction_text ?? b.task.scope_labels.join(", ");
 
@@ -144,13 +148,20 @@ function TodayLine({ view, onFinish }: { view: ScheduleView; onFinish: () => voi
           const mins = minutesBetween(start, end);
           const next = list[i + 1];
           const gap = next ? minutesBetween(end, next.start) : 0;
+          const stretch = lineStretch(mins);
+          const box = stoneBox(LINE_SIZE, { stretch });
           return (
-            <li key={b.block_id} className={`line-item${isFocus ? " focus" : ""}${done ? " done" : ""}`}>
-              <span className="line-time num">{formatStudyTime(start, dayKey)}</span>
+            <li key={b.block_id} className={`line-item${isFocus ? " focus" : ""}${done ? " done" : ""}`} style={{ minHeight: box.height + 18 }}>
+              {/* 시작 시각은 돌 위 끝, 끝 시각은 돌 아래 끝에 맞춤 */}
+              <span className="line-time num" style={{ height: box.height }}>
+                <span style={{ top: box.top }}>{formatStudyTime(start, dayKey)}</span>
+                {mins > 20 && <span className="end" style={{ top: box.bottom }}>{formatStudyTime(end, dayKey)}</span>}
+              </span>
               <span className="line-stone">
                 <Stone
                   seed={b.block_id}
-                  size={stoneSize(b) * (isFocus ? 1.12 : 1)}
+                  size={LINE_SIZE}
+                  stretch={stretch}
                   fill={(100 - b.task.remaining_percent) / 100}
                   color={courseColor(b.task.course_id)}
                   focus={isFocus}
@@ -204,11 +215,12 @@ function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: 
   const nowMs = new Date(view.now).getTime();
   const byDay = groupStudyDays(view.blocks);
   // 시험일까지 보이도록 과목 시험일도 범위에 넣음
-  const keys = [...byDay.keys(), todayKey, ...courses.map((c) => c.exam_date).filter((d) => d >= kstDateKey(view.now))].sort();
-  const first = keys[0]!;
+  const keys = [...byDay.keys(), todayKey, ...courses.map((c) => c.exam_date).filter((d) => d >= todayKey)].sort();
+  // 구현 가정: 2주(14일)만 보여줌 — 지난 날은 3일까지, 나머지는 오늘부터 앞으로
+  const threeDaysAgo = new Date(Date.parse(`${todayKey}T00:00:00Z`) - 3 * 86_400_000).toISOString().slice(0, 10);
+  const first = keys[0]! > threeDaysAgo ? keys[0]! : threeDaysAgo;
   const last = keys.at(-1)!;
-  // 구현 가정: 화면에는 최대 21일까지만 기둥으로 보여줌
-  const span = Math.min(daysBetween(first, last), 20);
+  const span = Math.max(0, Math.min(daysBetween(first, last), 13));
   const days = Array.from({ length: span + 1 }, (_, i) => {
     const d = new Date(Date.parse(`${first}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10);
     return d;
@@ -262,6 +274,8 @@ function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: 
                       key={b.block_id}
                       seed={b.block_id}
                       size={20}
+                      minutes={blockMinutes(b)}
+                      lie
                       fill={(100 - b.task.remaining_percent) / 100}
                       color={courseColor(b.task.course_id)}
                       unrecorded={needsReview(b)}
@@ -361,7 +375,7 @@ function ReviewPanel({ blocks, todayKey, onDone }: { blocks: Block[]; todayKey: 
         const day = studyDayKey(b.start);
         return (
           <div key={b.block_id} className="review-item">
-            <Stone seed={b.block_id} size={30} fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} unrecorded />
+            <Stone seed={b.block_id} size={28} minutes={blockMinutes(b)} fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} unrecorded />
             <div className="review-body">
               <span className="label num">
                 {day === todayKey ? "오늘" : formatDayKey(day)} 학습일 · {formatStudyRange(b.start, b.end, day)} · {b.task.course_name} · {ACTIVITY_LABEL[b.task.activity]} {b.task.round_no}차

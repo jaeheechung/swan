@@ -87,6 +87,8 @@ export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: Sc
             y={cy}
             r={rr}
             seed={b.block_id}
+            minutes={(new Date(b.end).getTime() - new Date(b.start).getTime()) / 60_000}
+            lie
             fill={(100 - b.task.remaining_percent) / 100}
             color={courseColor(b.task.course_id)}
             memo={!!b.task.resume_note && drop}
@@ -139,7 +141,7 @@ export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: Sc
         {future.slice(0, 8).map((k, i) => {
           const b = byDay.get(k)!.starts[0]!;
           const x = futureXs[i]!;
-          return <StoneG key={k} x={x} y={base(x) - 7} r={6} seed={`fut-${k}`} fill={0} color={courseColor(b.task.course_id)} />;
+          return <StoneG key={k} x={x} y={base(x) - 7} r={6} seed={`fut-${k}`} minutes={(new Date(b.end).getTime() - new Date(b.start).getTime()) / 60_000} lie fill={0} color={courseColor(b.task.course_id)} />;
         })}
 
         {past.map((k, i) => {
@@ -154,7 +156,7 @@ export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: Sc
         })}
 
         <g>
-          {tower(today, TX, (b) => 10 + Math.min(4, (new Date(b.end).getTime() - new Date(b.start).getTime()) / 900_000), true)}
+          {tower(today, TX, () => 11, true)}
           <text x={TX} y={base(TX) + 26} textAnchor="middle" className="svg-label strong">오늘</text>
           {studied(todayKey) && [0, 1, 2].slice(0, Math.min(3, streak)).map((j) => <Sprout key={j} x={TX + 26 + j * 17} y={base(TX) + 1} k={1.2} />)}
         </g>

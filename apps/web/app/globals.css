@@ -15,17 +15,20 @@
   --storm: #808da0;
   --storm-ink: #5d6a7e;
   --radius: 16px;
-  --page: 1200px;
+  /* 화면을 넓게 씀: 창 너비에서 좌우 여백만 빼고 최대 1680px */
+  --page: min(1680px, calc(100vw - 112px));
 }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; }
+/* 글자·간격(rem)을 한 단계 키움 */
+html { font-size: 17px; }
 body {
   font-family: "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--ink);
   background: var(--bg);
   line-height: 1.55;
-  font-size: 15px;
+  font-size: 16px;
   -webkit-font-smoothing: antialiased;
 }
 a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--hair); text-underline-offset: 3px; }
@@ -40,7 +43,7 @@ p { margin: 6px 0; }
 /* ── 앱 셸: 위쪽 헤더 + 본문 ─────────────────────────── */
 .shell { min-height: 100vh; }
 .topbar {
-  max-width: calc(var(--page) + 144px); margin: 0 auto; padding: 36px 72px 0;
+  max-width: calc(var(--page) + 112px); margin: 0 auto; padding: 36px 56px 0;
   display: flex; align-items: flex-start; justify-content: space-between; gap: 24px;
 }
 .today { font-weight: 700; font-size: 1rem; color: var(--ink); text-decoration: none; display: inline-flex; gap: 14px; align-items: baseline; }
@@ -53,8 +56,8 @@ p { margin: 6px 0; }
 .nav-link { color: var(--muted); font-weight: 500; text-decoration: none; padding-bottom: 6px; border-bottom: 2px solid transparent; }
 .nav-link:hover { color: var(--ink); }
 .nav-link.active { color: var(--ink); font-weight: 700; border-bottom-color: var(--ink); }
-.foot { max-width: calc(var(--page) + 144px); margin: 0 auto; padding: 0 72px 32px; font-size: 0.75rem; color: var(--faint); }
-.content { max-width: calc(var(--page) + 144px); margin: 0 auto; padding: 48px 72px 96px; min-width: 0; }
+.foot { max-width: calc(var(--page) + 112px); margin: 0 auto; padding: 0 56px 32px; font-size: 0.75rem; color: var(--faint); }
+.content { max-width: calc(var(--page) + 112px); margin: 0 auto; padding: 48px 56px 96px; min-width: 0; }
 .page { max-width: var(--page); margin: 0 auto; }
 .page-head > * { min-width: 0; }
 .page-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 36px; }
@@ -190,13 +193,15 @@ button.ghost-line { border-style: dashed; }
 /* ── S02 오늘: 점선 길 위의 돌 (시안 04) ─────────────────── */
 .line-head { margin: 0 0 18px 186px; }
 .line-list { list-style: none; margin: 0; padding: 0; }
-.line-item { display: grid; grid-template-columns: 120px 60px minmax(0, 1fr); gap: 0 20px; position: relative; min-height: 70px; }
-.line-item::before { content: ""; position: absolute; left: calc(120px + 20px + 30px - 1px); top: 0; bottom: 0; border-left: 1.8px dashed var(--faint); }
+.line-item { display: grid; grid-template-columns: 120px 64px minmax(0, 1fr); gap: 0 22px; position: relative; min-height: 70px; }
+.line-item::before { content: ""; position: absolute; left: calc(120px + 22px + 32px - 1px); top: 0; bottom: 0; border-left: 1.8px dashed var(--faint); }
 .line-item:first-child::before { top: 26px; }
 .line-item:last-child::before { bottom: calc(100% - 26px); }
-.line-time { text-align: right; padding-top: 14px; font-size: 0.95rem; color: var(--ink-2); }
+.line-time { position: relative; font-size: 0.95rem; color: var(--ink-2); }
+.line-time > span { position: absolute; right: 0; transform: translateY(-50%); line-height: 1; }
+.line-time > span.end { color: var(--muted); font-size: 0.82rem; }
 .line-stone { display: grid; justify-items: center; align-content: start; position: relative; z-index: 1; }
-.line-body { padding: 10px 0 22px; }
+.line-body { padding: 6px 0 18px; }
 .line-title { font-size: 1.12rem; font-weight: 600; color: var(--ink); text-decoration: none; letter-spacing: -0.01em; }
 .line-title:hover { text-decoration: underline; text-decoration-color: var(--hair); }
 .line-item.focus .line-title { font-size: 1.55rem; font-weight: 800; letter-spacing: -0.02em; }
@@ -209,21 +214,21 @@ button.ghost-line { border-style: dashed; }
 .line-gap { font-size: 0.8rem; color: var(--faint); margin-top: 22px; }
 @media (max-width: 700px) {
   .line-head { margin-left: 0; }
-  .line-item { grid-template-columns: 48px 44px minmax(0, 1fr); gap: 0 10px; }
-  .line-item::before { left: calc(48px + 10px + 22px - 1px); }
+  .line-item { grid-template-columns: 48px 64px minmax(0, 1fr); gap: 0 10px; }
+  .line-item::before { left: calc(48px + 10px + 32px - 1px); }
 }
 
 /* ── S02 전체 기간 (시안 06) ─────────────────────────── */
-.period { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 0 64px; align-items: start; }
+.period { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 0 72px; align-items: start; }
 @media (max-width: 1000px) { .period { grid-template-columns: minmax(0, 1fr); gap: 40px; } }
-.columns { display: flex; align-items: flex-end; gap: 4px; min-height: 380px; margin: 28px 0 8px; overflow-x: auto; padding-top: 30px; }
+.columns { display: flex; align-items: flex-end; gap: 6px; min-height: 460px; margin: 28px 0 8px; overflow-x: auto; padding-top: 30px; }
 .columns.tall { min-height: 420px; }
-.col { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 2px; flex: 1 1 0; min-width: 38px; max-width: 72px; padding: 10px 0 0; border: 1.8px dashed transparent; border-radius: 30px; background: none; color: var(--ink); font-weight: 400; align-self: stretch; }
+.col { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 2px; flex: 1 1 0; min-width: 46px; max-width: 110px; padding: 10px 0 0; border: 1.8px dashed transparent; border-radius: 30px; background: none; color: var(--ink); font-weight: 400; align-self: stretch; }
 button.col:hover:not(:disabled) { background: none; border-color: var(--hair); }
 .col.sel { border-color: var(--ink-2); }
 .col-stones { display: flex; flex-direction: column-reverse; align-items: center; gap: 2px; margin-bottom: 10px; }
 .col-stones.stacked { gap: 0; }
-.col-stones.stacked .stone { margin-top: -10px; }
+.col-stones.stacked .stone { margin-top: -7px; }
 .col-date { font-size: 0.8rem; color: var(--ink-2); font-weight: 600; }
 .col-wd { font-size: 0.78rem; color: var(--muted); padding-bottom: 8px; }
 .col.today .col-date, .col.today .col-wd { color: var(--ink); font-weight: 800; }
@@ -287,7 +292,7 @@ input.range { width: 100%; margin: 8px 0 4px; }
 }
 
 /* ── 뽀모도로 돌 ──────────────────────────────────── */
-.pomo { position: relative; width: 340px; max-width: 100%; aspect-ratio: 1; margin: 0 auto 4px; }
+.pomo { position: relative; width: 400px; max-width: 100%; aspect-ratio: 1; margin: 0 auto 4px; }
 .pomo svg { width: 100%; height: 100%; overflow: visible; }
 .pomo-center { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 0 70px; }
 .ring-time { font-size: 3.4rem; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -0.04em; line-height: 1.05; margin: 4px 0; }
@@ -335,15 +340,16 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .add-form { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .add-form input:first-child { flex: 1 1 160px; }
 .week { display: grid; grid-template-columns: 30px repeat(7, minmax(0, 1fr)); gap: 0 6px; margin-top: 6px; user-select: none; touch-action: none; }
-.week-hours { position: relative; margin-top: 30px; height: 432px; }
-.week-hours span { position: absolute; right: 4px; transform: translateY(-50%); font-size: 0.72rem; color: var(--muted); }
+.week-hours { position: relative; margin-top: 30px; height: 624px; }
+.week-hours span { position: absolute; right: 6px; transform: translateY(-50%); font-size: 0.72rem; color: var(--faint); }
+.week-hours span.major { color: var(--ink-2); font-weight: 700; }
 .week-col { display: flex; flex-direction: column; align-items: stretch; }
 .week-day { text-align: center; font-weight: 700; font-size: 0.92rem; height: 30px; }
 .week-day.weekend { color: var(--muted); }
-.week-track { position: relative; height: 432px; display: grid; grid-template-rows: repeat(24, 1fr); }
+.week-track { position: relative; height: 624px; display: grid; grid-template-rows: repeat(48, 1fr); }
 .week-track::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; border-left: 1px solid var(--hair); }
-.week-guide { position: absolute; left: 0; right: 0; border-top: 1px dotted var(--hair); }
-.week-guide.major { border-top-color: var(--faint); }
+.week-guide { position: absolute; left: 0; right: 0; border-top: 1px dotted rgba(74, 64, 56, 0.16); }
+.week-guide.major { border-top: 1px solid var(--hair); }
 .week-run { position: absolute; left: calc(50% - 11px); width: 22px; border: 1.6px solid var(--ink); border-radius: 11px; pointer-events: none;
   background: repeating-linear-gradient(45deg, var(--chestnut) 0 1.2px, #fff 1.2px 4.5px); }
 .week-cell { position: relative; z-index: 1; border: none; border-radius: 4px; padding: 0; background: transparent; min-height: 0; }
