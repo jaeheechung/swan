@@ -11,7 +11,7 @@
 1. **공통 계약은 `packages/contracts/src/schemas.ts` 하나뿐이다** (회의에서 기획안대로 확정). Data 2·3·4·7번 필드를 임의로 추가·삭제·의미 변경하지 않는다. 바꿔야 하면 작업을 멈추고 사람에게 알린다. LLM 출력과 사용자 입력은 저장 전에 zod 스키마와 `validatePlanData`(참조·소속·중복)를 모두 통과시킨다.
 2. **U5 제외 필드**(`StudyUnit.priority_level`, `prior_studied`, `prior_studied_on`)를 복원하지 않는다.
 3. **수행률 처리(F07)는 코드다.** 잔여율 = 이전 잔여율 × (1 − 수행률/100), 수행률은 0~100 정수. `packages/contracts/src/progress.ts`의 `applyProgress`만 사용한다. LLM으로 수행 메모를 해석해 잔여율을 바꾸지 않는다.
-4. **LLM은 세 곳에서만 쓴다:** 외부 AI 아웃풋 텍스트 해석(F02·F03), 최초 블록 구성(F04), 추가 블록 요청(F09). 기존 블록 재배정·보류 후보·시간 배치는 `packages/scheduler`(코드).
+4. **LLM은 두 곳에서만 쓴다:** 학습 자료 해석(F02·F03 — 외부 AI 아웃풋 텍스트, 그리고 실제 실라버스 파일·텍스트의 직접 해석 [#166](https://github.com/jaeheechung/swan/issues/166)), 최초 블록 구성(F04). 사용자 추가 블록 요청(F09의 새 블록 생성)은 [결정 #172](https://github.com/jaeheechung/swan/issues/172)로 제거했다. 기존 블록 재배정·보류 후보·시간 배치는 `packages/scheduler`(코드).
 5. 최초 계획과 재계획 모두 일괄 여유시간과 블록별 10% 가산을 적용하지 않는다. 60분 과업은 60분으로 배정하고, 계획 블록은 최대 60분이다. 이미 지난 시간은 가용시간에서 제외한다. [결정 #89](https://github.com/jaeheechung/swan/issues/89)
 6. 타이머 종료 ≠ 100% 완료. 수행률 0% ≠ 완료. 보류 ≠ 삭제.
 7. **폐기된 와이어프레임 하이퍼링크 결과물은 참고하지 않는다.**
