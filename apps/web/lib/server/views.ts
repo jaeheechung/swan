@@ -5,7 +5,17 @@
  * 한 Task가 여러 배정으로 나뉘어도 Task는 한 번만 집계합니다 (§10.2 "하나의 과업이 여러 실행 블록으로 분할").
  */
 import { type Activity, cumulativeCompletion, isCompleted, type PlanData, type Task } from "@swan/contracts";
-import type { AvailabilityWindow, HoldCandidate, HoldReason, ReviewMark, ReviewStatus, ScheduleBlockRecord, TaskPlanMeta } from "@swan/db";
+import type {
+  AvailabilityWindow,
+  ConflictPlan,
+  CoreConflictRecord,
+  HoldCandidate,
+  HoldReason,
+  ReviewMark,
+  ReviewStatus,
+  ScheduleBlockRecord,
+  TaskPlanMeta,
+} from "@swan/db";
 
 export type { ReviewStatus } from "@swan/db";
 
@@ -74,6 +84,21 @@ export interface ScheduleViewInput {
   holds: HoldCandidate[];
   /** 배정에 연결된 수행률 기록 (repo.listReviewMarks) — 지난 배정의 review_status 판정용 */
   marks: ReviewMark[];
+  /** 마지막 재계획의 핵심 충돌 (repo.getCoreConflict, #101). 없으면 null */
+  conflict?: CoreConflictRecord | null;
+}
+
+/**
+ * F11 핵심 충돌 선택지 (#101). 과목 중요도 등 우선조건까지 같은 두 핵심 과업 중 하나만 남길 수 있을 때만 나옴 —
+ * 통상적인 보류(holds)와 구분. 두 안 모두 가용시간·마감·선행조건을 지키는 실행 가능한 배정안.
+ * chosen_task_id: 사용자가 고른 안이 지금 일정에 적용돼 있으면 남긴 과업, 아직 고르지 않았으면 null(기본안 = options[0] 적용 중).
+ * 고르기: POST /api/core-conflict/choice {conflict_id, keep_task_id}. 고른 뒤에도 다른 안으로 바꿀 수 있음.
+ */
+export interface CoreConflictView {
+  conflict_id: string;
+  task_ids: [string, string];
+  chosen_task_id: string | null;
+  options: (ConflictPlan & { keep_task_id: string; hold_task_id: string; task: TaskSummary | null; held_task: TaskSummary | null })[];
 }
 
 export interface ScheduleView {
@@ -85,6 +110,8 @@ export interface ScheduleView {
    */
   blocks: (ScheduleBlockRecord & { is_past: boolean; review_status: ReviewStatus | null; task: TaskSummary })[];
   holds: { task_id: string; reason: HoldReason; computed_at: string; task: TaskSummary }[];
+  /** 사용자의 선택이 필요한 핵심 충돌 (#101). 없으면 null */
+  core_conflict: CoreConflictView | null;
 }
 
 /**
@@ -117,7 +144,19 @@ export function buildScheduleView(input: ScheduleViewInput): ScheduleView {
     const task = summaries.get(h.task_id);
     return task ? [{ ...h, task }] : [];
   });
-  return { now: input.now, windows: input.availability, blocks, holds };
+  return { now: input.now, windows: input.availability, blocks, holds, core_conflict: coreConflictView(input.conflict ?? null, summaries) };
+}
+
+/** 저장된 충돌 → 화면 모델. 안마다 남기는 과업 = 그 안의 배정에 들어간 쪽 (스케줄러 순서상 options[i]는 task_ids[i]를 남김) */
+function coreConflictView(conflict: CoreConflictRecord | null, summaries: Map<string, TaskSummary>): CoreConflictView | null {
+  if (!conflict) return null;
+  const [a, b] = conflict.task_ids;
+  const options = conflict.options.map((o, i) => {
+    const keep = o.blocks.some((x) => x.task_id === a) ? a : o.blocks.some((x) => x.task_id === b) ? b : conflict.task_ids[i]!;
+    const hold = keep === a ? b : a;
+    return { ...o, keep_task_id: keep, hold_task_id: hold, task: summaries.get(keep) ?? null, held_task: summaries.get(hold) ?? null };
+  });
+  return { conflict_id: conflict.conflict_id, task_ids: conflict.task_ids, chosen_task_id: conflict.chosen_task_id, options };
 }
 
 export interface OverviewInput {

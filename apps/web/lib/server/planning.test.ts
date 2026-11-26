@@ -20,6 +20,8 @@ import {
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
   buildInitialPlan,
+  chooseCoreConflictOption,
+  CoreConflictStaleError,
   deleteCourse,
   EMPTY_RESULT_KEPT_WARNING,
   EXTRA_EMPTY_MESSAGE,
@@ -29,6 +31,7 @@ import {
   getScheduleView,
   getTaskDetail,
   loadReplanInput,
+  NotInConflictError,
   PROBLEM_LIST_REMOVED_WARNING,
   replan,
   requestExtraBlocks,
@@ -1451,6 +1454,137 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
 
       await repo.resetUserData(OWNER);
       expect(await repo.listCalendarBusy(OWNER)).toEqual([]);
+    });
+  });
+
+  describe("핵심 충돌 선택 (F11·F09, #101)", () => {
+    const CORE = "owner-core";
+    const NOW = new Date("2026-12-03T00:00:00.000Z");
+    const WINDOW = { start: "2026-12-03T10:00:00.000Z", end: "2026-12-03T10:30:00.000Z" }; // 30분 한 칸
+    /** 과목마다 첫 단원의 핵심 학습 하나(27분 → 여유 포함 30분)만 만드는 에이전트 (검증 래퍼 포함) */
+    const oneLearnAgent = () => {
+      const raw = createMockAgent();
+      return withValidation({
+        ...raw,
+        async buildInitialTasks(ctx, options) {
+          const out = await raw.buildInitialTasks(ctx, options);
+          const tasks = ctx.courses.map((c) => out.tasks.find((t) => t.course_id === c.course_id && t.activity === "LEARN")!);
+          const ids = new Set(tasks.map((t) => t.task_id));
+          return { tasks, meta: out.meta.filter((m) => ids.has(m.task_id)).map((m) => ({ ...m, estimated_minutes: 27 })) };
+        },
+      });
+    };
+    /** 중요도·시험일·회차·활동이 같은 두 과목의 핵심 학습이 30분 한 칸을 두고 경쟁하는 계획 */
+    const setupTie = async () => {
+      await repo.ensureUser(CORE, "충돌 테스트");
+      for (const name of ["선형대수", "확률론"]) {
+        const c = await repo.createCourse(CORE, { name, exam_date: "2026-12-12" });
+        await submitExternalSource(repo, agent, CORE, { course_id: c.course_id, kind: "SYLLABUS", text: `${name} 실라버스` });
+      }
+      await repo.replaceAvailability(CORE, [WINDOW]);
+      return buildInitialPlan(repo, oneLearnAgent(), CORE, undefined, NOW);
+    };
+    const slots = (blocks: { task_id: string; start: string; end: string }[]) => blocks.map((b) => [b.task_id, b.start, b.end]);
+    /** 조회 결과의 배정·보류 목록이 그 안과 같은지 */
+    const expectMatchesOption = (v: ScheduleView, option: NonNullable<ScheduleView["core_conflict"]>["options"][number]) => {
+      expect(slots(v.blocks)).toEqual(slots(option.blocks));
+      expect(v.holds.map((h) => [h.task_id, h.reason]).sort()).toEqual(option.holds.map((h) => [h.task_id, h.reason]).sort());
+      expect(v.blocks.map((b) => b.task_id)).toEqual([option.keep_task_id]);
+      expect(v.holds.map((h) => h.task_id)).toContain(option.hold_task_id);
+    };
+
+    it("최종 동률이면 두 안과 남길·보류할 과업을 보여 주고, 고르기 전에는 기본안(options[0])이 적용돼 있다", async () => {
+      const v = await setupTie();
+      const conflict = v.core_conflict!;
+      expect(conflict).not.toBeNull();
+      expect(conflict.chosen_task_id).toBeNull();
+      expect(new Set(conflict.task_ids).size).toBe(2);
+      expect(conflict.options.map((o) => o.keep_task_id)).toEqual(conflict.task_ids);
+      expect(conflict.options.map((o) => o.hold_task_id)).toEqual([...conflict.task_ids].reverse());
+      expect(conflict.options[0]!.task?.task_id).toBe(conflict.task_ids[0]);
+      expectMatchesOption(v, conflict.options[0]!);
+      // 조회(GET /api/schedule)에도 같은 충돌
+      expect((await getScheduleView(repo, CORE, NOW)).core_conflict).toEqual(conflict);
+    });
+
+    it("같은 두 후보에서 A안을 선택하면 조회 결과의 배정·보류 목록이 A안과 일치한다", async () => {
+      const conflict = (await setupTie()).core_conflict!;
+      const a = conflict.options[0]!;
+      const r = await chooseCoreConflictOption(repo, CORE, { conflict_id: conflict.conflict_id, keep_task_id: a.keep_task_id }, NOW);
+      expect(r).toMatchObject({ conflict_id: conflict.conflict_id, keep_task_id: a.keep_task_id, applied: true });
+      const v = await getScheduleView(repo, CORE, NOW);
+      expectMatchesOption(v, a);
+      expect(v.core_conflict).toMatchObject({ conflict_id: conflict.conflict_id, chosen_task_id: a.keep_task_id });
+    });
+
+    it("B안을 선택하면 B안이 반영되며, 보류된 원본 과업의 잔여율·메모가 유지된다 — 이후 재계획에도 선택 유지", async () => {
+      const first = (await setupTie()).core_conflict!;
+      const [incumbent, candidate] = first.task_ids;
+      // 기본안에 배정된 과업을 절반 하고 메모를 남김 (16분이 돼도 30분짜리 상대와 한 칸에 함께 들어가지 못함)
+      await submitProgressAndReplan(repo, CORE, { request_id: "req-core-half", task_id: incumbent, progress_percent: 50, note: "예제 3번부터" }, NOW);
+      await updateTaskNote(repo, CORE, incumbent, { note: "예제 3번부터 다시" });
+      const conflict = (await getScheduleView(repo, CORE, NOW)).core_conflict!;
+      expect(conflict.conflict_id).toBe(first.conflict_id); // 같은 두 과업의 충돌이면 ID 유지
+      const b = conflict.options.find((o) => o.keep_task_id === candidate)!;
+
+      const r = await chooseCoreConflictOption(repo, CORE, { conflict_id: conflict.conflict_id, keep_task_id: candidate }, NOW);
+      expect(r.applied).toBe(true);
+      expectMatchesOption(r.schedule, b);
+      expectMatchesOption(await getScheduleView(repo, CORE, NOW), b);
+      const held = (await repo.loadPlanData(CORE)).tasks.find((t) => t.task_id === incumbent)!;
+      expect(held).toMatchObject({ remaining_percent: 50, resume_note: "예제 3번부터 다시" });
+      expect(r.schedule.holds.find((h) => h.task_id === incumbent)).toMatchObject({ reason: "NO_CAPACITY", task: { remaining_percent: 50, resume_note: "예제 3번부터 다시" } });
+
+      // 다른 트리거로 다시 재계획해도 같은 충돌이면 고른 안 그대로
+      const again = await replan(repo, CORE, NOW);
+      expectMatchesOption(again, b);
+      expect(again.core_conflict?.chosen_task_id).toBe(candidate);
+    });
+
+    it("같은 선택 재전송은 그대로 성공하고, 고른 뒤 다른 안으로 바꿀 수 있다", async () => {
+      const conflict = (await setupTie()).core_conflict!;
+      const [a, b] = conflict.options;
+      const body = { conflict_id: conflict.conflict_id, keep_task_id: b!.keep_task_id };
+      await chooseCoreConflictOption(repo, CORE, body, NOW);
+      expect((await chooseCoreConflictOption(repo, CORE, body, NOW)).applied).toBe(true);
+      expectMatchesOption(await getScheduleView(repo, CORE, NOW), b!);
+
+      await chooseCoreConflictOption(repo, CORE, { conflict_id: conflict.conflict_id, keep_task_id: a!.keep_task_id }, NOW);
+      expectMatchesOption(await getScheduleView(repo, CORE, NOW), a!);
+    });
+
+    it("지난 충돌·없는 충돌을 고르면 409 CONFLICT_STALE, 두 과업이 아닌 과업은 400 NOT_IN_CONFLICT — 아무것도 바뀌지 않음", async () => {
+      const conflict = (await setupTie()).core_conflict!;
+      const before = slots((await getScheduleView(repo, CORE, NOW)).blocks);
+      await expect(chooseCoreConflictOption(repo, CORE, { conflict_id: "conflict_old", keep_task_id: conflict.task_ids[1] }, NOW)).rejects.toBeInstanceOf(
+        CoreConflictStaleError,
+      );
+      await expect(chooseCoreConflictOption(repo, CORE, { conflict_id: conflict.conflict_id, keep_task_id: "task_other" }, NOW)).rejects.toBeInstanceOf(
+        NotInConflictError,
+      );
+      expect(slots((await getScheduleView(repo, CORE, NOW)).blocks)).toEqual(before);
+
+      // 가용시간이 늘어 두 과업 모두 들어가면 충돌이 사라지고, 옛 ID로 고르면 409
+      const wide = await saveAvailabilityAndReplan(repo, CORE, [{ start: WINDOW.start, end: "2026-12-03T11:00:00.000Z" }], NOW);
+      expect(wide.schedule.core_conflict).toBeNull();
+      expect(new Set(wide.schedule.blocks.map((b) => b.task_id))).toEqual(new Set(conflict.task_ids));
+      await expect(chooseCoreConflictOption(repo, CORE, { conflict_id: conflict.conflict_id, keep_task_id: conflict.task_ids[1] }, NOW)).rejects.toBeInstanceOf(
+        CoreConflictStaleError,
+      );
+    });
+
+    it("재계획이 실패하면 선택도 저장되지 않고, 데모 초기화는 충돌·선택을 지운다", async () => {
+      const conflict = (await setupTie()).core_conflict!;
+      const body = { conflict_id: conflict.conflict_id, keep_task_id: conflict.task_ids[1] };
+      await expect(chooseCoreConflictOption(failingReplanOnce(repo), CORE, body, NOW)).rejects.toThrow("재계획 실패 주입");
+      expect(await repo.getCoreConflictChoice(CORE, conflict.task_ids)).toBeNull();
+      expect((await getScheduleView(repo, CORE, NOW)).core_conflict?.chosen_task_id).toBeNull();
+
+      await chooseCoreConflictOption(repo, CORE, body, NOW);
+      expect(await repo.getCoreConflictChoice(CORE, [...conflict.task_ids].reverse() as [string, string])).toMatchObject({ kept_task_id: conflict.task_ids[1] });
+      await repo.resetUserData(CORE);
+      expect(await repo.getCoreConflict(CORE)).toBeNull();
+      expect(await repo.getCoreConflictChoice(CORE, conflict.task_ids)).toBeNull();
     });
   });
 

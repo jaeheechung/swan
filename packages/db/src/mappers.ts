@@ -15,6 +15,8 @@ import type * as P from "./generated/prisma/client";
 import {
   AvailabilityWindow,
   CalendarBusyInterval,
+  CoreConflictChoice,
+  CoreConflictRecord,
   ExecutionSession,
   ExtraRequestRecord,
   HoldCandidate,
@@ -100,6 +102,18 @@ export const toTaskPlanMeta = (row: P.TaskPlanMeta): TaskPlanMeta =>
 
 export const toAvailabilityWindow = (row: P.AvailabilityWindow): AvailabilityWindow =>
   AvailabilityWindow.parse({ window_id: row.window_id, start: iso(row.start_at), end: iso(row.end_at) });
+
+export const toCoreConflict = (row: P.CoreConflict): CoreConflictRecord =>
+  CoreConflictRecord.parse({
+    conflict_id: row.conflict_id,
+    task_ids: row.task_ids,
+    options: row.options,
+    chosen_task_id: row.chosen_task_id,
+    computed_at: iso(row.computed_at),
+  });
+
+export const toCoreConflictChoice = (row: P.CoreConflictChoice): CoreConflictChoice =>
+  CoreConflictChoice.parse({ task_ids: [row.task_a_id, row.task_b_id], kept_task_id: row.kept_task_id, chosen_at: iso(row.chosen_at) });
 
 export const toCalendarBusyInterval = (row: P.CalendarBusyInterval): CalendarBusyInterval =>
   CalendarBusyInterval.parse({ busy_id: row.busy_id, start: iso(row.start_at), end: iso(row.end_at) });

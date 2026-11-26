@@ -19,6 +19,7 @@ import {
   type AvailabilityWindow,
   type CalendarBusyInterval,
   ConflictError,
+  type ConflictPlan,
   type CourseUpdate,
   type ExternalSourceKind,
   assertSameExtraRequest,
@@ -41,7 +42,7 @@ import {
   type TaskPlanMeta,
   type WindowInput,
 } from "@swan/db";
-import { type ScheduleInput, schedule } from "@swan/scheduler";
+import { type ScheduleInput, type SchedulePlan, type ScheduleResult, schedule } from "@swan/scheduler";
 import { completedUnitIds, remainingEstimate, subtractIntervals, unitCompletedAt } from "@/lib/shared/plan-math";
 import { expandWeeklyPattern, type PlanPeriod, resolvePlanPeriod, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
@@ -160,28 +161,108 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
   return { input, plan, meta, availability };
 }
 
-/** 이미 소유자 잠금을 잡은 흐름(runExclusive 안)에서 쓰는 재계획. 다른 쓰기와 같은 트랜잭션으로 묶을 때 사용 */
+/**
+ * 이미 소유자 잠금을 잡은 흐름(runExclusive 안)에서 쓰는 재계획. 다른 쓰기와 같은 트랜잭션으로 묶을 때 사용.
+ * 핵심 충돌(#101): 스케줄러가 두 안을 돌려주면 그 쌍에 저장된 선택대로 한 안을 저장하고(없으면 기본안 options[0]),
+ * 충돌 자체도 같은 트랜잭션에서 저장해 화면이 고를 수 있게 함 (applyCoreChoice).
+ */
 export async function replanLocked(r: LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
   const { input, plan, meta, availability } = await loadReplanInput(r, ownerId, now);
-  const result = schedule(input);
+  const { chosen, conflict } = await applyCoreChoice(r, ownerId, schedule(input), input.now);
 
-  const saved = await r.replaceSchedule(ownerId, { now: input.now, blocks: result.blocks, holds: result.unplaced });
+  const saved = await r.replaceSchedule(ownerId, { now: input.now, blocks: chosen.blocks, holds: chosen.unplaced });
+  const savedConflict = await r.replaceCoreConflict(ownerId, conflict);
   // 같은 트랜잭션이라 방금 쓴 수행률 기록(하루 정리 등)도 보임. 지워진 앞으로의 배정에 붙었던 연결은 SET NULL로 빠짐
   const marks = await r.listReviewMarks(ownerId);
-  return buildScheduleView({ now: input.now, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks });
+  return buildScheduleView({ now: input.now, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks, conflict: savedConflict });
+}
+
+/**
+ * 스케줄러 결과에서 저장할 배정안을 고름 (#101, 코드 — LLM 아님).
+ * - 충돌이 없으면 결과 그대로, 저장할 충돌 없음(null → 이전 충돌 지움)
+ * - 충돌이 있으면 그 두 과업 쌍(순서 무관)에 저장된 선택을 찾아 남길 과업이 배정된 안을 씀. 선택이 없거나 어느 안에도
+ *   없으면 기본안(options[0] = 결과 그대로)과 chosen_task_id null
+ * 구현 가정: 선택은 그 쌍이 다시 최종 동률일 때만 적용 — 상황이 바뀌어 스케줄러가 한쪽을 자동으로 정하면 따르지 않음(§9 우선조건이 먼저).
+ */
+async function applyCoreChoice(r: LockedRepository, ownerId: string, result: ScheduleResult, computedAt: string) {
+  if (!result.conflict) return { chosen: result as SchedulePlan, conflict: null };
+  const { taskIds, options } = result.conflict;
+  const choice = await r.getCoreConflictChoice(ownerId, taskIds);
+  const idx = choice ? options.findIndex((o) => o.blocks.some((b) => b.task_id === choice.kept_task_id)) : -1;
+  const toPlan = (o: SchedulePlan): ConflictPlan => ({ blocks: o.blocks, holds: o.unplaced });
+  return {
+    chosen: idx >= 0 ? options[idx]! : (result as SchedulePlan),
+    conflict: {
+      task_ids: taskIds,
+      options: [toPlan(options[0]), toPlan(options[1])] as [ConflictPlan, ConflictPlan],
+      chosen_task_id: idx >= 0 ? choice!.kept_task_id : null,
+      computed_at: computedAt,
+    },
+  };
 }
 
 /** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */
 export async function getScheduleView(repo: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  const [plan, meta, availability, blocks, holds, marks] = await Promise.all([
+  const [plan, meta, availability, blocks, holds, marks, conflict] = await Promise.all([
     repo.loadPlanData(ownerId),
     repo.listTaskMeta(ownerId),
     repo.listAvailability(ownerId),
     repo.listScheduleBlocks(ownerId),
     repo.listHoldCandidates(ownerId),
     repo.listReviewMarks(ownerId),
+    repo.getCoreConflict(ownerId),
   ]);
-  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds, marks });
+  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds, marks, conflict });
+}
+
+// ───────────────────────── F11·F09 핵심 충돌 선택 (#101) ─────────────────────────
+
+/** 화면이 들고 있는 충돌이 지금 충돌과 다름 (그사이 재계획으로 두 과업이 바뀌었거나 충돌이 사라짐) → 409 CONFLICT_STALE */
+export class CoreConflictStaleError extends Error {
+  readonly code = "CONFLICT_STALE";
+  constructor() {
+    super("선택할 충돌이 바뀌었거나 없어졌습니다. 일정을 다시 조회한 뒤 고르세요");
+  }
+}
+/** 남길 과업이 충돌한 두 과업이 아님 → 400 NOT_IN_CONFLICT */
+export class NotInConflictError extends Error {
+  readonly code = "NOT_IN_CONFLICT";
+  constructor(taskId: string) {
+    super(`과업(${taskId})은 이 충돌의 두 과업이 아닙니다`);
+  }
+}
+
+export interface CoreChoiceResult {
+  conflict_id: string;
+  keep_task_id: string;
+  /** 재계획 결과 고른 안이 적용됐으면 true. 그사이 상황이 바뀌어 더는 동률이 아니면 false(선택은 저장돼 다음에 같은 충돌이 나면 적용) */
+  applied: boolean;
+  schedule: ScheduleView;
+}
+
+/**
+ * 사용자가 고른 핵심 충돌 해결안을 현재 계획에 반영 (#101, F11·F09).
+ * 선택(두 과업 쌍 → 남길 과업)을 저장하고 같은 잠금 트랜잭션에서 재계획 — 재계획은 저장된 선택대로 그 안의 배정·보류를 저장.
+ * 보류된 쪽 과업은 지우지 않음(보류 ≠ 삭제): 잔여율·메모·실행 기록 그대로, 보류 후보로 남음.
+ * - conflict_id가 지금 충돌과 다르면 409 CONFLICT_STALE (같은 두 과업의 충돌이 이어지면 ID가 유지되므로 같은 요청 재전송은 그대로 성공)
+ * - 이미 고른 뒤 다른 안을 고르면 덮어씀
+ * 구현 가정: 고른 순간의 미리보기(options)를 그대로 저장하지 않고 지금 시각으로 다시 계산 — 그사이 지난 시간에 배정하지 않음.
+ * 구현 가정: 재계획이 실패하면 선택도 저장되지 않음(한 트랜잭션, #84).
+ */
+export async function chooseCoreConflictOption(
+  repo: Repository,
+  ownerId: string,
+  input: { conflict_id: string; keep_task_id: string },
+  now: Date = new Date(),
+): Promise<CoreChoiceResult> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const current = await r.getCoreConflict(ownerId);
+    if (!current || current.conflict_id !== input.conflict_id) throw new CoreConflictStaleError();
+    if (!current.task_ids.includes(input.keep_task_id)) throw new NotInConflictError(input.keep_task_id);
+    await r.saveCoreConflictChoice(ownerId, current.task_ids, input.keep_task_id, now.toISOString());
+    const view = await replanLocked(r, ownerId, now);
+    return { conflict_id: current.conflict_id, keep_task_id: input.keep_task_id, applied: view.core_conflict?.chosen_task_id === input.keep_task_id, schedule: view };
+  });
 }
 
 // ───────────────────────── F01 과목 수정·삭제 ─────────────────────────
