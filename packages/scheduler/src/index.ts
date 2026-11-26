@@ -43,6 +43,8 @@ export interface ScheduleInput {
   estimatedMinutes: Record<string, number>;
   /** 실제 학습 완료가 확인된 unit_id (선행학습 판단용) */
   completedUnitIds: string[];
+  /** 실행 중인 과업은 재배정하지 않지만 후속 과업의 선행조건에는 포함한다. */
+  inProgressTasks?: Task[];
   windows: AvailabilityWindow[];
 }
 
@@ -54,6 +56,12 @@ export interface ScheduleResult {
 
 const PRIORITY_WEIGHT = { HIGH: 0, NORMAL: 1, LOW: 2 } as const; // 구현 가정
 const ACTIVITY_ORDER = { LEARN: 0, RECALL: 1, REVIEW: 2 } as const; // 학습 → 인출 선행관계
+
+function courseStage(task: Task): number {
+  if (task.round_no === 1 && task.activity === "LEARN") return 0;
+  if (task.activity === "RECALL" && task.round_no === 1) return 1;
+  return 2;
+}
 
 export function schedule(input: ScheduleInput): ScheduleResult {
   const now = new Date(input.now).getTime();
@@ -73,11 +81,21 @@ export function schedule(input: ScheduleInput): ScheduleResult {
       return (
         (ca?.exam_date ?? "").localeCompare(cb?.exam_date ?? "") ||
         PRIORITY_WEIGHT[ca?.priority_level ?? "NORMAL"] - PRIORITY_WEIGHT[cb?.priority_level ?? "NORMAL"] ||
+        courseStage(a) - courseStage(b) ||
         (a.tier === b.tier ? 0 : a.tier === "CORE" ? -1 : 1) ||
         a.round_no - b.round_no ||
         ACTIVITY_ORDER[a.activity] - ACTIVITY_ORDER[b.activity]
       );
     });
+
+  const unfinishedByCourse = new Map<string, { learning: Set<string>; papers: Set<string> }>();
+  for (const task of [...pending, ...(input.inProgressTasks ?? [])]) {
+    if (task.remaining_percent === 0) continue;
+    const phase = unfinishedByCourse.get(task.course_id) ?? { learning: new Set<string>(), papers: new Set<string>() };
+    if (courseStage(task) === 0) phase.learning.add(task.task_id);
+    if (courseStage(task) === 1) phase.papers.add(task.task_id);
+    unfinishedByCourse.set(task.course_id, phase);
+  }
 
   const learnedUnits = new Set(input.completedUnitIds);
   const scheduledLearnUnits = new Set<string>();
@@ -88,7 +106,10 @@ export function schedule(input: ScheduleInput): ScheduleResult {
 
   for (const task of pending) {
     const prereqOk = task.required_unit_ids.every((u) => learnedUnits.has(u) || scheduledLearnUnits.has(u));
-    if (!prereqOk) {
+    const phase = unfinishedByCourse.get(task.course_id);
+    const waitingForLearning = task.activity !== "LEARN" && !!phase?.learning.size;
+    const waitingForPaper = task.activity === "REVIEW" && !!phase?.papers.size;
+    if (!prereqOk || waitingForLearning || waitingForPaper) {
       unplaced.push({ task_id: task.task_id, reason: "PREREQUISITE" });
       continue;
     }
@@ -122,6 +143,8 @@ export function schedule(input: ScheduleInput): ScheduleResult {
       continue;
     }
     blocks.push(...placed);
+    phase?.learning.delete(task.task_id);
+    phase?.papers.delete(task.task_id);
     wi = localWi;
     cursor = localCursor;
     if (task.activity === "LEARN") {

@@ -67,6 +67,7 @@ export async function replan(repo: Repository, ownerId: string, now: Date = new 
     courses: plan.courses,
     tasks,
     estimatedMinutes,
+    inProgressTasks: plan.tasks.filter((t) => lockedTaskIds.has(t.task_id)),
     completedUnitIds: completedUnitIds(plan.tasks),
     windows: subtractIntervals(availability, locked),
   });
