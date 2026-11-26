@@ -47,3 +47,28 @@ describe("baseline scheduler", () => {
     expect(r.unplaced).toEqual([{ task_id: "learn1", reason: "NO_CAPACITY" }]);
   });
 });
+
+describe("한국 시각 시험일 마감", () => {
+  const input = {
+    now: "2026-12-09T23:50:00+09:00", courses: [course], tasks: [learn],
+    estimatedMinutes: { learn1: 1 }, completedUnitIds: [],
+  };
+
+  // 현재 여유시간 정책에서 1분 과업은 2분을 차지한다. 첫 1분을 배정하고 마지막 1분의 경계를 검사한다.
+  const firstMinute = { start: "2026-12-09T23:55:00+09:00", end: "2026-12-09T23:56:00+09:00" };
+
+  it("전날 23:59에 마지막 조각을 시작해 시험일 00:00에 끝낼 수 있다", () => {
+    const result = schedule({ ...input, windows: [
+      firstMinute, { start: "2026-12-09T23:59:00+09:00", end: "2026-12-10T00:10:00+09:00" },
+    ] });
+    expect(result.unplaced).toEqual([]);
+    expect(result.blocks[1]).toMatchObject({ start: "2026-12-09T14:59:00.000Z", end: "2026-12-09T15:00:00.000Z" });
+  });
+
+  it.each(["00:00", "08:59"])("시험일 %s에 남은 조각을 배정할 수 없으면 과업 전체를 보류한다", (time) => {
+    const result = schedule({ ...input, windows: [
+      firstMinute, { start: `2026-12-10T${time}:00+09:00`, end: "2026-12-10T09:10:00+09:00" },
+    ] });
+    expect(result).toEqual({ blocks: [], unplaced: [{ task_id: learn.task_id, reason: "NO_CAPACITY" }] });
+  });
+});
