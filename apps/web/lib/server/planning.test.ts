@@ -4,9 +4,18 @@
  */
 import { createMockAgent, withValidation } from "@swan/agent";
 import type { Course } from "@swan/contracts";
-import { ConflictError, createPrismaClient, createRepository } from "@swan/db";
+import { ConflictError, createPrismaClient, createRepository, NotFoundError, ResumeNoteUpdate } from "@swan/db";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { buildInitialPlan, getOverview, getTaskDetail, replan, submitExternalSource, submitProgressAndReplan } from "./planning";
+import {
+  buildInitialPlan,
+  getOverview,
+  getScheduleView,
+  getTaskDetail,
+  replan,
+  submitExternalSource,
+  submitProgressAndReplan,
+  updateTaskNote,
+} from "./planning";
 import type { ScheduleView } from "./views";
 
 const testDbUrl = process.env["TEST_DATABASE_URL"];
@@ -166,5 +175,63 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     }
     const partial = tasks.find((t) => t.task_id === taskId)!;
     expect(partial).toMatchObject({ is_partially_done: true, remaining_percent: 30, resume_note: "메모" });
+  });
+
+  describe("메모만 수정 (F07)", () => {
+    const snapshot = async (now: Date) => {
+      const v = await getScheduleView(repo, OWNER, now);
+      return {
+        blocks: v.blocks.map((b) => ({ block_id: b.block_id, task_id: b.task_id, start: b.start, end: b.end })),
+        holds: v.holds,
+        records: (await repo.listProgressRecords(OWNER)).length,
+      };
+    };
+
+    it("메모만 수정 — 명시적 수행률·추가 요청이 없으면 완료율이나 새 블록이 자동 생성되지 않는다", async () => {
+      const taskId = initial.blocks[0]!.task_id;
+      await submitProgressAndReplan(repo, OWNER, { request_id: "req-note-70", task_id: taskId, progress_percent: 70 }, at("09:51"));
+      const before = await snapshot(at("09:52"));
+
+      const r = await updateTaskNote(repo, OWNER, taskId, { note: "4번부터" });
+      expect(r.task).toMatchObject({ task_id: taskId, remaining_percent: 30, resume_note: "4번부터" });
+      expect(await snapshot(at("09:52"))).toEqual(before);
+    });
+
+    it("실행 중 세션이 있어도 메모를 수정할 수 있고 세션은 그대로다", async () => {
+      const first = initial.blocks[0]!;
+      const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:00").toISOString() });
+      const r = await updateTaskNote(repo, OWNER, first.task_id, { note: "실행 중 메모" });
+      expect(r.task.resume_note).toBe("실행 중 메모");
+      const active = await repo.getActiveSession(OWNER, first.task_id);
+      expect(active).toMatchObject({ session_id: s.session_id, status: "RUNNING" });
+    });
+
+    it("다른 사용자의 블록 메모 수정은 NotFoundError (404)", async () => {
+      await repo.ensureUser("other-web", "다른 사용자");
+      const taskId = initial.blocks[0]!.task_id;
+      await expect(updateTaskNote(repo, "other-web", taskId, { note: "남의 메모" })).rejects.toBeInstanceOf(NotFoundError);
+    });
+
+    it("메모를 null로 지워도 잔여율은 그대로", async () => {
+      const taskId = initial.blocks[0]!.task_id;
+      await submitProgressAndReplan(repo, OWNER, { request_id: "req-note-50", task_id: taskId, progress_percent: 50, note: "3번까지" }, at("09:51"));
+      const r = await updateTaskNote(repo, OWNER, taskId, { note: null });
+      expect(r.task).toMatchObject({ remaining_percent: 50, resume_note: null });
+    });
+  });
+});
+
+describe("메모 수정 요청 스키마 (ResumeNoteUpdate)", () => {
+  it("2,000자 통과, 2,001자 거부, null 허용", () => {
+    expect(ResumeNoteUpdate.safeParse({ note: "가".repeat(2000) }).success).toBe(true);
+    expect(ResumeNoteUpdate.safeParse({ note: "가".repeat(2001) }).success).toBe(false);
+    expect(ResumeNoteUpdate.safeParse({ note: null }).success).toBe(true);
+    expect(ResumeNoteUpdate.safeParse({ note: "" }).success).toBe(true);
+  });
+
+  it("note 누락(빈 본문 포함)·숫자·다른 키(progress_percent)는 거부", () => {
+    expect(ResumeNoteUpdate.safeParse({}).success).toBe(false);
+    expect(ResumeNoteUpdate.safeParse({ note: 3 }).success).toBe(false);
+    expect(ResumeNoteUpdate.safeParse({ note: "메모", progress_percent: 70 }).success).toBe(false);
   });
 });

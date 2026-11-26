@@ -6,7 +6,7 @@
  * - 저장소와 에이전트를 인자로 받아 테스트에서 테스트 DB·결정적 ID를 쓸 수 있게 합니다.
  */
 import type { PlanContext, SwanAgent } from "@swan/agent";
-import type { Course, PlanData } from "@swan/contracts";
+import type { Course, PlanData, Task } from "@swan/contracts";
 import {
   ConflictError,
   type ExternalSourceKind,
@@ -14,6 +14,7 @@ import {
   type ProgressRecord,
   type ProgressSubmission,
   type Repository,
+  type ResumeNoteUpdate,
   computeActiveSeconds,
 } from "@swan/db";
 import { schedule } from "@swan/scheduler";
@@ -169,6 +170,14 @@ export async function submitProgressAndReplan(repo: Repository, ownerId: string,
   const result = await repo.submitProgress(ownerId, submission);
   const scheduleView = result.duplicate ? await getScheduleView(repo, ownerId, now) : await replan(repo, ownerId, now);
   return { ...result, schedule: scheduleView };
+}
+
+/**
+ * 메모만 수정 — 수행률 기록·잔여율·배정·보류 후보·재계획 모두 그대로 (§4.5, §10.2 "메모만 수정").
+ * 실행 중 세션과 무관하게 수정 가능. 한 행 갱신이라 의도적으로 runExclusive 밖(#84).
+ */
+export async function updateTaskNote(repo: Repository, ownerId: string, taskId: string, input: ResumeNoteUpdate): Promise<{ task: Task }> {
+  return { task: await repo.updateResumeNote(ownerId, taskId, input.note) };
 }
 
 // ───────────────────────── S04 과업 상세 ─────────────────────────

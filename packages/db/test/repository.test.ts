@@ -192,6 +192,53 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect(t).toMatchObject({ remaining_percent: 30, resume_note: "4번부터" });
     });
 
+    it("메모만 수정 → 수행률 기록이 새로 생기지 않는다", async () => {
+      await submit("req-000001", 70);
+      expect(await repo.listProgressRecords(OWNER, "t-recall")).toHaveLength(1);
+      const t = await repo.updateResumeNote(OWNER, "t-recall", "4번부터");
+      expect(t.remaining_percent).toBe(30);
+      expect(await repo.listProgressRecords(OWNER, "t-recall")).toHaveLength(1);
+    });
+
+    it("메모를 빈 문자열·공백으로 수정하면 null로 지워진다", async () => {
+      await repo.updateResumeNote(OWNER, "t-recall", "4번부터");
+      expect((await repo.updateResumeNote(OWNER, "t-recall", "")).resume_note).toBeNull();
+      await repo.updateResumeNote(OWNER, "t-recall", "4번부터");
+      expect((await repo.updateResumeNote(OWNER, "t-recall", "   ")).resume_note).toBeNull();
+      await repo.updateResumeNote(OWNER, "t-recall", "4번부터");
+      expect((await repo.updateResumeNote(OWNER, "t-recall", null)).resume_note).toBeNull();
+    });
+
+    it("다른 사용자의 블록 메모는 수정할 수 없다 (NotFoundError), 원래 메모는 그대로", async () => {
+      await repo.updateResumeNote(OWNER, "t-recall", "내 메모");
+      await expect(repo.updateResumeNote(OTHER, "t-recall", "남의 메모")).rejects.toThrow(NotFoundError);
+      const t = (await repo.loadPlanData(OWNER)).tasks.find((x) => x.task_id === "t-recall");
+      expect(t?.resume_note).toBe("내 메모");
+    });
+
+    it("메모 2,000자는 저장, 2,001자는 거부", async () => {
+      const ok = "가".repeat(2000);
+      expect((await repo.updateResumeNote(OWNER, "t-recall", ok)).resume_note).toBe(ok);
+      await expect(repo.updateResumeNote(OWNER, "t-recall", "가".repeat(2001))).rejects.toThrow();
+      const t = (await repo.loadPlanData(OWNER)).tasks.find((x) => x.task_id === "t-recall");
+      expect(t?.resume_note).toBe(ok);
+    });
+
+    it("메모를 수정해도 지난 수행률 기록의 메모 원문은 그대로 (과거 실행 기록이 사라지지 않는다)", async () => {
+      await submit("req-000001", 70, "3번까지");
+      const t = await repo.updateResumeNote(OWNER, "t-recall", "4번부터");
+      expect(t.resume_note).toBe("4번부터");
+      const records = await repo.listProgressRecords(OWNER, "t-recall");
+      expect(records.map((r) => r.note)).toEqual(["3번까지"]);
+    });
+
+    it("메모를 수정한 뒤 메모 없는 수행률을 제출해도 수정한 메모가 유지된다", async () => {
+      await submit("req-000001", 70, "3번까지");
+      await repo.updateResumeNote(OWNER, "t-recall", "4번부터");
+      const r = await submit("req-000002", 50);
+      expect(r.task).toMatchObject({ remaining_percent: 15, resume_note: "4번부터" });
+    });
+
     it("다른 사용자의 블록에는 적용할 수 없다", async () => {
       await expect(repo.submitProgress(OTHER, { request_id: "req-000001", task_id: "t-recall", progress_percent: 10 })).rejects.toThrow(NotFoundError);
     });

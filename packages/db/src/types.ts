@@ -80,6 +80,15 @@ export const ProgressSubmission = z.object({
 });
 export type ProgressSubmission = z.input<typeof ProgressSubmission>;
 
+/**
+ * 메모만 수정 요청 (§10.2 "메모만 수정", PATCH /api/tasks/:taskId/note).
+ * 구현 가정: 상한은 ProgressSubmission.note와 같은 2,000자(trim 전 원문 기준), 빈 값·공백만이면 null로 지움.
+ * 구현 가정: note 키는 필수 — 빈 본문({})으로 기존 메모가 실수로 지워지지 않게 (§8 "메모를 쓰지 않았다고 자동 삭제하지 않음").
+ * 구현 가정: 다른 키(progress_percent 등)가 섞이면 거부 — 수행률이 반영됐다고 오해하지 않도록.
+ */
+export const ResumeNoteUpdate = z.strictObject({ note: z.string().max(2000).nullable() });
+export type ResumeNoteUpdate = z.infer<typeof ResumeNoteUpdate>;
+
 /** 구현 가정: 수행률 응답 기록 (Data §11·§12 참고안) */
 export const ProgressRecord = z.object({
   record_id: Id,

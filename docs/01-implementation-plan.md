@@ -119,6 +119,7 @@ packages/db (백엔드) — Prisma 스키마·마이그레이션·저장소 계�
 | 최초 계획 | 과목당 한 번 (이미 블록이 있는 과목은 제외, 학습범위 없는 과목은 거부) | `web/lib/server/planning.ts` |
 | 타이머 | 이벤트 시각은 서버 시각, 60분 확인은 안내만 하고 추가시간도 실제 학습시간에 포함, 새로고침 시 진행 중 세션만 이어받음 | `web/app/api/sessions`, `web/app/api/tasks/[taskId]/sessions`, `db/src/timer.ts`, `web/app/run/[taskId]` |
 | 수행 응답 | 클라이언트가 만든 `request_id`로 1회 적용, 같은 ID에 다른 내용이면 409, 세션당 수행률 하나 | `db/src/repository.ts` |
+| 메모 수정 | `PATCH /api/tasks/:taskId/note` → `{ task }`, `note` 필수(빈 본문은 400)·2,000자·빈 값/공백은 null·다른 키 거부, 수행률 기록·재계획 없음, 실행 중 세션·완료 블록도 수정 가능. 메모 없는 수행률 제출은 `resume_note`를 다시 쓰지 않고, 메모가 있는 제출과 메모 수정이 동시에 오면 나중 커밋이 이김 | `web/app/api/tasks/[taskId]/note`, `db/src/types.ts`, `db/src/repository.ts` |
 | 입력 상한 | 붙여넣기 100,000자, 가용시간 한 번에 500구간 | `api/courses/[courseId]/sources`, `api/availability` |
 | 에이전트 운영 | 출력 검증 실패 시 재시도·호출 상한 없음 | `agent/src/validated.ts` |
 | 배포 | 인스턴스당 DB 연결 풀 기본 5 (`DATABASE_POOL_MAX`) | `db/src/client.ts` |
