@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import type { Chapter, Course, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
 import { z } from "zod";
 import { createRuleBasedAgent } from "./rule-based";
-import type { ParseProblemListResult, ParseSyllabusResult, PlanContext, SwanAgent, SyllabusFile } from "./types";
+import type { ParseProblemListResult, ParseSyllabusResult, PlanContext, SwanAgent, SyllabusFile, UnitWorkload } from "./types";
 import { AgentInputError, AgentOutputError } from "./validated";
 
 /** #5에서 정한 모델. `gemini-3.5-flash`는 다른 모델(3.6 Flash)로 넘어가므로 쓰지 않는다. */
@@ -96,6 +96,8 @@ const SyllabusOutput = z.object({
 });
 /** 실제 실라버스 직접 해석: 어느 근거로 시험범위를 정했는지 함께 받는다 */
 const SyllabusReadOutput = SyllabusOutput.extend({
+  // #184: 중단원별로 강의계획서에 적힌 주(차시) 수. 시간은 묻지 않는다. 적혀 있지 않으면 null
+  chapters: z.array(z.object({ name: Name, units: z.array(z.object({ name: Name, weeks: z.number().positive().max(52).nullable() })) })),
   scope_source: z.enum(["USER_INPUT", "DOCUMENT", "WHOLE_COURSE"]),
   /** 원문에 대단원(장·Part 등 상위 구분)이 적혀 있었는지. false면 코드가 과목명 한 묶음으로 정한다 */
   chapters_in_source: z.boolean(),
@@ -134,6 +136,7 @@ const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기�
   3. 사용자가 적지 않았는데 계획서에 시험이 여러 개(중간·기말 등)라 어느 시험인지 알 수 없거나, 범위가 아예 없으면 고르지 말고 WHOLE_COURSE. 이때는 시험 주차 앞뒤를 가리지 않고 첫 주부터 마지막 주까지 모든 학습 주제를 빠짐없이 넣는다(중간고사 뒤의 주제도 포함). 시험이 여러 개였다면 warnings에 "강의계획서에 중간·기말 범위가 따로 있어 어느 시험인지 정하지 않았습니다"처럼 알린다.
 - 사용자가 적은 범위가 계획서와 맞지 않거나 애매하면 가장 그럴듯하게 고르고, warnings에 어떻게 해석했는지 적는다.
 - 여러 파일이 있으면 함께 읽고 같은 단원을 두 번 넣지 않는다.
+- weeks: 각 중단원을 강의계획서 진도표에서 몇 주(또는 몇 차시) 동안 다루는지 센다. 한 주에 중단원 두 개를 함께 다루면 각각 0.5처럼 나눠 적는다. 진도표가 없거나 셀 수 없으면 null로 두고 추측하지 않는다. 걸리는 시간(분)은 적지 않는다.
 - warnings는 한국어 한 문장씩. 없으면 빈 배열.`;
 
 const PROBLEM_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 붙여넣은 외부 AI의 문제 목록 텍스트를 문제 자료(problem_sets)와 문항(questions)으로 옮긴다.
@@ -212,13 +215,19 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         chapters: [{ name: course.name, units: out.chapters.flatMap((c) => c.units) }],
       };
       const { chapters, units, warnings } = toSyllabus(course, ctx, grouped);
+      // toSyllabus는 중단원이 없는 대단원을 건너뛰므로, 같은 순서로 펼쳐 단원 ID와 주 수를 짝짓는다
+      const sourceUnits = grouped.chapters.filter((c) => c.units.length).flatMap((c) => c.units);
+      const workloads: UnitWorkload[] = units.flatMap((u, i) => {
+        const weeks = sourceUnits[i]?.weeks;
+        return typeof weeks === "number" && weeks > 0 ? [{ unit_id: u.unit_id, weeks }] : [];
+      });
       if (!out.chapters_in_source && units.length) warnings.push(`강의계획서에 대단원 구분이 없어 중단원을 '${course.name}' 한 묶음으로 넣었습니다`);
       if (out.scope_source === "WHOLE_COURSE") {
         warnings.push("시험범위를 정하지 못해 강의계획서의 학습 단원을 모두 넣었습니다. 시험범위 칸에 '기말고사'·'3~7주차'처럼 적으면 그 범위만 넣습니다");
       } else if (out.scope_source === "DOCUMENT" && !scope) {
         warnings.push("강의계획서에 적힌 시험범위를 따랐습니다");
       }
-      return { chapters, units, warnings };
+      return { chapters, units, warnings, ...(workloads.length ? { workloads } : {}) };
     },
 
     async parseProblemList(course, text, ctx): Promise<ParseProblemListResult> {

@@ -29,6 +29,7 @@ import {
   SyllabusFileMime,
   type SwanAgent,
   TaskBlockMeta,
+  UnitWorkload,
 } from "./types";
 
 export class AgentInputError extends Error {}
@@ -101,13 +102,18 @@ function requireSyllabusInput(input: ReadSyllabusInput) {
 function checkSyllabus(step: "parseSyllabus" | "readSyllabus", course: Course, ctx: PlanContext, raw: unknown): ParseSyllabusResult {
   const out = parseOrThrow<ParseSyllabusResult>(
     step,
-    z.object({ chapters: z.array(Chapter), units: z.array(StudyUnit), warnings: Warnings }),
+    z.object({ chapters: z.array(Chapter), units: z.array(StudyUnit), warnings: Warnings, workloads: z.array(UnitWorkload).optional() }),
     raw,
   );
+  const newUnitIds = new Set(out.units.map((u) => u.unit_id));
   checkPlan(
     step,
     { ...emptyPlan(ctx), chapters: [...ctx.chapters, ...out.chapters], units: [...ctx.units, ...out.units] },
     [
+      // 분량 근거는 이번 결과의 단원만 가리켜야 함 (#184)
+      ...(out.workloads ?? [])
+        .filter((w) => !newUnitIds.has(w.unit_id))
+        .map((w): AgentIssue => ({ code: "SCHEMA", id: w.unit_id, message: `분량 근거가 이번 해석 결과에 없는 단원(${w.unit_id})을 가리킵니다` })),
       ...wrongCourse("챕터", out.chapters.map((c) => ({ id: c.chapter_id, course_id: c.course_id })), course),
       // 새 단원은 이번에 만든 챕터에만 붙어야 함
       ...out.units
@@ -178,7 +184,11 @@ export function withValidation(inner: SwanAgent): SwanAgent {
       // 허용하지 않은 강도는 구현체에 넘기지 않음 (#113). 생략하면 기본값으로 채워 구현체는 항상 강도를 받음
       const parsed = StudyIntensity.safeParse(options?.intensity ?? DEFAULT_STUDY_INTENSITY);
       if (!parsed.success) throw new AgentInputError(`학습 강도는 ${StudyIntensity.options.join(", ")} 중 하나여야 합니다`);
-      return checkTasks("buildInitialTasks", ctx, [], await inner.buildInitialTasks(ctx, { intensity: parsed.data }));
+      const workloads = z.array(UnitWorkload).optional().safeParse(options?.unit_workloads);
+      if (!workloads.success) throw new AgentInputError("단원 분량 근거 형식이 올바르지 않습니다");
+      return checkTasks("buildInitialTasks", ctx, [], await inner.buildInitialTasks(ctx, {
+        intensity: parsed.data, ...(workloads.data?.length ? { unit_workloads: workloads.data } : {}),
+      }));
     },
 
     async buildExtraTasks(ctx, existing, userRequest) {
