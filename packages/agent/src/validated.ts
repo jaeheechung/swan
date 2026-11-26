@@ -75,7 +75,8 @@ function requireText(text: string) {
   if (!text.trim()) throw new AgentInputError("붙여넣은 외부 AI 텍스트가 비어 있습니다");
 }
 
-function checkTasks(step: AgentOutputError["step"], ctx: PlanContext, existing: Task[], raw: BuildTasksResult): BuildTasksResult {
+/** agent 내부 생성 경로가 공유하는 과업 출력 검증. */
+export function checkTasks(step: AgentOutputError["step"], ctx: PlanContext, existing: Task[], raw: BuildTasksResult): BuildTasksResult {
   const out = parseOrThrow(step, z.object({ tasks: z.array(Task), meta: z.array(TaskBlockMeta) }), raw);
   const extra: AgentIssue[] = [];
   const metaIds = out.meta.map((m) => m.task_id);
