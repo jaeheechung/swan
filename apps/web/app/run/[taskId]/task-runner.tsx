@@ -3,6 +3,7 @@
 // 왼쪽: 그날의 돌 길(이 블록이 반짝 돌), 가운데: 뽀모도로 돌 타이머, 오른쪽: 이번 수행률·남은 분량·메모, 아래: 수행 기록
 // 타이머 종료 ≠ 100% 완료. 수행률 0% ≠ 완료. 잔여율 미리보기도 applyProgress(코드)로만 계산 (§9)
 import { applyProgress } from "@swan/contracts";
+import { studyDayKey } from "@swan/scheduler/study-day";
 import type { ExecutionSession } from "@swan/db";
 import { computeActiveSeconds } from "@swan/db/timer";
 import Link from "next/link";
@@ -15,6 +16,7 @@ import {
   formatDuration,
   formatDurationWords,
   formatPercent,
+  formatStudyRange,
   formatTime,
   HOLD_REASON_LABEL,
   kstDateKey,
@@ -59,8 +61,8 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
   const loadDay = useCallback(async () => {
     const { schedule } = await api<{ schedule: ScheduleView }>("/api/schedule");
     const mine = schedule.blocks.find((b) => b.block_id === blockId) ?? schedule.blocks.find((b) => b.task_id === taskId && !b.is_past);
-    const key = mine ? kstDateKey(mine.start) : kstDateKey(schedule.now);
-    setDayBlocks(schedule.blocks.filter((b) => kstDateKey(b.start) === key));
+    const key = studyDayKey(mine?.start ?? schedule.now);
+    setDayBlocks(schedule.blocks.filter((b) => studyDayKey(b.start) === key));
   }, [blockId, taskId]);
 
   useEffect(() => {
@@ -327,7 +329,7 @@ function StonePath({ blocks, taskId, blockId }: { blocks: Block[]; taskId: strin
             </span>
             {isF ? (
               <div className="path-label focus" style={{ top: CY }}>
-                <span className="label num">{formatTime(b.start)} – {formatTime(b.end)}</span>
+                <span className="label num">{formatStudyRange(b.start, b.end, studyDayKey(b.start))}</span>
                 <strong>{b.task.instruction_text ?? b.task.scope_labels.join(", ")}</strong>
                 <span className="label">{b.task.course_name} · {ACTIVITY_LABEL[b.task.activity]} {b.task.round_no}차</span>
               </div>

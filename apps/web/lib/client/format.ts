@@ -29,10 +29,18 @@ const dateFmt =new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, month: "l
 const timeFmt = new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, hour: "2-digit", minute: "2-digit", hour12: false });
 const keyFmt = new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit" });
 
-/** ISO → KST 날짜 키 YYYY-MM-DD (날짜별 묶기용) */
+/** ISO → KST 날짜 키 YYYY-MM-DD (시험일·달력·기록 시각) */
 export const kstDateKey = (iso: string) => keyFmt.format(new Date(iso));
 export const formatDate = (iso: string) => dateFmt.format(new Date(iso));
 export const formatTime = (iso: string) => timeFmt.format(new Date(iso));
+
+/** 자정 뒤의 시각은 학습일보다 달력 날짜가 하루 늦다. */
+export const formatStudyTime = (iso: string, studyKey: string) =>
+  kstDateKey(iso) === studyKey ? formatTime(iso) : `다음 날 ${formatTime(iso)}`;
+
+/** 같은 날짜면 "다음 날"은 한 번만 쓴다. */
+export const formatStudyRange = (start: string, end: string, studyKey: string) =>
+  `${formatStudyTime(start, studyKey)}–${kstDateKey(end) === kstDateKey(start) ? formatTime(end) : formatStudyTime(end, studyKey)}`;
 
 /** KST 날짜(YYYY-MM-DD) + 시각(HH:MM) → ISO (offset 포함) */
 export const kstToIso = (date: string, time: string) => `${date}T${time}:00${KST_OFFSET}`;

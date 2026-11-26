@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { schedule, type ScheduleInput, type ScheduleResult } from "../src/index";
+import { studyDayKey } from "../src/study-day";
 import { schedule as original } from "./fixtures/baseline-909b0e9";
 import { fiveCourses } from "./fixtures/five-courses";
 import { compareRotation, variants } from "./fixtures/compare-interleaving";
@@ -25,7 +26,7 @@ function unitReturnCounts(input: ReturnType<typeof fiveCourses>, plan: ScheduleR
   for (const block of [...plan.blocks].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))) {
     const task = tasks.get(block.task_id)!;
     const unit = task.activity === "REVIEW" && units.get(task.series_id);
-    const next = unit ? JSON.stringify([day(block.start), task.course_id, unit.chapter_id]) : "";
+    const next = unit ? JSON.stringify([studyDayKey(block.start), task.course_id, unit.chapter_id]) : "";
     if (next !== group) sequence = [];
     group = next;
     if (!unit || block.split_index !== 0) continue;
