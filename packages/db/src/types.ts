@@ -45,6 +45,20 @@ export const AvailabilityWindow = z
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type AvailabilityWindow = z.infer<typeof AvailabilityWindow>;
 
+/**
+ * 구현 가정: 요일별 공부 가능 시간 패턴 한 구간 (#92, 설계 정리 D1). 날짜로 펼치는 일은 스케줄러(weeklyWindows)가 함.
+ * 요일은 한국 시각 0=일요일 ~ 6=토요일, 시각은 자정부터 분(종료 1440 = 그날 끝) — 스케줄러 WeeklyAvailability와 같은 표현.
+ * 자정을 넘는 구간은 받지 않음 (API가 "~24:00"과 다음 요일 "00:00~"으로 나눠 받고, 스케줄러가 맞닿은 구간을 이어 씀).
+ */
+export const WeeklyAvailabilitySlot = z
+  .object({
+    weekday: z.number().int().min(0).max(6),
+    start_minute: z.number().int().min(0).max(1439),
+    end_minute: z.number().int().min(1).max(1440),
+  })
+  .refine((s) => s.start_minute < s.end_minute, "시작 시각이 종료 시각보다 빨라야 합니다");
+export type WeeklyAvailabilitySlot = z.infer<typeof WeeklyAvailabilitySlot>;
+
 /** 구현 가정: 시각별 배정 (Data §9 참고안) */
 export const ScheduleBlockRecord = z.object({
   block_id: Id,
@@ -127,12 +141,13 @@ export const ProgressRecord = z.object({
 export type ProgressRecord = z.infer<typeof ProgressRecord>;
 
 /**
- * Task의 실제 학습 완료 시각 (#96, 재계획 입력 unitCompletedAt의 근거).
- * 구현 가정(#96): 완료 시각 = 그 Task의 잔여율을 처음 0으로 만든 수행률 기록(remaining_before > 0, remaining_after = 0)의
- *   created_at — 수행률 기록 생성 시각(서버/DB 시계, 엔진 입력 now와 무관). 세션 ended_at·배정 end_at(계획상 종료)·
- *   재계획 now는 쓰지 않음. 기록은 수정되지 않으므로 다시 조회해도 같은 값.
+ * Task의 실제 완료 시각 (#96, 재계획 입력 completedTaskEnds의 근거).
+ * 구현 가정(#96, 설계 정리 D2): 그 Task의 잔여율을 처음 0으로 만든 수행률 기록을 기준으로, 연결된 종료 세션의 ended_at →
+ *   연결된 배정의 end_at(기록 시각보다 늦으면 기록 시각) → 기록의 created_at 순으로 고른다. 재계획 now는 쓰지 않음.
+ *   기록·세션·지난 배정은 수정되지 않으므로 다시 조회해도 같은 값. 출처는 source.
  */
-export const TaskCompletion = z.object({ task_id: Id, record_id: Id, completed_at: IsoDateTime });
+export const TaskCompletionSource = z.enum(["SESSION_END", "BLOCK_END", "RECORDED"]);
+export const TaskCompletion = z.object({ task_id: Id, record_id: Id, completed_at: IsoDateTime, source: TaskCompletionSource });
 export type TaskCompletion = z.infer<typeof TaskCompletion>;
 
 // ───────────────────────── 추가 블록 요청 (F09, #82) ─────────────────────────
