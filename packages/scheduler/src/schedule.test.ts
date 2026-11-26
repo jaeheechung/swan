@@ -50,24 +50,24 @@ describe("baseline scheduler", () => {
 
 describe("한국 시각 시험일 마감", () => {
   const input = {
-    now: "2026-12-09T23:50:00+09:00", courses: [course], tasks: [learn],
-    estimatedMinutes: { learn1: 1 }, completedUnitIds: [],
+    now: "2026-12-09T23:30:00+09:00", courses: [course], tasks: [learn],
+    estimatedMinutes: { learn1: 18 }, completedUnitIds: [],
   };
 
-  // 현재 여유시간 정책에서 1분 과업은 2분을 차지한다. 첫 1분을 배정하고 마지막 1분의 경계를 검사한다.
-  const firstMinute = { start: "2026-12-09T23:55:00+09:00", end: "2026-12-09T23:56:00+09:00" };
+  // 잔여 18분의 배정 길이는 20분. 첫 10분을 배정하고 마지막 구간의 자정 경계를 검사한다.
+  const firstWindow = { start: "2026-12-09T23:30:00+09:00", end: "2026-12-09T23:40:00+09:00" };
 
-  it("전날 23:59에 마지막 조각을 시작해 시험일 00:00에 끝낼 수 있다", () => {
+  it("전날 23:59를 포함한 마지막 10분을 시험일 00:00에 끝낼 수 있다", () => {
     const result = schedule({ ...input, windows: [
-      firstMinute, { start: "2026-12-09T23:59:00+09:00", end: "2026-12-10T00:10:00+09:00" },
+      firstWindow, { start: "2026-12-09T23:50:00+09:00", end: "2026-12-10T00:10:00+09:00" },
     ] });
     expect(result.unplaced).toEqual([]);
-    expect(result.blocks[1]).toMatchObject({ start: "2026-12-09T14:59:00.000Z", end: "2026-12-09T15:00:00.000Z" });
+    expect(result.blocks[1]).toMatchObject({ start: "2026-12-09T14:50:00.000Z", end: "2026-12-09T15:00:00.000Z" });
   });
 
-  it.each(["00:00", "08:59"])("시험일 %s에 남은 조각을 배정할 수 없으면 과업 전체를 보류한다", (time) => {
+  it.each(["2026-12-09T23:51", "2026-12-10T00:00", "2026-12-10T08:59"])("%s부터는 자정 전 10분이 남지 않아 과업 전체를 보류한다", (start) => {
     const result = schedule({ ...input, windows: [
-      firstMinute, { start: `2026-12-10T${time}:00+09:00`, end: "2026-12-10T09:10:00+09:00" },
+      firstWindow, { start: `${start}:00+09:00`, end: "2026-12-10T09:10:00+09:00" },
     ] });
     expect(result).toEqual({ blocks: [], unplaced: [{ task_id: learn.task_id, reason: "NO_CAPACITY" }] });
   });
