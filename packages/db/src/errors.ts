@@ -54,18 +54,11 @@ export class SourceNotReplaceableError extends ConflictError {
     super(
       code === "COURSE_HAS_RECORDS"
         ? "실행 기록(타이머 세션·수행률)이 있는 과목은 같은 자료를 다시 제출할 수 없습니다"
-        : "블록(계획)이 있는 과목은 같은 자료를 다시 제출할 수 없습니다. 범위를 늘리려면 추가 요청을 쓰세요",
+        : "블록(계획)이 있는 과목은 같은 자료를 다시 제출할 수 없습니다",
     );
   }
 }
-/** 같은 request_id 추가 요청이 아직 처리 중 (409 REQUEST_IN_PROGRESS) — 잠시 뒤 같은 ID로 다시 보내면 결과를 받음 (#82) */
-export class ExtraRequestInProgressError extends ConflictError {
-  readonly code = "REQUEST_IN_PROGRESS" as const;
-  constructor() {
-    super("같은 요청을 아직 처리하는 중입니다. 잠시 후 같은 요청 ID로 다시 보내면 결과를 받습니다");
-  }
-}
-/** 같은 request_id로 다른 내용(text·course_id)이 옴 (409 REQUEST_ID_REUSED) — 새 요청 ID로 보내야 함 (#82) */
+/** 같은 request_id로 다른 내용이 옴 (409 REQUEST_ID_REUSED, 하루 정리 #88) — 새 요청 ID로 보내야 함 */
 export class RequestIdReusedError extends ConflictError {
   readonly code = "REQUEST_ID_REUSED" as const;
   constructor() {

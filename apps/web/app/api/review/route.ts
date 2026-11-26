@@ -12,8 +12,6 @@
 // TODO(프론트 파트): S02 하루 정리 UI — 정리 필요 = review_status === "UNRECORDED" && task.remaining_percent > 0.
 //   이 기능 전에(또는 배정 없이) 낸 수행률은 배정에 연결되지 않아 UNRECORDED로 보일 수 있으니, 정리 창에 그 블록의 최근 수행률 기록
 //   (GET /api/tasks/:taskId의 progress_records)을 함께 보여 사용자가 판단하게 할 것.
-// TODO(프론트 파트): 실행 화면(task-runner)에서 타이머 없이 수행률을 낼 때 POST /api/tasks/:taskId/progress에 block_id(?block=)를 함께 보낼 것 —
-//   안 보내면 그 배정이 UNRECORDED로 남아 하루 정리에서 같은 배정을 다시 적용할 수 있음.
 import { ReviewInput } from "@swan/db";
 import { handler, readJson } from "@/lib/server/http";
 import { submitDailyReview } from "@/lib/server/planning";

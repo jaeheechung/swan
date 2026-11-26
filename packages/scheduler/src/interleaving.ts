@@ -2,6 +2,7 @@ import type { Task } from "@swan/contracts";
 import type { ScheduleBlock, ScheduleInput } from "./index";
 import { completionTimes, koreaDay, reviewAnchor, reviewTargetDay, singleUnit } from "./review-target";
 import { chooseReviewUnit } from "./review-rotation";
+import { studyDayKey } from "./study-day";
 
 export function nextReview(input: ScheduleInput, pending: Task[], blocks: ScheduleBlock[], at: number, learned: Set<string>) {
   const base = pending[0]!;
@@ -52,10 +53,11 @@ export function nextReview(input: ScheduleInput, pending: Task[], blocks: Schedu
   }
   history.sort((a, b) => b.at - a.at);
   const recentUnits: string[] = [];
+  const studyDay = studyDayKey(at);
   const seenTasks = new Set<string>();
   for (const previous of history) {
     const t = previous.task, unit = unitOf(t);
-    if (koreaDay(previous.at) !== day || t.activity !== "REVIEW" || t.course_id !== base.course_id ||
+    if (studyDayKey(previous.at) !== studyDay || t.activity !== "REVIEW" || t.course_id !== base.course_id ||
       unit?.chapter_id !== chapter) break;
     if (seenTasks.has(t.task_id)) continue;
     seenTasks.add(t.task_id);

@@ -32,7 +32,6 @@ import {
   ConflictError,
   type CourseActivityCounts,
   CourseNotDeletableError,
-  ExtraRequestInProgressError,
   NotFoundError,
   PlanValidationError,
   RepositoryError,
@@ -52,7 +51,6 @@ import {
   toChapter,
   toCourse,
   toExecutionSession,
-  toExtraRequest,
   toHoldCandidate,
   toNumber,
   toProblemSet,
@@ -64,7 +62,7 @@ import {
   toTaskPlanMeta,
 } from "./mappers";
 import { type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
-import { computeActiveSeconds, nextStatus } from "./timer";
+import { activeStudyIntervals, computeActiveSeconds, nextStatus } from "./timer";
 import {
   type AvailabilityWindow,
   type CalendarBusyInterval,
@@ -74,9 +72,6 @@ import {
   CourseUpdate,
   type ExecutionSession,
   ExternalSourceKind,
-  ExtraRequestInput,
-  type ExtraRequestRecord,
-  type ParsedExtraRequest,
   type HoldCandidate,
   HoldReason,
   type ProgressRecord,
@@ -349,22 +344,6 @@ async function insertPlanRows(tx: Tx, add: z.output<typeof PlanAdditions>): Prom
   }
 }
 
-// ───────────────────────── 추가 블록 요청 기록 (F09, #82) ─────────────────────────
-
-/**
- * 구현 가정: 추가 요청 처리(PENDING) 임대 2분. 넘으면 처리 중이던 프로세스가 죽은 것으로 보고 같은 request_id 재전송이
- * attempt + 1로 이어받음(영구 409 방지). TODO(LLM 파트): 실제 LLM 호출 타임아웃이 정해지면 그보다 길게 맞춤
- */
-export const EXTRA_CLAIM_LEASE_MS = 120_000;
-
-/** 접수 결과: 이번 호출이 처리 권한을 얻었거나(CLAIMED), 이미 끝난 요청이라 결과를 재사용(COMPLETED) */
-export type ExtraRequestClaim = { state: "CLAIMED"; attempt: number } | { state: "COMPLETED"; record: ExtraRequestRecord };
-
-/** 저장된 요청과 내용(text·course_id)이 다르면 RequestIdReusedError (순수 함수, 서비스의 잠금 밖 빠른 확인과 공용) */
-export function assertSameExtraRequest(row: Pick<ExtraRequestRecord, "text" | "course_id">, input: ParsedExtraRequest): void {
-  if (row.text !== input.text || row.course_id !== input.course_id) throw new RequestIdReusedError();
-}
-
 // ───────────────────────── 저장소 ─────────────────────────
 
 function buildRepository(db: Db, scope: Scope) {
@@ -467,8 +446,6 @@ function buildRepository(db: Db, scope: Scope) {
     /** 데모 초기화: 사용자의 과목·가용시간·배정을 모두 지움 (하위 데이터는 연쇄 삭제). 재계획과 겹치지 않게 소유자 잠금 */
     async resetUserData(userId: string): Promise<void> {
       await exclusive(userId, async (tx) => {
-        // 추가 요청 기록도 지움 — 남기면 옛 request_id 재전송이 사라진 task_ids를 되돌려줌 (#82)
-        await tx.extraRequest.deleteMany({ where: { owner_id: userId } });
         await tx.scheduleBlock.deleteMany({ where: { user_id: userId } });
         await tx.availabilityWindow.deleteMany({ where: { user_id: userId } });
         await tx.calendarBusyInterval.deleteMany({ where: { user_id: userId } });
@@ -853,6 +830,33 @@ function buildRepository(db: Db, scope: Scope) {
       return rows.map(toScheduleBlock);
     },
 
+    /** 같은 과목 연속 학습 상한 계산용 이력. [from, until)에 겹치는 실측 구간과 타이머가 없는 지난 배정의 추정 구간. */
+    async listStudyHistory(ownerId: string, from: Date, until: Date) {
+      const [sessions, estimates] = await Promise.all([
+        c.executionSession.findMany({
+          where: { task: courseWhere(ownerId), started_at: { lt: until }, OR: [{ ended_at: null }, { ended_at: { gt: from } }] },
+          select: { task: { select: { course_id: true } }, events: { orderBy: { at: "asc" }, select: { at: true, type: true } } },
+        }),
+        c.scheduleBlock.findMany({
+          where: {
+            user_id: ownerId, start_at: { lt: until }, end_at: { gt: from, lte: until },
+            sessions: { none: {} },
+            // 미응답은 배정 길이 추정치를 유지하고, 세션 없이 모두 0%로 확인된 배정은 제외한다.
+            OR: [{ progress: { none: {} } }, { progress: { some: { progress_percent: { gt: 0 } } } }],
+          },
+          select: { task: { select: { course_id: true } }, start_at: true, end_at: true },
+        }),
+      ]);
+      const measured = sessions.flatMap((s) => {
+        const events = s.events.map((e) => ({ type: e.type, at: iso(e.at) }));
+        return activeStudyIntervals(events, iso(until)).map((b) => ({ course_id: s.task.course_id, measured: true, ...b }));
+      });
+      return [
+        ...measured,
+        ...estimates.map((b) => ({ course_id: b.task.course_id, measured: false, start: b.start_at.getTime(), end: b.end_at.getTime() })),
+      ].filter((b) => b.end > from.getTime() && b.start < until.getTime() && b.start < b.end);
+    },
+
     /**
      * 재계획 결과 반영.
      * 구현 가정: 이미 끝난 배정(end ≤ now)은 기록으로 남기고, 앞으로의 배정 중 실행 중 세션이 없는 것만 새로 바꿉니다.
@@ -1167,84 +1171,6 @@ function buildRepository(db: Db, scope: Scope) {
       return rows.flatMap((r) => (r.block_id ? [{ block_id: r.block_id, progress_percent: r.progress_percent }] : []));
     },
 
-    // ── 추가 블록 요청 기록 (F09, #82) — 모두 소유자 범위 (PK = owner_id + request_id) ──
-
-    /** 조회만 (잠금 없음, 잠금 안에서는 r로 부르면 같은 트랜잭션) */
-    async getExtraRequest(ownerId: string, requestId: string): Promise<ExtraRequestRecord | null> {
-      const row = await c.extraRequest.findUnique({ where: { owner_id_request_id: { owner_id: ownerId, request_id: requestId } } });
-      return row ? toExtraRequest(row) : null;
-    },
-
-    /**
-     * 추가 요청 접수. 같은 사용자의 접수는 소유자 잠금으로 직렬화(exclusive) → 같은 request_id가 동시에 와도 둘째는 첫째가
-     * 커밋한 PENDING을 봄. 트랜잭션 안이라 P2002 뒤 다시 조회할 수 없으므로 삽입 전에 확인(#84).
-     *  - 없음 → PENDING·attempt 1로 만들고 CLAIMED
-     *  - 내용(text·course_id)이 다름 → RequestIdReusedError(409)
-     *  - COMPLETED → 저장된 결과를 돌려줌(에이전트 재호출 없음)
-     *  - PENDING이고 임대(EXTRA_CLAIM_LEASE_MS) 안 → ExtraRequestInProgressError(409)
-     *  - PENDING 임대 만료 또는 FAILED → attempt + 1, PENDING으로 이어받아 CLAIMED (실패한 시도는 아무것도 저장하지 않았음)
-     */
-    async claimExtraRequest(ownerId: string, input: ExtraRequestInput, nowInput: string): Promise<ExtraRequestClaim> {
-      const inp = ExtraRequestInput.parse(input);
-      const now = new Date(z.iso.datetime({ offset: true }).parse(nowInput));
-      const key = { owner_id_request_id: { owner_id: ownerId, request_id: inp.request_id } };
-      try {
-        return await exclusive(ownerId, async (tx): Promise<ExtraRequestClaim> => {
-          const row = await tx.extraRequest.findUnique({ where: key });
-          if (!row) {
-            await tx.extraRequest.create({
-              data: { owner_id: ownerId, request_id: inp.request_id, text: inp.text, course_id: inp.course_id, status: "PENDING", attempt: 1, claimed_at: now },
-            });
-            return { state: "CLAIMED", attempt: 1 };
-          }
-          const prev = toExtraRequest(row);
-          assertSameExtraRequest(prev, inp);
-          if (prev.status === "COMPLETED") return { state: "COMPLETED", record: prev };
-          if (prev.status === "PENDING" && row.claimed_at.getTime() + EXTRA_CLAIM_LEASE_MS > now.getTime()) {
-            throw new ExtraRequestInProgressError();
-          }
-          const attempt = prev.attempt + 1;
-          await tx.extraRequest.update({ where: key, data: { status: "PENDING", attempt, claimed_at: now, error_code: null, task_ids: [] } });
-          return { state: "CLAIMED", attempt };
-        });
-      } catch (e) {
-        // 잠금을 거치지 않은 경로와 겹쳐 PK에 걸린 경우 (정상 경로에서는 잠금 안 확인이 먼저 걸러 냄)
-        if (isUniqueViolation(e)) throw new ExtraRequestInProgressError();
-        throw e;
-      }
-    },
-
-    /**
-     * 처리 완료 표시 (task_ids는 순서 보존, 빈 배열 = 빈 결과). 이 시도(attempt)가 아직 PENDING일 때만 —
-     * 임대 만료로 다른 시도가 이어받았으면 ConflictError(서비스가 먼저 확인하므로 안전장치).
-     * 서비스는 블록 저장·재계획과 같은 잠금 트랜잭션(r)에서 부름 → 어느 하나라도 실패하면 함께 롤백.
-     */
-    async completeExtraRequest(ownerId: string, requestId: string, attempt: number, taskIds: string[], nowInput: string): Promise<ExtraRequestRecord> {
-      const now = new Date(z.iso.datetime({ offset: true }).parse(nowInput));
-      const ids = z.array(z.string().min(1)).parse(taskIds);
-      return exclusive(ownerId, async (tx) => {
-        const { count } = await tx.extraRequest.updateMany({
-          where: { owner_id: ownerId, request_id: requestId, status: "PENDING", attempt },
-          data: { status: "COMPLETED", task_ids: ids, completed_at: now, error_code: null },
-        });
-        if (count !== 1) throw new ConflictError("다른 시도가 이 추가 요청을 이어받았습니다. 같은 요청 ID로 다시 보내면 결과를 받습니다");
-        const row = await tx.extraRequest.findUniqueOrThrow({ where: { owner_id_request_id: { owner_id: ownerId, request_id: requestId } } });
-        return toExtraRequest(row);
-      });
-    },
-
-    /**
-     * 실패 표시 (진단용 error_code). 의도적으로 소유자 잠금 밖의 한 행 조건부 UPDATE — 실패 경로가 잠금 대기 409로 또 실패하지
-     * 않게 하고, 롤백된 트랜잭션과 무관하게 남게 함. 이 시도(attempt)가 아직 PENDING일 때만 바꾸고, 아니면(이어받은 다른 시도·
-     * 이미 완료·기록이 지워짐) 조용히 무시.
-     */
-    async failExtraRequest(ownerId: string, requestId: string, attempt: number, errorCode: string): Promise<void> {
-      await c.extraRequest.updateMany({
-        where: { owner_id: ownerId, request_id: requestId, status: "PENDING", attempt },
-        data: { status: "FAILED", error_code: errorCode },
-      });
-    },
-
     async listProgressRecords(ownerId: string, taskId?: string): Promise<ProgressRecord[]> {
       const rows = await c.progressRecord.findMany({
         where: { task: courseWhere(ownerId), ...(taskId ? { task_id: taskId } : {}) },
@@ -1287,16 +1213,6 @@ function buildRepository(db: Db, scope: Scope) {
         first.set(r.task_id, TaskCompletion.parse({ task_id: r.task_id, record_id: r.record_id, completed_at: iso(at), source }));
       }
       return [...first.values()];
-    },
-
-    /**
-     * 추가 블록 요청(F09)으로 만든 task_id (#96, 단원 학습 완료 판단에서 보강 학습을 가리는 데 씀). 소유자 범위, 조회만.
-     * 완료(COMPLETED)한 요청의 task_ids만 — 처리 중·실패한 요청은 블록을 저장하지 않았음.
-     * 구현 가정: 데모 초기화가 추가 요청 기록을 지우면(그때 블록도 함께 지워짐) 여기서도 빠짐.
-     */
-    async listSupplementalTaskIds(ownerId: string): Promise<string[]> {
-      const rows = await c.extraRequest.findMany({ where: { owner_id: ownerId, status: "COMPLETED" }, select: { task_ids: true } });
-      return rows.flatMap((r) => r.task_ids);
     },
   };
 }

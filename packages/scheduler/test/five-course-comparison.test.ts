@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { schedule, type ScheduleInput, type ScheduleResult } from "../src/index";
+import { studyDayKey } from "../src/study-day";
 import { schedule as original } from "./fixtures/baseline-909b0e9";
 import { fiveCourses } from "./fixtures/five-courses";
 import { compareRotation, variants } from "./fixtures/compare-interleaving";
@@ -25,7 +26,7 @@ function unitReturnCounts(input: ReturnType<typeof fiveCourses>, plan: ScheduleR
   for (const block of [...plan.blocks].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))) {
     const task = tasks.get(block.task_id)!;
     const unit = task.activity === "REVIEW" && units.get(task.series_id);
-    const next = unit ? JSON.stringify([day(block.start), task.course_id, unit.chapter_id]) : "";
+    const next = unit ? JSON.stringify([studyDayKey(block.start), task.course_id, unit.chapter_id]) : "";
     if (next !== group) sequence = [];
     group = next;
     if (!unit || block.split_index !== 0) continue;
@@ -69,7 +70,8 @@ function verifyCalendar(input: ScheduleInput, plan: ScheduleResult) {
   const tasks = new Map(input.tasks.map(t => [t.task_id, t]));
   const deadlines = new Map(input.courses.map(c => [c.course_id, Date.parse(c.exam_date + "T00:00:00+09:00")]));
   const first = new Map<string, number>(), last = new Map<string, number>(), minutes = new Map<string, number>();
-  let priorEnd = -Infinity, consecutive = 0;
+  let priorEnd = -Infinity, consecutive = 0, priorCourse = "", sameCourse = 0;
+  const returnAt = new Map<string, number>();
   for (const block of [...plan.blocks].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))) {
     const task = tasks.get(block.task_id)!;
     const start = Date.parse(block.start), end = Date.parse(block.end);
@@ -82,6 +84,12 @@ function verifyCalendar(input: ScheduleInput, plan: ScheduleResult) {
     expect(length % 10).toBe(0);
     consecutive += length;
     expect(consecutive).toBeLessThanOrEqual(60);
+    expect(start).toBeGreaterThanOrEqual(returnAt.get(task.course_id) ?? -Infinity);
+    if (start - priorEnd >= 60 * 60_000 || priorCourse !== task.course_id) sameCourse = 0;
+    sameCourse += length;
+    expect(sameCourse).toBeLessThanOrEqual(120);
+    if (sameCourse === 120) returnAt.set(task.course_id, end + 60 * 60_000);
+    priorCourse = task.course_id;
     priorEnd = end;
     if (!first.has(task.task_id)) first.set(task.task_id, start);
     last.set(task.task_id, end);

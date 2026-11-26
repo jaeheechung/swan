@@ -203,48 +203,6 @@ export const TaskCompletionSource = z.enum(["SESSION_END", "BLOCK_END", "RECORDE
 export const TaskCompletion = z.object({ task_id: Id, record_id: Id, completed_at: IsoDateTime, source: TaskCompletionSource });
 export type TaskCompletion = z.infer<typeof TaskCompletion>;
 
-// ───────────────────────── 추가 블록 요청 (F09, #82) ─────────────────────────
-
-/** 구현 가정(§11 추가 요청 통제, 이슈 #82 제안): 요청 텍스트 상한 2,000자 (trim 후, 메모 상한과 같음) */
-export const EXTRA_TEXT_MAX = 2000;
-
-/**
- * 추가 블록 요청 (사용자 입력, POST /api/extra-requests).
- * 구현 가정: request_id는 사용자마다 따로(같은 사용자 안에서만 유일), 형식은 ProgressSubmission과 같은 8~100자.
- * course_id를 생략·null로 보내면 최초 계획이 있는 과목 전체가 맥락. 다른 키는 거부(400).
- */
-export const ExtraRequestInput = z.strictObject({
-  request_id: z.string().min(8).max(100),
-  text: z.string().trim().min(1, "추가 요청 내용이 비어 있습니다").max(EXTRA_TEXT_MAX),
-  course_id: z
-    .string()
-    .min(1)
-    .max(200)
-    .nullish()
-    .transform((v) => v ?? null),
-});
-export type ExtraRequestInput = z.input<typeof ExtraRequestInput>;
-export type ParsedExtraRequest = z.output<typeof ExtraRequestInput>;
-
-export const ExtraRequestStatus = z.enum(["PENDING", "COMPLETED", "FAILED"]);
-export type ExtraRequestStatus = z.infer<typeof ExtraRequestStatus>;
-
-/** 구현 가정: 추가 블록 요청 기록 (§8.8 "추가 블록 요청" 참고안) */
-export const ExtraRequestRecord = z.object({
-  request_id: z.string(),
-  text: z.string(),
-  course_id: Id.nullable(),
-  status: ExtraRequestStatus,
-  attempt: z.number().int().positive(),
-  /** 이번 요청으로 만든 Task ID (순서 보존). COMPLETED일 때만 의미 */
-  task_ids: z.array(Id),
-  error_code: z.string().nullable(),
-  claimed_at: IsoDateTime,
-  completed_at: IsoDateTime.nullable(),
-  created_at: IsoDateTime,
-});
-export type ExtraRequestRecord = z.infer<typeof ExtraRequestRecord>;
-
 // ───────────────────────── 하루 정리 (F07·§4.7, #88) ─────────────────────────
 
 /**

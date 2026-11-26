@@ -8,8 +8,6 @@ import {
   ConflictError,
   CourseNotDeletableError,
   createRepository,
-  EXTRA_CLAIM_LEASE_MS,
-  ExtraRequestInProgressError,
   NotFoundError,
   PlanValidationError,
   type PlanAdditions,
@@ -774,6 +772,14 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
         ],
         holds: [{ task_id: "t-review", reason: "NO_CAPACITY" }],
       });
+      const from = new Date("2026-12-01T09:00:00Z"), until = new Date("2026-12-01T10:30:00Z");
+      expect(await repo.listStudyHistory(OWNER, from, until)).toEqual([{
+        course_id: course.course_id, measured: false, start: from.getTime(), end: Date.parse("2026-12-01T10:00:00Z"),
+      }]);
+      expect(await repo.listStudyHistory("other-owner", from, until)).toEqual([]);
+      const [past] = await repo.listScheduleBlocks(OWNER);
+      await repo.submitReview(OWNER, { request_id: "past-confirm-zero", items: [{ block_id: past!.block_id, progress_percent: 0 }] }, until.toISOString());
+      expect(await repo.listStudyHistory(OWNER, from, until)).toEqual([]);
       const r = await repo.replaceSchedule(OWNER, {
         now: "2026-12-01T10:30:00Z",
         blocks: [{ task_id: "t-recall", start: "2026-12-01T13:00:00Z", end: "2026-12-01T14:00:00Z", split_index: 0 }],
@@ -795,6 +801,10 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       await repo.startSession(OWNER, { task_id: "t-learn", block_id: blocks[0]!.block_id, at: "2026-12-01T09:05:00Z" });
       const locked = await repo.listLockedBlocks(OWNER, "2026-12-01T09:10:00Z");
       expect(locked.map((b) => b.block_id)).toEqual([blocks[0]!.block_id]);
+      const from = new Date("2026-12-01T09:00:00Z"), until = new Date("2026-12-01T09:10:00Z");
+      expect(await repo.listStudyHistory(OWNER, from, until)).toEqual([{
+        course_id: course.course_id, measured: true, start: Date.parse("2026-12-01T09:05:00Z"), end: until.getTime(),
+      }]);
       const r = await repo.replaceSchedule(OWNER, { now: "2026-12-01T09:10:00Z", blocks: [], holds: [] });
       expect(r.blocks.map((b) => b.block_id)).toEqual([blocks[0]!.block_id]);
     });
@@ -806,7 +816,15 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
         holds: [],
       });
       const s = await repo.startSession(OWNER, { task_id: "t-learn", block_id: blocks[0]!.block_id, at: "2026-12-01T09:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "PAUSE", "2026-12-01T09:05:00Z");
+      await repo.applyTimerEvent(OWNER, s.session_id, "RESUME", "2026-12-01T09:15:00Z");
       await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-12-01T09:20:00Z");
+      await repo.submitProgress(OWNER, { request_id: "zero-with-timer", task_id: "t-learn", session_id: s.session_id, progress_percent: 0 });
+      const from = new Date("2026-12-01T09:00:00Z"), until = new Date("2026-12-01T09:21:00Z");
+      expect(await repo.listStudyHistory(OWNER, from, until)).toEqual([
+        { course_id: course.course_id, measured: true, start: from.getTime(), end: Date.parse("2026-12-01T09:05:00Z") },
+        { course_id: course.course_id, measured: true, start: Date.parse("2026-12-01T09:15:00Z"), end: Date.parse("2026-12-01T09:20:00Z") },
+      ]);
       const r = await repo.replaceSchedule(OWNER, { now: "2026-12-01T09:21:00Z", blocks: [], holds: [] });
       expect(r.blocks).toEqual([expect.objectContaining({ block_id: blocks[0]!.block_id, end: "2026-12-01T09:21:00.000Z" })]);
       expect((await repo.getSession(OWNER, s.session_id)).block_id).toBe(blocks[0]!.block_id);
@@ -818,97 +836,6 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       await expect(repo.replaceAvailability(OWNER, [{ start: "2026-12-01T22:00:00+09:00", end: "2026-12-01T19:00:00+09:00" }])).rejects.toThrow();
     });
   });
-  describe("추가 블록 요청 기록 (F09, #82)", () => {
-    const T0 = "2026-12-01T09:00:00.000Z";
-    const later = (ms: number) => new Date(new Date(T0).getTime() + ms).toISOString();
-    const req = (extra: Partial<{ request_id: string; text: string; course_id: string | null }> = {}) => ({
-      request_id: "extra-req-0001",
-      text: "블랙-숄즈 인출 한 번 더",
-      course_id: course.course_id,
-      ...extra,
-    });
-
-    it("처음 접수는 PENDING·attempt 1, 원문(trim)·과목이 저장된다", async () => {
-      const claim = await repo.claimExtraRequest(OWNER, req({ text: "  블랙-숄즈 인출 한 번 더  " }), T0);
-      expect(claim).toEqual({ state: "CLAIMED", attempt: 1 });
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0001")).toMatchObject({
-        status: "PENDING",
-        attempt: 1,
-        text: "블랙-숄즈 인출 한 번 더",
-        course_id: course.course_id,
-        task_ids: [],
-        error_code: null,
-        claimed_at: T0,
-        completed_at: null,
-      });
-    });
-
-    it("처리 중 같은 request_id 접수는 ExtraRequestInProgressError", async () => {
-      await repo.claimExtraRequest(OWNER, req(), T0);
-      await expect(repo.claimExtraRequest(OWNER, req(), later(1000))).rejects.toBeInstanceOf(ExtraRequestInProgressError);
-    });
-
-    it("같은 request_id에 다른 text·course_id면 RequestIdReusedError", async () => {
-      await repo.claimExtraRequest(OWNER, req(), T0);
-      await expect(repo.claimExtraRequest(OWNER, req({ text: "다른 요청" }), T0)).rejects.toBeInstanceOf(RequestIdReusedError);
-      await expect(repo.claimExtraRequest(OWNER, req({ course_id: null }), T0)).rejects.toBeInstanceOf(RequestIdReusedError);
-    });
-
-    it("완료 후 접수는 COMPLETED 기록(task_ids 순서 그대로)을 돌려준다", async () => {
-      await repo.claimExtraRequest(OWNER, req(), T0);
-      const done = await repo.completeExtraRequest(OWNER, "extra-req-0001", 1, ["t-b", "t-a"], later(5000));
-      expect(done).toMatchObject({ status: "COMPLETED", task_ids: ["t-b", "t-a"], completed_at: later(5000) });
-      const again = await repo.claimExtraRequest(OWNER, req(), later(10 * EXTRA_CLAIM_LEASE_MS));
-      expect(again).toEqual({ state: "COMPLETED", record: done });
-    });
-
-    it("실패 후 접수는 attempt 2로 다시 PENDING, error_code가 지워진다", async () => {
-      await repo.claimExtraRequest(OWNER, req(), T0);
-      await repo.failExtraRequest(OWNER, "extra-req-0001", 1, "AGENT_OUTPUT");
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0001")).toMatchObject({ status: "FAILED", error_code: "AGENT_OUTPUT" });
-      expect(await repo.claimExtraRequest(OWNER, req(), later(1000))).toEqual({ state: "CLAIMED", attempt: 2 });
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0001")).toMatchObject({ status: "PENDING", attempt: 2, error_code: null, claimed_at: later(1000) });
-    });
-
-    it("임대(2분)가 지난 PENDING은 attempt+1로 이어받고, 옛 attempt의 완료는 ConflictError·실패 표시는 무시된다", async () => {
-      await repo.claimExtraRequest(OWNER, req(), T0);
-      await expect(repo.claimExtraRequest(OWNER, req(), later(EXTRA_CLAIM_LEASE_MS - 1))).rejects.toBeInstanceOf(ExtraRequestInProgressError);
-      expect(await repo.claimExtraRequest(OWNER, req(), later(EXTRA_CLAIM_LEASE_MS))).toEqual({ state: "CLAIMED", attempt: 2 });
-      await expect(repo.completeExtraRequest(OWNER, "extra-req-0001", 1, ["t-old"], later(EXTRA_CLAIM_LEASE_MS + 1))).rejects.toBeInstanceOf(ConflictError);
-      await repo.failExtraRequest(OWNER, "extra-req-0001", 1, "INTERNAL");
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0001")).toMatchObject({ status: "PENDING", attempt: 2, error_code: null, task_ids: [] });
-      const done = await repo.completeExtraRequest(OWNER, "extra-req-0001", 2, ["t-new"], later(EXTRA_CLAIM_LEASE_MS + 2));
-      expect(done).toMatchObject({ status: "COMPLETED", attempt: 2, task_ids: ["t-new"] });
-    });
-
-    it("다른 사용자는 같은 request_id를 따로 쓴다 (조회도 섞이지 않음)", async () => {
-      await repo.claimExtraRequest(OWNER, req(), T0);
-      expect(await repo.claimExtraRequest(OTHER, req({ text: "B의 요청", course_id: null }), T0)).toEqual({ state: "CLAIMED", attempt: 1 });
-      expect((await repo.getExtraRequest(OWNER, "extra-req-0001"))!.text).toBe("블랙-숄즈 인출 한 번 더");
-      expect((await repo.getExtraRequest(OTHER, "extra-req-0001"))!.text).toBe("B의 요청");
-      await repo.failExtraRequest(OTHER, "extra-req-0001", 1, "INTERNAL");
-      expect((await repo.getExtraRequest(OWNER, "extra-req-0001"))!.status).toBe("PENDING");
-      expect(await repo.getExtraRequest(OWNER, "missing-req-01")).toBeNull();
-    });
-
-    it("같은 request_id 동시 접수 2건 → 하나만 CLAIMED, 다른 하나는 처리 중", async () => {
-      const results = await Promise.allSettled([repo.claimExtraRequest(OWNER, req(), T0), repo.claimExtraRequest(OWNER, req(), T0)]);
-      const ok = results.filter((r) => r.status === "fulfilled");
-      const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
-      expect(ok).toHaveLength(1);
-      expect(failed).toHaveLength(1);
-      expect(failed[0]!.reason).toBeInstanceOf(ExtraRequestInProgressError);
-    });
-
-    it("데모 초기화(resetUserData)는 추가 요청 기록도 지운다", async () => {
-      await repo.claimExtraRequest(OWNER, req(), T0);
-      await repo.claimExtraRequest(OTHER, req({ course_id: null }), T0);
-      await repo.resetUserData(OWNER);
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0001")).toBeNull();
-      expect(await repo.getExtraRequest(OTHER, "extra-req-0001")).not.toBeNull();
-    });
-  });
-
   describe("하루 정리 (F07·§4.7, #88)", () => {
     const NOW = "2026-12-01T13:00:00.000Z";
     let blk: Record<"a" | "b" | "c" | "f", string>;

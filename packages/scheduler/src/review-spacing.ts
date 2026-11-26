@@ -1,15 +1,16 @@
 import type { Task } from "@swan/contracts";
 import type { AvailabilityWindow, ScheduleBlock, ScheduleInput, ScheduleResult } from "./index";
 import { completionTimes, koreaDay, koreaMidnight, reviewAnchor, reviewTargetDay, singleUnit } from "./review-target";
+import { respectsStudyLimits } from "./study-limits";
 
 type Allocate = (input: ScheduleInput) => ScheduleResult;
+type FitReview = (task: Task, occupied: ScheduleBlock[], after: number, before: number) => ScheduleBlock[];
 const iso = (at: number) => new Date(at).toISOString();
 const timeOrder = (a: ScheduleBlock, b: ScheduleBlock) => Date.parse(a.start) - Date.parse(b.start);
-const REST = 10 * 60_000;
 
-function freeWindows(windows: AvailabilityWindow[], occupied: ScheduleBlock[], after: number, before: number, padding: number) {
+function freeWindows(windows: AvailabilityWindow[], occupied: ScheduleBlock[], after: number, before: number) {
   const free: AvailabilityWindow[] = [];
-  const busy = occupied.map((block) => [Date.parse(block.start) - padding, Date.parse(block.end) + padding] as const);
+  const busy = occupied.map((block) => [Date.parse(block.start), Date.parse(block.end)] as const);
   for (const window of windows) {
     let start = Math.max(after, Date.parse(window.start));
     const end = Math.min(before, Date.parse(window.end));
@@ -22,32 +23,6 @@ function freeWindows(windows: AvailabilityWindow[], occupied: ScheduleBlock[], a
     if (start < end) free.push({ start: iso(start), end: iso(end) });
   }
   return free;
-}
-
-/** Moving into an empty gap must also preserve the rest on both sides of the inserted work. */
-function respectsBreaks(occupied: ScheduleBlock[], added: ScheduleBlock[]) {
-  let last = -Infinity, study = 0, touchesAdded = false;
-  const addedIds = new Set(added.map((b) => b.task_id));
-  for (const block of [...occupied, ...added].sort(timeOrder)) {
-    const start = Date.parse(block.start), end = Date.parse(block.end);
-    if (start - last >= REST) { study = 0; touchesAdded = false; }
-    if (start < last) return false;
-    study += end - start;
-    touchesAdded ||= addedIds.has(block.task_id);
-    if (touchesAdded && study > 60 * 60_000) return false;
-    last = end;
-  }
-  return true;
-}
-
-/** Keep all incumbent work; fit this review through the normal allocator, with all occupied intervals removed. */
-function fit(input: ScheduleInput, allocate: Allocate, task: Task, occupied: ScheduleBlock[], after: number, before: number) {
-  for (const padding of [0, REST]) {
-    const windows = freeWindows(input.windows, occupied, after, before, padding);
-    const { blocks } = allocate({ ...input, tasks: [task], windows, completedUnitIds: task.required_unit_ids });
-    if (blocks.length && respectsBreaks(occupied, blocks)) return blocks;
-  }
-  return [];
 }
 
 function rankedDays(windows: AvailabilityWindow[], floor: number, deadline: number, target: number | undefined) {
@@ -84,6 +59,16 @@ export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, all
     groups.set(key, group);
   }
 
+  const courseIds = new Map(input.tasks.map(t => [t.task_id, t.course_id]));
+  const validCalendar = (calendar: ScheduleBlock[]) => respectsStudyLimits(calendar, courseIds, input.preservedStudyBlocks);
+  // Place the review around fixed work, counting study and rests on both sides of each free window.
+  const fit: FitReview = (task, occupied, after, before) => {
+    const windows = freeWindows(input.windows, occupied, after, before);
+    if (!windows.length) return [];
+    const fixed = occupied.map(b => ({ start: b.start, end: b.end, course_id: courseIds.get(b.task_id)! }));
+    return allocate({ ...input, tasks: [task], windows, completedUnitIds: task.required_unit_ids,
+      preservedStudyBlocks: [...(input.preservedStudyBlocks ?? []), ...fixed] }).blocks;
+  };
   let blocks = baseline.blocks;
   const unplaced = [...baseline.unplaced];
   for (const group of groups.values()) {
@@ -118,14 +103,14 @@ export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, all
       let found = false;
       for (const day of ranked) {
         const busy = [...occupied, ...placed].sort(timeOrder);
-        const candidate = fit(input, allocate, task, busy, Math.max(floor, koreaMidnight(day)), deadline);
+        const candidate = fit(task, busy, Math.max(floor, koreaMidnight(day)), deadline);
         if (!candidate.length || koreaDay(Date.parse(candidate[0]!.start)) !== day) continue;
         // A better first date must still leave room for the already allocated subsequent rounds.
         let tail = [...busy, ...candidate].sort(timeOrder);
         let end = Date.parse(candidate.at(-1)!.end);
         let covered = true;
         for (const later of chain.slice(i + 1)) {
-          const next = fit(input, allocate, later, tail, end, deadline);
+          const next = fit(later, tail, end, deadline);
           if (!next.length) { covered = false; break; }
           end = Date.parse(next.at(-1)!.end);
           tail = [...tail, ...next].sort(timeOrder);
@@ -139,8 +124,10 @@ export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, all
       }
       if (!found) { valid = false; break; }
     }
-    if (valid) blocks = [...occupied, ...placed].sort(timeOrder);
-    else {
+    if (valid) {
+      const trial = [...occupied, ...placed].sort(timeOrder);
+      if (validCalendar(trial)) blocks = trial;
+    } else {
       // Keep existing assignments when safe. Never leave a held/missing anchor or a late start as a valid dependency.
       const oldEnds = completionTimes(input.tasks, input.completedTaskEnds, blocks);
       for (const task of chain) {
@@ -156,11 +143,13 @@ export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, all
       }
     }
   }
-  return resolveReviewContention(input, { ...baseline, blocks, unplaced }, allocate);
+  if (!validCalendar(blocks)) return baseline;
+  return resolveReviewContention(input, { ...baseline, blocks, unplaced }, fit, validCalendar);
 }
 
 /** Compare concrete alternative placements for two reviews. All other assigned work remains reserved. */
-function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, allocate: Allocate): ScheduleResult {
+function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, fit: FitReview,
+  validCalendar: (blocks: ScheduleBlock[]) => boolean): ScheduleResult {
   const byId = new Map(input.tasks.map((t) => [t.task_id, t]));
   const courses = new Map(input.courses.map((c) => [c.course_id, c]));
   const flagged = new Set(input.reviewNeededUnitIds ?? []);
@@ -233,7 +222,7 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
     }
     const target = state.targets.get(task.task_id);
     for (const day of rankedDays(input.windows, floor, deadline, target)) {
-      const candidate = fit(input, allocate, task, occupied, Math.max(floor, koreaMidnight(day)), deadline);
+      const candidate = fit(task, occupied, Math.max(floor, koreaMidnight(day)), deadline);
       if (candidate.length && koreaDay(Date.parse(candidate[0]!.start)) === day) return candidate;
     }
     return [];
@@ -268,7 +257,7 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
       const trial = [...reserved, ...second].sort(timeOrder);
       const next = facts(trial), contestants = [task, other];
       const seatDay = koreaDay(occupiedStart);
-      if (!isBetter(score(next, contestants, seatDay), score(state, contestants, seatDay))) continue;
+      if (!isBetter(score(next, contestants, seatDay), score(state, contestants, seatDay)) || !validCalendar(trial)) continue;
       blocks = trial;
       state = next;
       break;

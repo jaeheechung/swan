@@ -3,7 +3,7 @@ import type { ScheduleBlock, ScheduleInput, ScheduleResult } from "./index";
 import { nextReview } from "./interleaving";
 import { completionTimes, koreaDay, reviewAnchor, reviewTargetDay, singleUnit } from "./review-target";
 
-const STEP = 10 * 60_000;
+import { STEP, StudyTimeline } from "./study-limits";
 const priority = { HIGH: 0, NORMAL: 1, LOW: 2 };
 const iso = (t: number) => new Date(t).toISOString();
 
@@ -71,7 +71,9 @@ export function reservationDraft(input: ScheduleInput, ticks: number[], mandator
   const ends = completionTimes(input.tasks, input.completedTaskEnds, []);
   const blocks: ScheduleBlock[] = [];
   const splits = new Map<string, number>();
+  const timeline = new StudyTimeline(input.preservedStudyBlocks);
   function place(t: Task, start: number, n: number, complete: boolean) {
+    timeline.place(t.course_id, start, n * STEP);
     const end = start + n * STEP;
     const last = blocks.at(-1);
     if (last?.task_id === t.task_id && Date.parse(last.end) === start) last.end = iso(end);
@@ -86,6 +88,7 @@ export function reservationDraft(input: ScheduleInput, ticks: number[], mandator
   }
   for (let i = 0; i < ticks.length;) {
     const now = ticks[i]!;
+    timeline.advance(now);
     const candidates = [...remaining].filter(t => ready(t) && now < deadline(t));
     if (!queue.length && !candidates.length) break;
     const free = ticks.slice(i);
@@ -115,7 +118,8 @@ export function reservationDraft(input: ScheduleInput, ticks: number[], mandator
     const options: Candidate[] = [];
     for (const t of candidates) {
       const size = length(t);
-      const starts = startsFor(size).filter(at => at + size * STEP <= deadline(t));
+      const starts = startsFor(size).filter(at => at + size * STEP <= deadline(t) &&
+        (at !== now || timeline.capacity(t.course_id, now, size * STEP) === size * STEP));
       if (!starts.length) continue;
       const target = reviewTargetDay(t, input.tasks, ends, courses.get(t.course_id)!.exam_date) ?? koreaDay(now);
       const error = (at: number) => Math.abs(koreaDay(at) - target);
@@ -152,7 +156,7 @@ export function reservationDraft(input: ScheduleInput, ticks: number[], mandator
       i += size;
       continue;
     }
-    const t = queue.find(t => now + STEP <= deadline(t) && ready(t));
+    const t = queue.find(t => now + STEP <= deadline(t) && ready(t) && timeline.capacity(t.course_id, now, STEP) >= STEP);
     if (t) {
       const left = demand.get(t.task_id)! - 1;
       place(t, now, 1, left === 0);

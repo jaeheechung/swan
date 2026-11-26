@@ -2,8 +2,10 @@
 // 하루 마무리 — 디자인: docs/design/stone (10 쌓는 중 · 11b 산길)
 // 오늘의 돌이 떨어져 탑으로 쌓이고(애니메이션), 지난 날의 탑과 함께 시험(정상)으로 가는 산길 위에 놓임.
 // 표시만 함: 수행률·잔여율은 바꾸지 않음. 기록 안 한 배정은 '기록 필요'로 따로 셈 (미기록 ≠ 미수행)
+import { studyDayKey } from "@swan/scheduler/study-day";
 import type { Course } from "@swan/contracts";
 import { daysBetween, formatDateLong, formatDayKey, kstDateKey } from "@/lib/client/format";
+import { groupStudyDays } from "@/lib/client/study-days";
 import type { ScheduleView } from "@/lib/server/views";
 import { useCourseColor } from "../course-colors";
 import { Sprout, StoneG } from "../stone";
@@ -35,28 +37,27 @@ const SUMMIT = 960;
 
 export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: ScheduleView; courses: Course[]; onBack: () => void; onTomorrow: () => void }) {
   const courseColor = useCourseColor();
-  const todayKey = kstDateKey(view.now);
-  const byDay = new Map<string, Block[]>();
-  for (const b of view.blocks) byDay.set(kstDateKey(b.start), [...(byDay.get(kstDateKey(b.start)) ?? []), b]);
-  const todayAll = byDay.get(todayKey) ?? [];
+  const todayKey = studyDayKey(view.now);
+  const calendarDate = kstDateKey(view.now);
+  const byDay = groupStudyDays(view.blocks);
+  const todayAll = byDay.get(todayKey)?.starts ?? [];
   // 아직 시작 전인 배정은 탑에 올리지 않음 (쌓인 돌 = 지났거나 진행 중인 배정)
   const nowMs = new Date(view.now).getTime();
   const today = todayAll.filter((b) => new Date(b.start).getTime() <= nowMs);
   const upcoming = todayAll.length - today.length;
-  const past = [...byDay.keys()].filter((k) => k < todayKey).sort().slice(-4);
-  const future = [...byDay.keys()].filter((k) => k > todayKey).sort();
+  const startDays = [...byDay.keys()].filter((k) => byDay.get(k)!.starts.length > 0).sort();
+  const past = startDays.filter((k) => k < todayKey).slice(-4);
+  const future = startDays.filter((k) => k > todayKey);
 
   const states = today.map(stateOf);
   const count = (s: State) => states.filter((x) => x === s).length;
   const carried = new Set(today.filter((b) => b.task.remaining_percent > 0).map((b) => b.task_id)).size;
-  const studied = (k: string) => (byDay.get(k) ?? []).some((b) => b.review_status === "RECORDED");
+  const studied = (k: string) => (byDay.get(k)?.starts ?? []).some((b) => b.review_status === "RECORDED");
   // 연속으로 쌓은 날: 오늘(기록이 있으면)부터 거꾸로, 기록이 있는 날이 이어진 만큼
+  const previousDate = (key: string) => new Date(Date.parse(key) - 86_400_000).toISOString().slice(0, 10);
   let streak = 0;
-  for (let k = studied(todayKey) ? todayKey : kstDateKey(new Date(Date.parse(`${todayKey}T00:00:00Z`) - 86_400_000).toISOString()); studied(k); ) {
-    streak++;
-    k = new Date(Date.parse(`${k}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
-  }
-  const exam = courses.filter((c) => c.exam_date >= todayKey).sort((a, b) => a.exam_date.localeCompare(b.exam_date))[0];
+  for (let k = studied(todayKey) ? todayKey : previousDate(todayKey); studied(k); k = previousDate(k)) streak++;
+  const exam = courses.filter((c) => c.exam_date >= calendarDate).sort((a, b) => a.exam_date.localeCompare(b.exam_date))[0];
 
   // 산 그림
   let ridge = `M0,560 L0,${RIDGE[0]![1]}`;
@@ -86,6 +87,8 @@ export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: Sc
             y={cy}
             r={rr}
             seed={b.block_id}
+            minutes={(new Date(b.end).getTime() - new Date(b.start).getTime()) / 60_000}
+            lie
             fill={(100 - b.task.remaining_percent) / 100}
             color={courseColor(b.task.course_id)}
             memo={!!b.task.resume_note && drop}
@@ -103,7 +106,7 @@ export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: Sc
   return (
     <section className="dayend">
       <div className="dayend-text">
-        <span className="label">{formatDateLong(view.now)}</span>
+        <span className="label">{formatDateLong(todayKey)} 학습일</span>
         <h1 className="hero-title">돌 {today.length}개를 쌓았어요</h1>
         <div className="stats-row" style={{ marginTop: 18 }}>
           <div><span className="label">완료</span><strong className="num">{count("done")}</strong></div>
@@ -131,21 +134,21 @@ export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: Sc
             <line x1={SUMMIT} y1={ridgeY(SUMMIT) + 4} x2={SUMMIT} y2={ridgeY(SUMMIT) - 44} stroke="var(--ink)" strokeWidth={2} strokeLinecap="round" />
             <path d={`M${SUMMIT},${ridgeY(SUMMIT) - 44} L${SUMMIT + 26},${ridgeY(SUMMIT) - 36} L${SUMMIT},${ridgeY(SUMMIT) - 28} Z`} fill="#fff" stroke="var(--ink)" strokeWidth={1.8} strokeLinejoin="round" />
             <text x={SUMMIT + 34} y={ridgeY(SUMMIT) - 40} className="svg-label strong">{formatDayKey(exam.exam_date)} {exam.name} 시험</text>
-            <text x={SUMMIT + 34} y={ridgeY(SUMMIT) - 22} className="svg-label">정상까지 {daysBetween(todayKey, exam.exam_date)}일</text>
+            <text x={SUMMIT + 34} y={ridgeY(SUMMIT) - 22} className="svg-label">정상까지 {daysBetween(calendarDate, exam.exam_date)}일</text>
           </g>
         )}
 
         {future.slice(0, 8).map((k, i) => {
-          const b = byDay.get(k)![0]!;
+          const b = byDay.get(k)!.starts[0]!;
           const x = futureXs[i]!;
-          return <StoneG key={k} x={x} y={base(x) - 7} r={6} seed={`fut-${k}`} fill={0} color={courseColor(b.task.course_id)} />;
+          return <StoneG key={k} x={x} y={base(x) - 7} r={6} seed={`fut-${k}`} minutes={(new Date(b.end).getTime() - new Date(b.start).getTime()) / 60_000} lie fill={0} color={courseColor(b.task.course_id)} />;
         })}
 
         {past.map((k, i) => {
           const x = pastX[i]!;
           return (
             <g key={k}>
-              {tower(byDay.get(k)!, x, () => 9, false)}
+              {tower(byDay.get(k)!.starts, x, () => 9, false)}
               <text x={x} y={base(x) + 26} textAnchor="middle" className="svg-label num">{formatDayKey(k)}</text>
               {studied(k) && <Sprout x={x + 22} y={base(x) + 1} />}
             </g>
@@ -153,7 +156,7 @@ export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: Sc
         })}
 
         <g>
-          {tower(today, TX, (b) => 10 + Math.min(4, (new Date(b.end).getTime() - new Date(b.start).getTime()) / 900_000), true)}
+          {tower(today, TX, () => 11, true)}
           <text x={TX} y={base(TX) + 26} textAnchor="middle" className="svg-label strong">오늘</text>
           {studied(todayKey) && [0, 1, 2].slice(0, Math.min(3, streak)).map((j) => <Sprout key={j} x={TX + 26 + j * 17} y={base(TX) + 1} k={1.2} />)}
         </g>

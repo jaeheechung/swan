@@ -9,7 +9,6 @@ import {
   CourseNotDeletableError,
   createPrismaClient,
   createRepository,
-  ExtraRequestInProgressError,
   NotFoundError,
   PlanValidationError,
   type Repository,
@@ -24,9 +23,6 @@ import {
   CoreConflictStaleError,
   deleteCourse,
   EMPTY_RESULT_KEPT_WARNING,
-  EXTRA_EMPTY_MESSAGE,
-  EXTRA_MAX_NEW_TASKS,
-  ExtraRequestLimitError,
   getOverview,
   getScheduleView,
   getTaskDetail,
@@ -34,7 +30,6 @@ import {
   NotInConflictError,
   PROBLEM_LIST_REMOVED_WARNING,
   replan,
-  requestExtraBlocks,
   saveAvailabilityAndReplan,
   saveCalendarBusyAndReplan,
   saveWeeklyAvailabilityAndReplan,
@@ -765,319 +760,6 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     });
   });
 
-  describe("추가 블록 요청 (F09, #82)", () => {
-    const req = (request_id: string, text = "블랙-숄즈 인출 연습을 한 번 더 하고 싶어요", course_id?: string | null) => ({ request_id, text, course_id });
-    const extra = (body: ReturnType<typeof req>, a: SwanAgent = agent, now = at("08:00"), r: Repository = repo, owner = OWNER) =>
-      requestExtraBlocks(r, a, owner, body, now);
-    const taskCount = async (owner = OWNER) => (await repo.loadPlanData(owner)).tasks.length;
-
-    /** buildExtraTasks 호출 수를 세는 에이전트 */
-    const countingExtra = (inner: SwanAgent = agent) => {
-      const calls = { n: 0, courses: [] as string[][] };
-      const a: SwanAgent = {
-        ...inner,
-        buildExtraTasks: (ctx, existing, text) => {
-          calls.n++;
-          calls.courses.push(ctx.courses.map((c) => c.course_id));
-          return inner.buildExtraTasks(ctx, existing, text);
-        },
-      };
-      return { agent: a, calls };
-    };
-    /** buildExtraTasks(LLM)에서 멈춰 있는 에이전트: entered는 들어왔을 때, release로 계속 */
-    const gatedExtra = (inner: SwanAgent = agent) => {
-      let release!: () => void;
-      let entered!: () => void;
-      const gate = new Promise<void>((r) => (release = r));
-      const enteredP = new Promise<void>((r) => (entered = r));
-      const a: SwanAgent = {
-        ...inner,
-        async buildExtraTasks(...args) {
-          entered();
-          await gate;
-          return inner.buildExtraTasks(...args);
-        },
-      };
-      return { agent: a, entered: enteredP, release };
-    };
-    /** mock 결과를 바탕으로 같은 시리즈의 다음 차수 n개를 만드는 에이전트 (검증 래퍼 포함) */
-    const manyTasksAgent = (n: number): SwanAgent => {
-      const raw = createMockAgent();
-      return withValidation({
-        ...raw,
-        async buildExtraTasks(ctx, existing, text) {
-          const one = await raw.buildExtraTasks(ctx, existing, text);
-          const base = one.tasks[0]!;
-          const m = one.meta[0]!;
-          const ids = Array.from({ length: n }, (_, i) => `${base.task_id}-${i}`);
-          return {
-            tasks: ids.map((task_id, i) => ({
-              ...base,
-              task_id,
-              round_no: base.round_no + i,
-              items: base.items.map((it) => ({ ...it, item_id: `${it.item_id}-${i}`, task_id })),
-            })),
-            meta: ids.map((task_id) => ({ ...m, task_id })),
-          };
-        },
-      });
-    };
-    /** 래퍼를 거치는 에이전트 — inner의 buildExtraTasks만 바꿈 */
-    const rawExtra = (fn: SwanAgent["buildExtraTasks"]): SwanAgent => withValidation({ ...createMockAgent(), buildExtraTasks: fn });
-
-    it("언제든 추가 학습을 요청 — 새 블록이 GET /api/overview(getOverview)에 나오고 배정 또는 보류 후보로 나타난다, 배정은 60분 이하·지금 이후 가용시간 안", async () => {
-      const now = at("08:00");
-      const r = await extra(req("extra-req-0001"), agent, now);
-      expect(r).toMatchObject({ request_id: "extra-req-0001", duplicate: false, message: null });
-      expect(r.added).toHaveLength(1);
-      const added = r.added[0]!;
-      expect(added.task).toMatchObject({ tier: "EXTRA", activity: "RECALL", remaining_percent: 100, resume_note: null });
-      expect(added.task.instruction_text).toContain("블랙-숄즈 인출 연습");
-      // 가용시간(10시간)이 넉넉해 실제로 배치됨 — 아래 블록 검사가 빈 루프로 지나가지 않게 배정을 단언
-      expect(added.placement).toBe("SCHEDULED");
-      expect(added.blocks.length).toBeGreaterThan(0);
-
-      const overview = await getOverview(repo, OWNER, now);
-      const found = overview.courses.flatMap((c) => c.activities.flatMap((a) => a.tasks)).find((t) => t.task_id === added.task.task_id);
-      expect(found).toBeDefined();
-      expect(found!.future_block_count).toBeGreaterThan(0);
-      expect(found!.hold).toBeNull();
-
-      const windows = await repo.listAvailability(OWNER);
-      for (const b of added.blocks) {
-        expect(minutes(b)).toBeLessThanOrEqual(60);
-        expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(now.getTime());
-        expect(windows.some((w) => w.start <= b.start && b.end <= w.end)).toBe(true);
-      }
-      expect(blocksOf(r.schedule, added.task.task_id).map((b) => b.block_id)).toEqual(added.blocks.map((b) => b.block_id));
-    });
-
-    it("추가 요청 후에도 기존 블록의 잔여율·메모·실행 기록은 변하지 않는다", async () => {
-      const first = initial.blocks[0]!;
-      const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:00").toISOString() });
-      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("09:40").toISOString());
-      await submitProgressAndReplan(
-        repo,
-        OWNER,
-        { request_id: "req-before-extra", task_id: first.task_id, session_id: s.session_id, progress_percent: 70, note: "5번 다시" },
-        at("09:41"),
-      );
-      const snapshot = async () => ({
-        tasks: (await repo.loadPlanData(OWNER)).tasks,
-        records: await repo.listProgressRecords(OWNER),
-        totals: await repo.sessionTotals(OWNER),
-        session: await repo.getSession(OWNER, s.session_id),
-      });
-      const before = await snapshot();
-      const r = await extra(req("extra-req-0002"), agent, at("09:42"));
-      const after = await snapshot();
-      const newIds = new Set(r.added.map((a) => a.task.task_id));
-      expect(after.tasks.filter((t) => !newIds.has(t.task_id))).toEqual(before.tasks);
-      expect(after.tasks.find((t) => t.task_id === first.task_id)).toMatchObject({ remaining_percent: 30, resume_note: "5번 다시" });
-      expect(after.records).toEqual(before.records);
-      expect(after.totals).toEqual(before.totals);
-      expect(after.session).toEqual(before.session);
-    });
-
-    it("같은 request_id 재전송은 에이전트를 다시 부르지 않고 처음 결과를 돌려준다", async () => {
-      const spy = countingExtra();
-      const first = await extra(req("extra-req-0003"), spy.agent);
-      const count = await taskCount();
-      const again = await extra(req("extra-req-0003"), spy.agent, at("08:05"));
-      expect(spy.calls.n).toBe(1);
-      expect(again.duplicate).toBe(true);
-      expect(again.added.map((a) => a.task.task_id)).toEqual(first.added.map((a) => a.task.task_id));
-      expect(await taskCount()).toBe(count);
-    });
-
-    it("처리 중 같은 request_id 재전송은 409(REQUEST_IN_PROGRESS)이고 에이전트는 한 번만 불린다", async () => {
-      const spy = countingExtra();
-      const g = gatedExtra(spy.agent);
-      const pending = extra(req("extra-req-0004"), g.agent);
-      await g.entered;
-      await expect(extra(req("extra-req-0004"), spy.agent)).rejects.toBeInstanceOf(ExtraRequestInProgressError);
-      g.release();
-      const first = await pending;
-      expect(first.duplicate).toBe(false);
-      const third = await extra(req("extra-req-0004"), spy.agent);
-      expect(third.duplicate).toBe(true);
-      expect(third.added.map((a) => a.task.task_id)).toEqual(first.added.map((a) => a.task.task_id));
-      expect(spy.calls.n).toBe(1);
-    });
-
-    it("같은 request_id에 다른 내용이면 409(REQUEST_ID_REUSED), 에이전트 호출 없음", async () => {
-      const spy = countingExtra();
-      await extra(req("extra-req-0005"), spy.agent);
-      await expect(extra(req("extra-req-0005", "다른 요청"), spy.agent)).rejects.toBeInstanceOf(RequestIdReusedError);
-      await expect(extra(req("extra-req-0005", undefined, course.course_id), spy.agent)).rejects.toBeInstanceOf(RequestIdReusedError);
-      expect(spy.calls.n).toBe(1);
-    });
-
-    it("다른 사용자가 같은 request_id를 써도 각자 블록이 만들어진다", async () => {
-      const OTHER = "owner-web-2";
-      await repo.ensureUser(OTHER, "다른 사용자");
-      const c = await repo.createCourse(OTHER, { name: "통계학", exam_date: "2026-12-20", priority_level: "NORMAL" });
-      await submitExternalSource(repo, agent, OTHER, { course_id: c.course_id, kind: "SYLLABUS", text: "Ch.1 확률 ..." });
-      await repo.replaceAvailability(OTHER, [{ start: "2026-12-01T09:00:00Z", end: "2026-12-01T13:00:00Z" }]);
-      await buildInitialPlan(repo, agent, OTHER, undefined, at("00:00"));
-
-      const spy = countingExtra();
-      const mine = await extra(req("extra-req-shared"), spy.agent);
-      const theirs = await extra(req("extra-req-shared"), spy.agent, at("08:00"), repo, OTHER);
-      expect(spy.calls.n).toBe(2);
-      expect([mine.duplicate, theirs.duplicate]).toEqual([false, false]);
-      expect(theirs.added[0]!.task.course_id).toBe(c.course_id);
-      expect(theirs.added[0]!.task.task_id).not.toBe(mine.added[0]!.task.task_id);
-    });
-
-    it("상한(10개)을 넘는 출력은 저장되지 않고 422(EXTRA_LIMIT), 같은 ID 재전송은 다시 시도한다, 10개는 저장된다", async () => {
-      const count = await taskCount();
-      const over = countingExtra(manyTasksAgent(EXTRA_MAX_NEW_TASKS + 1));
-      const err = await extra(req("extra-req-0006"), over.agent).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(ExtraRequestLimitError);
-      expect(err).toMatchObject({ count: 11, max: 10 });
-      expect(await taskCount()).toBe(count);
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0006")).toMatchObject({ status: "FAILED", error_code: "EXTRA_LIMIT", attempt: 1 });
-
-      const ok = countingExtra(manyTasksAgent(EXTRA_MAX_NEW_TASKS));
-      const r = await extra(req("extra-req-0006"), ok.agent);
-      expect(r.added).toHaveLength(10);
-      expect(await taskCount()).toBe(count + 10);
-      expect(over.calls.n + ok.calls.n).toBe(2);
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0006")).toMatchObject({ status: "COMPLETED", attempt: 2, error_code: null });
-    });
-
-    it("에이전트 출력 검증 실패(AGENT_OUTPUT)는 저장되지 않고 FAILED로 남는다", async () => {
-      const raw = createMockAgent();
-      const notFresh = rawExtra(async (ctx, existing, text) => {
-        const out = await raw.buildExtraTasks(ctx, existing, text);
-        return { ...out, tasks: out.tasks.map((t) => ({ ...t, remaining_percent: 50 })) };
-      });
-      const count = await taskCount();
-      await expect(extra(req("extra-req-0007"), notFresh)).rejects.toBeInstanceOf(AgentOutputError);
-      expect(await taskCount()).toBe(count);
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0007")).toMatchObject({ status: "FAILED", error_code: "AGENT_OUTPUT", text: "블랙-숄즈 인출 연습을 한 번 더 하고 싶어요" });
-    });
-
-    it("에이전트가 빈 결과면 200 \"추가할 블록이 없습니다\", 재계획 없이 배정 ID 그대로, 재전송도 같은 응답·호출 없음", async () => {
-      const spy = countingExtra(rawExtra(async () => ({ tasks: [], meta: [] })));
-      const ids = (v: ScheduleView) => v.blocks.map((b) => b.block_id).sort();
-      const before = await getScheduleView(repo, OWNER, at("08:00"));
-      const r = await extra(req("extra-req-0008"), spy.agent);
-      expect(r).toMatchObject({ duplicate: false, message: EXTRA_EMPTY_MESSAGE, added: [] });
-      expect(ids(r.schedule)).toEqual(ids(before));
-      const again = await extra(req("extra-req-0008"), spy.agent);
-      expect(again).toMatchObject({ duplicate: true, message: EXTRA_EMPTY_MESSAGE, added: [] });
-      expect(spy.calls.n).toBe(1);
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0008")).toMatchObject({ status: "COMPLETED", task_ids: [] });
-    });
-
-    it("자리가 없으면 새 블록은 보류 후보(NO_CAPACITY)가 되고 정상 응답이다", async () => {
-      // 과목의 첫 학습을 모두 끝내 둬서 선행 미충족(단원 선행·#95·#139 과목 단계)이 아니라 용량 부족만 남게 함
-      const plan = await repo.loadPlanData(OWNER);
-      const learns = plan.tasks.filter((t) => t.course_id === course.course_id && t.activity === "LEARN");
-      for (const [i, learn] of learns.entries()) {
-        await submitProgressAndReplan(repo, OWNER, { request_id: `req-learn-done-${i}`, task_id: learn.task_id, progress_percent: 100 }, at("07:00"));
-      }
-      // 가용시간 20분: 새 블록(30분, #89로 10% 가산 없음)은 들어갈 수 없음
-      await saveAvailabilityAndReplan(repo, OWNER, [{ start: "2026-12-01T09:00:00Z", end: "2026-12-01T09:20:00Z" }], at("07:30"));
-
-      const r = await extra(req("extra-req-0009"));
-      expect(r.added).toHaveLength(1);
-      expect(r.added[0]).toMatchObject({ placement: "HELD", hold_reason: "NO_CAPACITY", blocks: [] });
-      expect(r.schedule.holds.some((h) => h.task_id === r.added[0]!.task.task_id && h.reason === "NO_CAPACITY")).toBe(true);
-    });
-
-    it("course_id를 주면 에이전트에는 그 과목 맥락만 가고 새 블록도 그 과목이다", async () => {
-      const c2 = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18", priority_level: "NORMAL" });
-      await submitExternalSource(repo, agent, OWNER, { course_id: c2.course_id, kind: "SYLLABUS", text: "Ch.1 벡터공간 ..." });
-      await buildInitialPlan(repo, agent, OWNER, [c2.course_id], at("00:00"));
-
-      const spy = countingExtra();
-      const r = await extra(req("extra-req-0010", "벡터공간 인출 더", c2.course_id), spy.agent);
-      expect(spy.calls.courses).toEqual([[c2.course_id]]);
-      expect(r.added.map((a) => a.task.course_id)).toEqual([c2.course_id]);
-      // course_id가 없으면 계획 있는 과목 전체가 맥락
-      await extra(req("extra-req-0011"), spy.agent);
-      expect(spy.calls.courses[1]!.sort()).toEqual([course.course_id, c2.course_id].sort());
-    });
-
-    it("다른 사용자·없는 과목이면 404, 최초 계획이 없는 과목이면 409 — 에이전트는 불리지 않고 기록도 생기지 않는다", async () => {
-      const OTHER = "owner-web-3";
-      await repo.ensureUser(OTHER, "다른 사용자");
-      const theirs = await repo.createCourse(OTHER, { name: "통계학", exam_date: "2026-12-20", priority_level: "NORMAL" });
-      const unplanned = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18", priority_level: "NORMAL" });
-      await submitExternalSource(repo, agent, OWNER, { course_id: unplanned.course_id, kind: "SYLLABUS", text: "Ch.1 벡터공간 ..." });
-
-      const spy = countingExtra();
-      await expect(extra(req("extra-req-0012", undefined, theirs.course_id), spy.agent)).rejects.toBeInstanceOf(NotFoundError);
-      await expect(extra(req("extra-req-0013", undefined, "course_missing"), spy.agent)).rejects.toBeInstanceOf(NotFoundError);
-      await expect(extra(req("extra-req-0014", undefined, unplanned.course_id), spy.agent)).rejects.toBeInstanceOf(ConflictError);
-      // 계획 있는 과목이 하나도 없는 사용자
-      await expect(extra(req("extra-req-0015"), spy.agent, at("08:00"), repo, OTHER)).rejects.toBeInstanceOf(ConflictError);
-      expect(spy.calls.n).toBe(0);
-      for (const id of ["extra-req-0012", "extra-req-0013", "extra-req-0014"]) expect(await repo.getExtraRequest(OWNER, id)).toBeNull();
-      expect(await repo.getExtraRequest(OTHER, "extra-req-0015")).toBeNull();
-    });
-
-    it("저장 후 재계획이 실패하면 새 블록·완료 표시가 모두 롤백되고 FAILED, 같은 ID 재전송이 처음부터 성공한다 (에이전트 2회)", async () => {
-      const spy = countingExtra();
-      const count = await taskCount();
-      const before = await getScheduleView(repo, OWNER, at("08:00"));
-      await expect(extra(req("extra-req-0016"), spy.agent, at("08:00"), failingReplanOnce(repo))).rejects.toThrow("재계획 실패 주입");
-      expect(await taskCount()).toBe(count);
-      expect((await getScheduleView(repo, OWNER, at("08:00"))).blocks.map((b) => b.block_id)).toEqual(before.blocks.map((b) => b.block_id));
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0016")).toMatchObject({ status: "FAILED", error_code: "INTERNAL", task_ids: [], completed_at: null });
-
-      const r = await extra(req("extra-req-0016"), spy.agent);
-      expect(r.duplicate).toBe(false);
-      expect(r.added).toHaveLength(1);
-      expect(await taskCount()).toBe(count + 1);
-      expect(spy.calls.n).toBe(2);
-    });
-
-    it("서로 다른 request_id 두 건이 동시에 오면 하나만 저장되고 다른 하나는 422(PLAN_VALIDATION), 그 ID 재전송은 다음 차수로 성공", async () => {
-      // 먼저 한 번 추가해 시리즈를 만들어 둠 → 이후 요청은 같은 시리즈의 다음 차수를 만듦
-      await extra(req("extra-req-base"));
-      let arrived = 0;
-      let open!: () => void;
-      const allArrived = new Promise<void>((r) => (open = r));
-      const barrier: SwanAgent = {
-        ...agent,
-        async buildExtraTasks(...args) {
-          if (++arrived === 2) open();
-          await allArrived;
-          return agent.buildExtraTasks(...args);
-        },
-      };
-      const results = await Promise.allSettled([extra(req("extra-req-A"), barrier), extra(req("extra-req-B"), barrier)]);
-      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-      const failedIdx = results.findIndex((r) => r.status === "rejected");
-      expect((results[failedIdx] as PromiseRejectedResult).reason).toBeInstanceOf(PlanValidationError);
-      const failedId = failedIdx === 0 ? "extra-req-A" : "extra-req-B";
-      expect(await repo.getExtraRequest(OWNER, failedId)).toMatchObject({ status: "FAILED", error_code: "PLAN_VALIDATION" });
-
-      const retry = await extra(req(failedId));
-      expect(retry.added).toHaveLength(1);
-      const plan = await repo.loadPlanData(OWNER);
-      const series = plan.tasks.filter((t) => t.series_id === plan.tasks.find((x) => x.task_id === retry.added[0]!.task.task_id)!.series_id);
-      expect(series.map((t) => t.round_no).sort((a, b) => a - b)).toEqual([1, 2, 3]);
-    });
-
-    it("LLM 처리 중 데모 초기화로 기록이 지워지면 409, 블록은 저장되지 않는다", async () => {
-      const g = gatedExtra();
-      const pending = extra(req("extra-req-0017"), g.agent).catch((e: unknown) => e);
-      await g.entered;
-      await repo.resetUserData(OWNER);
-      g.release();
-      const err = await pending;
-      expect(err).toBeInstanceOf(ConflictError);
-      expect((err as Error).message).toContain("지워졌습니다");
-      expect(await taskCount()).toBe(0);
-      expect(await repo.getExtraRequest(OWNER, "extra-req-0017")).toBeNull();
-    });
-  });
-
   describe("하루 정리 (F07·§4.7, #88)", () => {
     const NOW = at("11:30");
     const pastBlocks = () => initial.blocks.filter((b) => new Date(b.end).getTime() <= NOW.getTime());
@@ -1334,28 +1016,11 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect(input.tasks.some((t) => t.task_id === running.task_id)).toBe(false);
       expect(input.inProgressTasks?.map((t) => t.task_id)).toEqual([running.task_id]);
       expect(input.busy?.map((b) => b.start)).toEqual([running.start]);
-      expect(input.completedTaskEnds).toEqual({ [a!.task_id]: done.record.created_at });
-    });
-
-    it("추가 요청(F09)으로 같은 단원의 학습을 더해도 단원 완료는 그대로 (보강 학습)", async () => {
-      const [a] = await learnTasks();
-      const unit = unitOf(a!);
-      const done = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-sup1", task_id: a!.task_id, progress_percent: 100 }, at("08:00"));
-      const raw = createMockAgent({ newId: (p) => `${p}_sup` });
-      // 같은 단원의 새 시리즈 1회차 LEARN — 표시가 없으면 첫 학습 조각과 구분되지 않는 모양
-      const learnAgent = withValidation({
-        ...raw,
-        async buildExtraTasks(ctx, existing, text) {
-          const out = await raw.buildExtraTasks(ctx, existing, text);
-          const t = out.tasks[0]!;
-          return { ...out, tasks: [{ ...t, activity: "LEARN" as const, series_id: "series_sup", round_no: 1, required_unit_ids: [], items: [{ ...t.items[0]!, scope_ref: { kind: "UNIT" as const, id: unit } }] }] };
-        },
-      });
-      const r = await requestExtraBlocks(repo, learnAgent, OWNER, { request_id: "extra-unit-sup1", text: "바이노미얼 모델 다시 공부", course_id: null }, at("08:30"));
-      expect(r.added[0]!.task).toMatchObject({ activity: "LEARN", remaining_percent: 100 });
-
-      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
-      expect(input.completedUnitIds).toContain(unit);
+      const now = new Date(Date.parse(running.start) + 5 * 60_000).toISOString();
+      expect(input.preservedStudyBlocks).toEqual([
+        { course_id: running.task.course_id, start: running.start, end: now },
+        { course_id: running.task.course_id, start: now, end: running.end },
+      ]);
       expect(input.completedTaskEnds).toEqual({ [a!.task_id]: done.record.created_at });
     });
   });
