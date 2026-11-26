@@ -9,16 +9,15 @@
  *
  * TODO(스케줄러 파트):
  *   - 정책: 우선순위 가중치, 복습 간격(review_anchor_task_id 활용), 교차 배치, 보류 순서, 블록 사이 휴식
- *   - 여유시간 10%가 최초 계획뿐 아니라 재계획 때마다 붙음 (명세는 "최초 계획 여유시간 10%")
  *   - 시험일 마감을 UTC 0시로 계산 → 한국 시각으로는 시험 당일 오전 9시 전까지 배정될 수 있음
  *   - F11 핵심 충돌(기본 학습·첫 인출끼리) 후보 비교 결과는 아직 없음 (unplaced만 반환)
  *
- * 확정 운영값(§4.3): 계획 블록당 최대 60분, 최초 계획 10% 여유시간.
+ * 계획 블록은 10분 단위로 최대 60분까지 배정한다 (#89·#90).
  */
 import type { Course, Task } from "@swan/contracts";
 
 export const MAX_BLOCK_MINUTES = 60;
-export const SLACK_RATIO = 0.1;
+const ALLOCATION_MINUTES = 10;
 
 /** 가용 시간 구간 (Google Calendar 빈 시간 등에서 계산). ISO 8601 */
 export interface AvailabilityWindow {
@@ -60,10 +59,17 @@ export function schedule(input: ScheduleInput): ScheduleResult {
   const courseById = new Map(input.courses.map((c) => [c.course_id, c]));
 
   // 이미 지난 구간은 가용시간으로 쓰지 않는다 (§9-11)
-  const windows = input.windows
+  const sortedWindows = input.windows
     .map((w) => ({ start: Math.max(new Date(w.start).getTime(), now), end: new Date(w.end).getTime() }))
     .filter((w) => w.end > w.start)
     .sort((a, b) => a.start - b.start);
+  // 겹치거나 맞닿은 가용 구간은 연속된 시간이다. 입력 경계에서 10분 미만의 조각을 잃지 않는다.
+  const windows: typeof sortedWindows = [];
+  for (const window of sortedWindows) {
+    const previous = windows.at(-1);
+    if (previous && previous.end >= window.start) previous.end = Math.max(previous.end, window.end);
+    else windows.push(window);
+  }
 
   const pending = input.tasks
     .filter((t) => t.remaining_percent > 0)
@@ -93,9 +99,9 @@ export function schedule(input: ScheduleInput): ScheduleResult {
       continue;
     }
     const examEnd = new Date(`${courseById.get(task.course_id)?.exam_date ?? "9999-12-31"}T00:00:00Z`).getTime(); // 구현 가정: 시험 당일 0시 전까지만 배정 (시간대 정책 미정)
-    // 구현 가정: 10% 여유는 가용시간을 따로 남기는 대신 블록마다 예상시간 × 1.1(올림)로 반영.
     // 구현 가정: 예상시간이 없는 블록은 60분(MAX_BLOCK_MINUTES)으로 봄
-    let minutesLeft = Math.ceil((input.estimatedMinutes[task.task_id] ?? MAX_BLOCK_MINUTES) * (1 + SLACK_RATIO));
+    const estimate = input.estimatedMinutes[task.task_id] ?? MAX_BLOCK_MINUTES;
+    let minutesLeft = Math.ceil(estimate / ALLOCATION_MINUTES) * ALLOCATION_MINUTES;
     const placed: ScheduleBlock[] = [];
     let split = 0;
     let localWi = wi;
@@ -104,7 +110,8 @@ export function schedule(input: ScheduleInput): ScheduleResult {
     while (minutesLeft > 0 && localWi < windows.length) {
       const w = windows[localWi]!;
       localCursor = Math.max(localCursor, w.start);
-      const free = Math.floor((Math.min(w.end, examEnd) - localCursor) / 60000);
+      const slots = Math.floor((Math.min(w.end, examEnd) - localCursor) / (60000 * ALLOCATION_MINUTES));
+      const free = slots * ALLOCATION_MINUTES;
       if (free <= 0) {
         localWi++;
         continue;
