@@ -8,7 +8,8 @@
     "build": "next build",
     "start": "next start",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "demo:data": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/demo-data.ts"
   },
   "dependencies": {
     "@swan/agent": "workspace:*",

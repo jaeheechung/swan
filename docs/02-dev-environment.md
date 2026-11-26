@@ -78,6 +78,7 @@ DB는 `docker-compose.yml`의 Postgres 17 컨테이너(`swan-db`)입니다. **�
 | `pnpm db:migrate:deploy` | 이미 있는 마이그레이션만 적용 (서버 DB용, `prisma migrate deploy`) |
 | `pnpm db:seed` | 데모 사용자 데이터를 지우고 예시 데이터를 넣음 |
 | `pnpm db:reset` | 개발 DB를 비우고 마이그레이션 + 시드를 다시 적용 (**데이터 전부 삭제**) |
+| `pnpm --filter @swan/web demo:data` | 화면 확인용 데모 데이터 (지난 기록·미기록·보류·진행 중 블록까지). 데모 사용자 데이터를 지우고 다시 넣음 |
 | `pnpm db:generate` | Prisma Client 다시 생성 (`pnpm install` 때 자동으로 실행됨) |
 
 - **환경변수** (루트 `.env`): `DATABASE_URL`(앱 실행), `DIRECT_URL`(마이그레이션), `TEST_DATABASE_URL`(테스트). 로컬에서는 앞의 둘이 같은 값입니다.
