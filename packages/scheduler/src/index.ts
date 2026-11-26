@@ -47,10 +47,15 @@ export interface ScheduleInput {
   windows: AvailabilityWindow[];
 }
 
-export interface ScheduleResult {
+export interface SchedulePlan {
   blocks: ScheduleBlock[];
   /** 기한·가용시간 내 배치하지 못한 task_id → F10 보류 후보 */
   unplaced: { task_id: string; reason: "NO_CAPACITY" | "PREREQUISITE" }[];
+}
+
+export interface ScheduleResult extends SchedulePlan {
+  /** 우선조건까지 같은 두 핵심 과업의 배정·보류를 서로 바꿀 수 있을 때만 제공한다. */
+  conflict?: { taskIds: [string, string]; options: [SchedulePlan, SchedulePlan] };
 }
 
 const PRIORITY_WEIGHT = { HIGH: 0, NORMAL: 1, LOW: 2 } as const; // 구현 가정
@@ -85,7 +90,9 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     else windows.push(window);
   }
 
-  const pending = input.tasks
+  // 배정할 수 없었던 핵심 과업을 같은 자리의 다른 후보보다 먼저 시도한다.
+  // 선행 학습과 같은 과목 내 활동 순서는 원래 비교 규칙으로 처리한다.
+  const sorted = input.tasks
     .filter((t) => t.remaining_percent > 0)
     .sort((a, b) => {
       if (order) {
