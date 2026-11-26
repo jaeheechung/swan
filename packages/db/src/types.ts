@@ -45,6 +45,12 @@ export const AvailabilityWindow = z
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type AvailabilityWindow = z.infer<typeof AvailabilityWindow>;
 
+/** 구현 가정(#93): 연동한 캘린더의 바쁜 시간 구간. 재계획 때 가용시간에서 뺌 */
+export const CalendarBusyInterval = z
+  .object({ busy_id: Id, start: IsoDateTime, end: IsoDateTime })
+  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
+export type CalendarBusyInterval = z.infer<typeof CalendarBusyInterval>;
+
 /**
  * 구현 가정: 요일별 공부 가능 시간 패턴 한 구간 (#92, 설계 정리 D1). 날짜로 펼치는 일은 스케줄러(weeklyWindows)가 함.
  * 요일은 한국 시각 0=일요일 ~ 6=토요일, 시각은 자정부터 분(종료 1440 = 그날 끝) — 스케줄러 WeeklyAvailability와 같은 표현.

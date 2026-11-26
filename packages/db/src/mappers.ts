@@ -14,6 +14,7 @@ import {
 import type * as P from "./generated/prisma/client";
 import {
   AvailabilityWindow,
+  CalendarBusyInterval,
   ExecutionSession,
   ExtraRequestRecord,
   HoldCandidate,
@@ -99,6 +100,9 @@ export const toTaskPlanMeta = (row: P.TaskPlanMeta): TaskPlanMeta =>
 
 export const toAvailabilityWindow = (row: P.AvailabilityWindow): AvailabilityWindow =>
   AvailabilityWindow.parse({ window_id: row.window_id, start: iso(row.start_at), end: iso(row.end_at) });
+
+export const toCalendarBusyInterval = (row: P.CalendarBusyInterval): CalendarBusyInterval =>
+  CalendarBusyInterval.parse({ busy_id: row.busy_id, start: iso(row.start_at), end: iso(row.end_at) });
 
 export const toScheduleBlock = (row: P.ScheduleBlock): ScheduleBlockRecord =>
   ScheduleBlockRecord.parse({

@@ -17,6 +17,7 @@ import type { Chapter, Course, PlanData, ProblemSet, QuestionItem, StudyUnit, Ta
 import {
   assertSourceReplaceable,
   type AvailabilityWindow,
+  type CalendarBusyInterval,
   ConflictError,
   type CourseUpdate,
   type ExternalSourceKind,
@@ -121,11 +122,12 @@ export interface ReplanInput {
  *   연결 배정 종료 → 기록 시각 순 (listTaskCompletions). now와 구분 — 0%·70% 응답·타이머만 끝낸 과업에는 생기지 않음
  * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료. 추가 요청(F09)으로 만든 LEARN은 보강이라
  *   판단에서 뺌 (listSupplementalTaskIds, plan-math의 learnBasisByUnit)
- * - 실행 중 배정은 busy로 넘겨 가용시간에서 빼고(스케줄러), 그 Task는 inProgressTasks로 선행조건에 남김
+ * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로 넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
+ *   실행 중 Task는 inProgressTasks로 선행조건에 남김
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, completions, supplementalIds] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, completions, supplementalIds, calendarBusy] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -133,6 +135,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listLockedBlocks(ownerId, nowIso),
     r.listTaskCompletions(ownerId),
     r.listSupplementalTaskIds(ownerId),
+    r.listCalendarBusy(ownerId),
   ]);
   const weeklyWindows = weekly.map(toSchedulerWeekly);
   const supplemental = new Set(supplementalIds);
@@ -158,7 +161,8 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     completedUnitIds: completedUnitIds(plan.tasks, supplemental),
     windows,
     weeklyWindows,
-    busy: locked,
+    // 실행 중 배정과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
+    busy: [...locked, ...calendarBusy],
   };
   const availability = listAvailableWindows({ windows, weeklyWindows, courses: plan.courses }, nowIso);
   return { input, plan, meta, availability };
@@ -641,6 +645,27 @@ export async function saveWeeklyAvailabilityAndReplan(
     await r.replaceAvailability(ownerId, []);
     const schedule = await replanLocked(r, ownerId, now);
     return { weekly: saved.map(fromStoredSlot), windows: schedule.windows, schedule };
+  });
+}
+
+/**
+ * 캘린더 바쁜 시간 교체 → 재계획 (#93, §4.5 트리거 "캘린더 일정 변경").
+ * 연동한 캘린더를 다시 읽은 결과로 통째로 바꾸고(바뀐·취소된 일정 반영), 재계획 때 스케줄러 입력 busy로 넘겨 가용시간에서 뺌(loadReplanInput, 설계 정리 D1).
+ * 사용자가 입력한 가용시간(PUT /api/availability)은 그대로 — 둘은 따로 저장되고 재계획 때만 합쳐짐.
+ * 구현 가정: 저장과 재계획을 한 잠금 트랜잭션(#84) — 재계획이 실패하면 바쁜 시간도 바뀌지 않음.
+ * 구현 가정: 바쁜 시간이 같아도 재계획함 (가용시간 저장과 같은 규칙, 배정 ID는 바뀜).
+ * TODO(백엔드 파트): 서버가 Google Calendar FreeBusy를 직접 읽는 경로는 #6(연동 여부)·#87(사용자 구분) 뒤 —
+ *   읽은 결과를 이 함수로 넘기면 됨. 읽을 캘린더·갱신 시점(연동 직후·시간표 열기·계획 생성 직전 등)도 그때 정함.
+ */
+export async function saveCalendarBusyAndReplan(
+  repo: Repository,
+  ownerId: string,
+  intervals: WindowInput[],
+  now: Date = new Date(),
+): Promise<{ busy: CalendarBusyInterval[]; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const busy = await r.replaceCalendarBusy(ownerId, intervals);
+    return { busy, schedule: await replanLocked(r, ownerId, now) };
   });
 }
 
