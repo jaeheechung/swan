@@ -152,7 +152,7 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
   const png = (name = "목차.png") => ({ name, mime_type: "image/png" as const, data: new Uint8Array([137, 80, 78, 71]) });
   const read = (scope_source: string, extra: object = {}) => ({
     chapters: [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }],
-    warnings: [], scope_source, ...extra,
+    warnings: [], scope_source, chapters_in_source: true, ...extra,
   });
 
   it("파일을 본문 앞에 함께 보내고(base64), 시험범위와 파일 이름을 지시에 넣는다", async () => {
@@ -174,6 +174,27 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     expect(whole.warnings).toContainEqual(expect.stringContaining("시험범위를 정하지 못해"));
     const doc = await agentWith(read("DOCUMENT")).agent.readSyllabus(ai, { files: [pdf()] }, empty());
     expect(doc.warnings).toContainEqual(expect.stringContaining("강의계획서에 적힌 시험범위"));
+  });
+
+  it("원문에 대단원이 없으면 모델이 묶은 방식을 버리고 과목명 한 묶음으로 넣는다 (같은 파일 → 같은 대단원)", async () => {
+    const { agent } = agentWith(read("USER_INPUT", {
+      chapters_in_source: false,
+      chapters: [
+        { name: "벡터와 함수", units: [{ name: "Vectors and matrices" }, { name: "Functions" }] },
+        { name: "미분", units: [{ name: "Differentiation" }] },
+      ],
+    }));
+    const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "중간고사" }, empty());
+    expect(r.chapters.map((c) => c.name)).toEqual(["인공지능"]);
+    expect(r.units.map((u) => [u.name, u.display_order])).toEqual([["Vectors and matrices", 1], ["Functions", 2], ["Differentiation", 3]]);
+    expect(r.warnings).toContainEqual(expect.stringContaining("대단원 구분이 없어"));
+  });
+
+  it("원문에 대단원이 있으면 그 구분을 그대로 쓴다", async () => {
+    const { agent } = agentWith(read("USER_INPUT"));
+    const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "기말고사" }, empty());
+    expect(r.chapters.map((c) => c.name)).toEqual(["1. 탐색"]);
+    expect(r.warnings.some((w) => w.includes("대단원 구분이 없어"))).toBe(false);
   });
 
   it("파일 없이 붙여넣은 강의계획서 텍스트만으로도 읽는다", async () => {
