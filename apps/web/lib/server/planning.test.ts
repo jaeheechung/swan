@@ -61,6 +61,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     const first = initial.blocks[0]!;
     const taskId = first.task_id;
     const before = blocksOf(initial, taskId).reduce((s, b) => s + minutes(b), 0);
+    expect(before).toBe(60);
 
     const s = await repo.startSession(OWNER, { task_id: taskId, block_id: first.block_id, at: at("09:00").toISOString() });
     await repo.applyTimerEvent(OWNER, s.session_id, "PAUSE", at("09:20").toISOString());
@@ -80,7 +81,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     expect(r.task.resume_note).toBe("5번의 마지막 계산을 다시 볼 것");
     expect(r.record).toMatchObject({ remaining_before: 100, remaining_after: 30, progress_percent: 70 });
 
-    // 재계획: 같은 task_id가 잔여 예상시간(구현 가정: 60분 × 30% = 18분, 스케줄러 여유 10% → 20분)으로 다시 배치
+    // 60분 × 잔여율 30% = 18분. 시간표에 배정하는 길이는 20분이다.
     const after = blocksOf(r.schedule, taskId).filter((b) => !b.is_past);
     expect(after.length).toBeGreaterThan(0);
     expect(after.reduce((sum, b) => sum + minutes(b), 0)).toBe(20);
@@ -130,7 +131,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     for (const b of future) expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(now.getTime());
     // 이미 끝난 배정은 기록으로 남음
     expect(r.schedule.blocks.some((b) => b.is_past && b.task_id === first.task_id)).toBe(true);
-    expect(blocksOf(r.schedule, first.task_id).filter((b) => !b.is_past).reduce((s, b) => s + minutes(b), 0)).toBe(66);
+    expect(blocksOf(r.schedule, first.task_id).filter((b) => !b.is_past).reduce((s, b) => s + minutes(b), 0)).toBe(60);
   });
 
   it("실행 중 과업 보호 — 진행 중 세션의 배정은 재계획에서 남고, 그 구간에 다른 배정이 겹치지 않음", async () => {
