@@ -40,7 +40,8 @@ import {
   type WindowInput,
 } from "@swan/db";
 import { schedule } from "@swan/scheduler";
-import { completedUnitIds, remainingEstimate, subtractIntervals } from "@/lib/shared/plan-math";
+import { completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
+import { taskCompletionEnds } from "./task-completions";
 import {
   type AddedTask,
   buildOverview,
@@ -120,10 +121,14 @@ export async function replanLocked(r: LockedRepository, ownerId: string, now: Da
   const result = schedule({
     now: nowIso,
     courses: plan.courses,
+    units: plan.units,
     tasks,
     estimatedMinutes,
+    completedTaskEnds: await taskCompletionEnds(r, ownerId, plan.tasks),
+    inProgressTasks: plan.tasks.filter((t) => lockedTaskIds.has(t.task_id)),
     completedUnitIds: completedUnitIds(plan.tasks),
-    windows: subtractIntervals(availability, locked),
+    windows: availability,
+    busy: locked,
   });
 
   const saved = await r.replaceSchedule(ownerId, { now: nowIso, blocks: result.blocks, holds: result.unplaced });

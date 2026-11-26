@@ -116,6 +116,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     const first = initial.blocks[0]!;
     const taskId = first.task_id;
     const before = blocksOf(initial, taskId).reduce((s, b) => s + minutes(b), 0);
+    expect(before).toBe(60);
 
     const s = await repo.startSession(OWNER, { task_id: taskId, block_id: first.block_id, at: at("09:00").toISOString() });
     await repo.applyTimerEvent(OWNER, s.session_id, "PAUSE", at("09:20").toISOString());
@@ -135,7 +136,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     expect(r.task.resume_note).toBe("5번의 마지막 계산을 다시 볼 것");
     expect(r.record).toMatchObject({ remaining_before: 100, remaining_after: 30, progress_percent: 70 });
 
-    // 재계획: 같은 task_id가 잔여 예상시간(구현 가정: 60분 × 30% = 18분, 스케줄러 여유 10% → 20분)으로 다시 배치
+    // 60분 × 잔여율 30% = 18분. 시간표에 배정하는 길이는 20분이다.
     const after = blocksOf(r.schedule, taskId).filter((b) => !b.is_past);
     expect(after.length).toBeGreaterThan(0);
     expect(after.reduce((sum, b) => sum + minutes(b), 0)).toBe(20);
@@ -185,7 +186,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     for (const b of future) expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(now.getTime());
     // 이미 끝난 배정은 기록으로 남음
     expect(r.schedule.blocks.some((b) => b.is_past && b.task_id === first.task_id)).toBe(true);
-    expect(blocksOf(r.schedule, first.task_id).filter((b) => !b.is_past).reduce((s, b) => s + minutes(b), 0)).toBe(66);
+    expect(blocksOf(r.schedule, first.task_id).filter((b) => !b.is_past).reduce((s, b) => s + minutes(b), 0)).toBe(60);
   });
 
   it("실행 중 과업 보호 — 진행 중 세션의 배정은 재계획에서 남고, 그 구간에 다른 배정이 겹치지 않음", async () => {
@@ -201,6 +202,14 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       const overlap = new Date(b.start) < new Date(target.end) && new Date(b.end) > new Date(target.start);
       expect(overlap).toBe(false);
     }
+  });
+
+  it("실행 중인 첫 학습이 재배정 목록에서 빠져도 기출의 선행조건으로 남는다", async () => {
+    const learning = initial.blocks.find(b => b.task.activity === "LEARN")!;
+    await repo.startSession(OWNER, { task_id: learning.task_id, block_id: learning.block_id, at: learning.start });
+    const view = await replan(repo, OWNER, new Date(Date.parse(learning.start) + 60_000));
+    expect(view.blocks.some(b => b.task.activity === "RECALL" && !b.is_past)).toBe(false);
+    expect(view.holds.some(h => h.reason === "PREREQUISITE")).toBe(true);
   });
 
   it("가용시간이 줄면 남은 과업을 다시 계산하고 용량 부족은 보류 후보로 — 보류 ≠ 삭제, 부분 수행과 동시 표시", async () => {
@@ -282,10 +291,13 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       const blocks = courseBlocks(r.schedule);
       expect(blocks.length).toBeGreaterThan(0);
       for (const b of blocks) expect(new Date(b.end).getTime()).toBeLessThanOrEqual(new Date("2026-12-02T00:00:00Z").getTime());
-      // 12-02 가용시간에 있던 배정은 새 시험일 뒤라 빠지고, 넣지 못한 블록은 보류 후보(용량 부족)
+      // 12-02 가용시간에 있던 배정은 새 시험일 뒤라 빠지고, 넣지 못한 블록은 보류 후보.
+      // 학습은 용량 부족, 그 과목의 인출·복습은 첫 학습이 모두 배정되기 전이면 선행 대기(#95·#139)
       expect(initial.blocks.some((b) => b.start >= "2026-12-02")).toBe(true);
       expect(r.schedule.holds.length).toBeGreaterThan(0);
-      for (const h of r.schedule.holds) expect(h.reason).toBe("NO_CAPACITY");
+      expect(r.schedule.holds.some((h) => h.reason === "NO_CAPACITY")).toBe(true);
+      for (const h of r.schedule.holds) expect(["NO_CAPACITY", "PREREQUISITE"]).toContain(h.reason);
+      for (const h of r.schedule.holds.filter((x) => x.task.activity === "LEARN")) expect(h.reason).toBe("NO_CAPACITY");
       // 저장된 배정도 같음
       expect((await repo.listScheduleBlocks(OWNER)).map((b) => b.block_id).sort()).toEqual(ids(r.schedule));
     });
@@ -843,13 +855,14 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     });
 
     it("자리가 없으면 새 블록은 보류 후보(NO_CAPACITY)가 되고 정상 응답이다", async () => {
-      // 새 인출의 선행 단원(첫 단원) 학습을 끝내 둬서 선행 미충족이 아니라 용량 부족만 남게 함
+      // 과목의 첫 학습을 모두 끝내 둬서 선행 미충족(단원 선행·#95·#139 과목 단계)이 아니라 용량 부족만 남게 함
       const plan = await repo.loadPlanData(OWNER);
-      const firstUnit = plan.units.filter((u) => plan.chapters.some((c) => c.chapter_id === u.chapter_id && c.course_id === course.course_id)).sort((a, b) => a.display_order - b.display_order)[0]!;
-      const learn = plan.tasks.find((t) => t.activity === "LEARN" && t.items.some((i) => i.scope_ref.id === firstUnit.unit_id))!;
-      await submitProgressAndReplan(repo, OWNER, { request_id: "req-learn-done", task_id: learn.task_id, progress_percent: 100 }, at("07:00"));
-      // 가용시간 30분: 새 블록(30분 × 1.1 = 33분)은 들어갈 수 없음
-      await saveAvailabilityAndReplan(repo, OWNER, [{ start: "2026-12-01T09:00:00Z", end: "2026-12-01T09:30:00Z" }], at("07:30"));
+      const learns = plan.tasks.filter((t) => t.course_id === course.course_id && t.activity === "LEARN");
+      for (const [i, learn] of learns.entries()) {
+        await submitProgressAndReplan(repo, OWNER, { request_id: `req-learn-done-${i}`, task_id: learn.task_id, progress_percent: 100 }, at("07:00"));
+      }
+      // 가용시간 20분: 새 블록(30분, #89로 10% 가산 없음)은 들어갈 수 없음
+      await saveAvailabilityAndReplan(repo, OWNER, [{ start: "2026-12-01T09:00:00Z", end: "2026-12-01T09:20:00Z" }], at("07:30"));
 
       const r = await extra(req("extra-req-0009"));
       expect(r.added).toHaveLength(1);
@@ -993,14 +1006,14 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       // 지난 배정은 그대로 남아 CONFIRMED_ZERO로 보임
       const kept = res.schedule.blocks.find((b) => b.block_id === first.block_id);
       expect(kept).toMatchObject({ is_past: true, review_status: "CONFIRMED_ZERO", task: { remaining_percent: 100, completion_percent: 0 } });
-      // 앞으로의 배정은 모두 now 이후, 잔여 100 기준 분량(60분 + 여유 10% = 66분)으로 다시 배치
+      // 앞으로의 배정은 모두 now 이후, 잔여 100 기준 분량(60분, #89로 10% 가산 없음)으로 다시 배치
       const future = res.schedule.blocks.filter((b) => !b.is_past);
       expect(future.length).toBeGreaterThan(0);
       for (const b of future) {
         expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(NOW.getTime());
         expect(b.review_status).toBeNull();
       }
-      expect(blocksOf(res.schedule, first.task_id).filter((b) => !b.is_past).reduce((sum, b) => sum + minutes(b), 0)).toBe(66);
+      expect(blocksOf(res.schedule, first.task_id).filter((b) => !b.is_past).reduce((sum, b) => sum + minutes(b), 0)).toBe(60);
       // 정리하지 않은 다른 지난 배정은 여전히 UNRECORDED
       for (const b of res.schedule.blocks.filter((x) => x.is_past && x.block_id !== first.block_id)) expect(b.review_status).toBe("UNRECORDED");
       // 다시 조회해도 같음
@@ -1088,10 +1101,13 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     });
 
     it("완료된 과업이 있는 상태에서 정리·재계획 → 과거 기록(RECORDED)이 그대로 남는다", async () => {
-      // 픽스처: 12-01 09:00~10:00·10:00~10:06은 같은 블록 A, 10:06~11:06·11:06~11:12는 블록 B (11:30 기준 모두 지난 배정)
-      const [done, sameTask, target] = pastBlocks();
-      expect(sameTask!.task_id).toBe(done!.task_id);
-      expect(target!.task_id).not.toBe(done!.task_id);
+      // 픽스처: 12-01 학습 블록들, 12-01 12:30~13:00·12-02 09:00~09:30은 둘로 나뉜 인출 블록 A (12-02 10:00 기준 모두 지난 배정)
+      const NOW = at("10:00", "02");
+      const past = initial.blocks.filter((b) => new Date(b.end).getTime() <= NOW.getTime());
+      const done = past.find((b) => past.filter((x) => x.task_id === b.task_id).length >= 2);
+      const sameTask = past.find((x) => x.task_id === done?.task_id && x.block_id !== done?.block_id);
+      const target = past.find((x) => x.task_id !== done?.task_id);
+      expect(done && sameTask && target).toBeTruthy();
       // A의 첫 배정은 타이머로 100% 완료 (응답은 지금 — 재계획이 지난 배정을 지우지 않음)
       const s = await repo.startSession(OWNER, { task_id: done!.task_id, block_id: done!.block_id, at: done!.start });
       await repo.applyTimerEvent(OWNER, s.session_id, "END", done!.end);
