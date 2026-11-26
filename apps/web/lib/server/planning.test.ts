@@ -1016,6 +1016,11 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect(input.tasks.some((t) => t.task_id === running.task_id)).toBe(false);
       expect(input.inProgressTasks?.map((t) => t.task_id)).toEqual([running.task_id]);
       expect(input.busy?.map((b) => b.start)).toEqual([running.start]);
+      const now = new Date(Date.parse(running.start) + 5 * 60_000).toISOString();
+      expect(input.preservedStudyBlocks).toEqual([
+        { course_id: running.task.course_id, start: running.start, end: now },
+        { course_id: running.task.course_id, start: now, end: running.end },
+      ]);
       expect(input.completedTaskEnds).toEqual({ [a!.task_id]: done.record.created_at });
     });
   });
