@@ -10,7 +10,7 @@ export function policyFixture(): PlanContext {
       { unit_id: "u2", chapter_id: "ch1", name: "휴리스틱 탐색", display_order: 2 },
       { unit_id: "u3", chapter_id: "ch2", name: "명제 논리", display_order: 3 },
     ],
-    problemSets: [{ problem_set_id: "midterm", course_id: "ai", label: "가상 중간고사", question_range_raw: "1-5" }],
+    problemSets: [{ problem_set_id: "midterm", course_id: "ai", label: "가상 2025 중간고사 기출", question_range_raw: "1-5" }],
     questions: [
       { question_id: "q1", problem_set_id: "midterm", label: "1", unit_ids: ["u1"] },
       { question_id: "q2", problem_set_id: "midterm", label: "2", unit_ids: ["u1"] },

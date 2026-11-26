@@ -1,6 +1,6 @@
 /**
  * #110의 API 없는 최초 과업 정책 미리보기. 앱의 기본 에이전트는 교체하지 않는다.
- * 구현 가정: #108·#105의 발의자 초안을 실행 가능한 형태로 검토한다.
+ * 구현 가정: 사용자가 확정한 3단계 정책(학습 → 기출문제풀이 → 복습)을 실행 가능한 형태로 검토한다 (#108·#105).
  * #91 귀속 저장 및 분할 학습의 완료 판정이 합의되기 전에는 저장·배치에 연결하지 않는다.
  */
 import { randomUUID } from "node:crypto";
@@ -10,12 +10,19 @@ import type { BuildTasksResult, PlanContext, TaskBlockMeta } from "./types";
 import { AgentInputError, checkTasks } from "./validated";
 
 export const INITIAL_TASK_POLICY = Object.freeze({
-  questionCount: 2,
+  // 구현 가정: 이전 논의의 복습 기본 1회·기본 포함 최대 3회를 유지한다. 상한 폐지 여부는 미확정.
   reviewCount: 1,
   maxReviewCount: 3,
   targetMinMinutes: 30,
   maxMinutes: 60,
 });
+
+/**
+ * 사용자에게 보이는 학습 종류 세 가지와 기존 공통 Activity의 대응. 공통 enum은 바꾸지 않는다.
+ * 기출문제풀이는 문항(QUESTION)을 범위로 하는 RECALL 과업으로 표현한다.
+ */
+export const POLICY_KIND_ACTIVITY = Object.freeze({ LEARN: "LEARN", EXAM: "RECALL", REVIEW: "REVIEW" } as const);
+export type PolicyKind = keyof typeof POLICY_KIND_ACTIVITY;
 
 // 30분은 목표이며, 작은 범위를 억지로 늘리지 않는다. 60분 초과는 재분할이 필요하다.
 const Minutes = z.number().int().positive().max(INITIAL_TASK_POLICY.maxMinutes);
@@ -25,14 +32,13 @@ const LearningPart = z.object({ instruction_text: z.string().trim().min(1), esti
 export const InitialTaskPreferences = z.object({
   units: z.array(z.object({
     unit_id: Id,
-    // 구현 가정: 첫 인출 문항 수는 양의 정수. 0으로 첫 인출을 끄는 옵션은 아직 없다.
-    question_count: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     // 기본 복습은 반드시 제안한다. 시간 부족에 따른 보류는 스케줄러에서 별도로 결정한다.
     review_count: z.number().int().min(1).max(INITIAL_TASK_POLICY.maxReviewCount).optional(),
     learning_parts: z.array(LearningPart).min(1).optional(),
   }).strict()).default([]),
-  // 이름에 '기출'이 있는지만으로 한 회분 모드를 추측하지 않는다.
-  whole_exam_set_ids: z.array(Id).default([]),
+  // 구현 가정: 등록된 문제 자료는 기본적으로 모두 기출문제풀이에 쓴다(명세 §4: 기보유 기출·연습문제).
+  // 자료 이름으로 기출 여부를 추측하지 않고, 사용자가 뺀다고 한 자료만 제외한다.
+  excluded_problem_set_ids: z.array(Id).default([]),
   question_minutes: z.array(z.object({ question_id: Id, estimated_minutes: Minutes }).strict()).default([]),
 }).strict();
 export type InitialTaskPreferences = z.output<typeof InitialTaskPreferences>;
@@ -44,14 +50,15 @@ const Context = z.object({
 }).strict();
 
 export type PolicyGroup =
-  | { task_id: string; kind: "LEARN" | "UNIT_RECALL" | "REVIEW"; unit_id: string }
+  | { task_id: string; kind: "LEARN" | "REVIEW"; unit_id: string }
   | { task_id: string; kind: "EXAM"; problem_set_id: string };
 
 export interface PolicyDiagnostic {
-  code: "NO_QUESTIONS" | "QUESTION_SHORTAGE" | "UNSELECTED_QUESTIONS" | "BASELINE_SELECTION" | "EMPTY_EXAM";
+  code: "NO_EXAM" | "EMPTY_PROBLEM_SET" | "EXCLUDED_PROBLEM_SET" | "UNITS_WITHOUT_QUESTIONS";
   scope_id: string;
   message: string;
   question_ids?: string[];
+  unit_ids?: string[];
 }
 
 export interface InitialTaskPreview {
@@ -93,7 +100,7 @@ function validateContext(raw: PlanContext): PlanContext {
     const chapterIds = new Set(ctx.chapters.filter((c) => c.course_id === course.course_id).map((c) => c.chapter_id));
     const units = ctx.units.filter((u) => chapterIds.has(u.chapter_id));
     if (!units.length) throw new AgentInputError(`${course.name}의 학습범위가 없습니다`);
-    // 구현 가정: '마지막 관련 중단원' 판정에는 과목 안에서 유일한 순서가 필요하다.
+    // 구현 가정: 학습 순서를 정하려면 과목 안에서 중단원 순서가 유일해야 한다.
     unique(units.map((u) => String(u.display_order)), `${course.name}의 중단원 순서`);
   }
   return ctx;
@@ -102,14 +109,14 @@ function validateContext(raw: PlanContext): PlanContext {
 function validatePreferences(ctx: PlanContext, raw: unknown): InitialTaskPreferences {
   const prefs = parse(InitialTaskPreferences, raw, "과업 구성 의견");
   unique(prefs.units.map((u) => u.unit_id), "단원 설정");
-  unique(prefs.whole_exam_set_ids, "기출 자료 설정");
+  unique(prefs.excluded_problem_set_ids, "제외할 문제 자료");
   unique(prefs.question_minutes.map((q) => q.question_id), "문항 예상시간");
   const requireIds = (requested: string[], known: string[], name: string) => {
     const ids = new Set(known);
     if (requested.some((id) => !ids.has(id))) throw new AgentInputError(`${name}에 존재하지 않는 참조가 있습니다`);
   };
   requireIds(prefs.units.map((u) => u.unit_id), ctx.units.map((u) => u.unit_id), "단원 설정");
-  requireIds(prefs.whole_exam_set_ids, ctx.problemSets.map((p) => p.problem_set_id), "기출 자료 설정");
+  requireIds(prefs.excluded_problem_set_ids, ctx.problemSets.map((p) => p.problem_set_id), "제외할 문제 자료");
   requireIds(prefs.question_minutes.map((q) => q.question_id), ctx.questions.map((q) => q.question_id), "문항 예상시간");
   return prefs;
 }
@@ -138,7 +145,10 @@ function packQuestions(questions: QuestionItem[], minutes: (q: QuestionItem) => 
   return chunks;
 }
 
-/** API·DB·스케줄러 없이 검증된 자료와 구성 의견만으로 최초 과업 초안을 만든다. */
+/**
+ * API·DB·스케줄러 없이 검증된 자료와 구성 의견만으로 최초 과업 초안을 만든다.
+ * 과목마다: ① 모든 중단원 첫 학습 → ② 기출문제풀이(자료가 있을 때) → ③ 중단원별 복습.
+ */
 export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = {}) {
   const newId = options.newId ?? ((prefix: string) => `${prefix}_${randomUUID()}`);
   return {
@@ -166,19 +176,16 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
       const minuteOverrides = new Map(prefs.question_minutes.map((q) => [q.question_id, q.estimated_minutes]));
       // 구현 가정(mock 기준 추정): 학습 60분, 문항당 20분, 복습 30분. 내용 기반 추정은 추후 연결.
       const questionMinutes = (q: QuestionItem) => minuteOverrides.get(q.question_id) ?? 20;
-      const unitMap = new Map(ctx.units.map((u) => [u.unit_id, u]));
       const setMap = new Map(ctx.problemSets.map((p) => [p.problem_set_id, p]));
-      const ownerOf = (q: QuestionItem) => q.unit_ids.reduce((last, id) =>
-        unitMap.get(id)!.display_order > unitMap.get(last)!.display_order ? id : last,
-      q.unit_ids[0]!);
-      const questionText = (qs: QuestionItem[]) => qs.map((q) => `${setMap.get(q.problem_set_id)!.label} ${q.label}번`).join(" · ");
+      const excluded = new Set(prefs.excluded_problem_set_ids);
+      const questionText = (qs: QuestionItem[]) => qs.map((q) => `${q.label}번`).join(", ");
 
-      const add = (courseId: string, activity: Task["activity"], tier: Task["tier"],
+      const add = (courseId: string, kind: PolicyKind, tier: Task["tier"],
         scopes: Task["items"][number]["scope_ref"][], prerequisites: string[], instruction: string,
         minutes: number, rationale: string, round = 1, series = newId("series"), anchor: string | null = null) => {
         const task_id = newId("task");
         const task: Task = {
-          task_id, series_id: series, course_id: courseId, activity, round_no: round, tier,
+          task_id, series_id: series, course_id: courseId, activity: POLICY_KIND_ACTIVITY[kind], round_no: round, tier,
           required_unit_ids: [...new Set(prerequisites)], review_anchor_task_id: anchor,
           remaining_percent: 100, resume_note: null,
           items: scopes.map((scope_ref, order) => ({ item_id: newId("item"), task_id, scope_ref, order })),
@@ -191,59 +198,67 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
       for (const course of ctx.courses) {
         const chapterIds = new Set(ctx.chapters.filter((c) => c.course_id === course.course_id).map((c) => c.chapter_id));
         const units = ctx.units.filter((u) => chapterIds.has(u.chapter_id)).sort((a, b) => a.display_order - b.display_order);
-        const courseQuestions = ctx.questions.filter((q) => setMap.get(q.problem_set_id)!.course_id === course.course_id);
+        const allUnitIds = units.map((u) => u.unit_id);
         const lastLearn = new Map<string, string>();
-        const wholeExamIds = new Set(prefs.whole_exam_set_ids);
 
+        // ① 학습: 시험범위의 모든 중단원. 기출·복습은 이 과목의 모든 중단원을 선행조건으로 갖는다.
         for (const unit of units) {
           const parts = unitPrefs.get(unit.unit_id)?.learning_parts ?? [{ instruction_text: `${unit.name} — 개념과 예제 학습`, estimated_minutes: 60 }];
           for (const part of parts) {
             const t = add(course.course_id, "LEARN", "CORE", [{ kind: "UNIT", id: unit.unit_id }], [],
-              part.instruction_text, part.estimated_minutes, "시험범위의 중단원을 빠짐없이 학습하기 위한 과업입니다.");
+              part.instruction_text, part.estimated_minutes, "시험범위의 모든 중단원을 먼저 한 번씩 학습합니다.");
             groups.push({ task_id: t.task_id, kind: "LEARN", unit_id: unit.unit_id });
             lastLearn.set(unit.unit_id, t.task_id);
           }
         }
 
-        for (const unit of units) {
-          const pref = unitPrefs.get(unit.unit_id);
-          // TODO(LLM 파트): 문항 본문이 없는 현재 계약에서는 교육적 대표성을 판단할 수 없다.
-          // 구현 가정: 입력 순서로 선택하며, 다중 단원 문항은 마지막 단원에서만 선택한다.
-          const candidates = courseQuestions.filter((q) => !wholeExamIds.has(q.problem_set_id) && ownerOf(q) === unit.unit_id);
-          const wanted = pref?.question_count ?? INITIAL_TASK_POLICY.questionCount;
-          const selected = candidates.slice(0, wanted);
-          if (!selected.length) diagnostics.push({ code: "NO_QUESTIONS", scope_id: unit.unit_id, message: `${unit.name}: 단원별 연습용 문제가 없어 첫 인출을 생략합니다 (전체 기출은 별도 풀이). 필요하면 외부 AI 생성 문제를 가져올 수 있습니다.` });
-          else if (selected.length < wanted) diagnostics.push({ code: "QUESTION_SHORTAGE", scope_id: unit.unit_id, message: `${unit.name}: 요청 ${wanted}문항 중 ${selected.length}문항만 있습니다.` });
-          if (candidates.length > selected.length) {
-            diagnostics.push({ code: "BASELINE_SELECTION", scope_id: unit.unit_id, message: `${unit.name}: 대표성 평가 전이므로 입력 순서대로 ${selected.length}문항을 선택했습니다.` });
-            diagnostics.push({ code: "UNSELECTED_QUESTIONS", scope_id: unit.unit_id, message: `${unit.name}: 다음 문항은 단원별 첫 인출에서 선택하지 않았습니다. 완료 처리가 아닙니다.`, question_ids: candidates.slice(wanted).map((q) => q.question_id) });
+        // ② 기출문제풀이: 자료마다 따로 묶는다. 서로 다른 자료의 문항을 한 과업에 섞지 않는다.
+        const courseSets = ctx.problemSets.filter((p) => p.course_id === course.course_id);
+        const usedQuestions: QuestionItem[] = [];
+        for (const set of courseSets) {
+          const qs = ctx.questions.filter((q) => q.problem_set_id === set.problem_set_id);
+          if (excluded.has(set.problem_set_id)) {
+            diagnostics.push({ code: "EXCLUDED_PROBLEM_SET", scope_id: set.problem_set_id, message: `${set.label}: 요청에 따라 기출문제풀이에서 제외했습니다. 완료 처리가 아닙니다.`, question_ids: qs.map((q) => q.question_id) });
+            continue;
           }
-          for (const chunk of packQuestions(selected, questionMinutes)) {
-            const t = add(course.course_id, "RECALL", "CORE", chunk.map((q) => ({ kind: "QUESTION", id: q.question_id })),
-              chunk.flatMap((q) => q.unit_ids), `${questionText(chunk)} 풀이`, chunk.reduce((sum, q) => sum + questionMinutes(q), 0),
-              "관련 단원들을 학습한 뒤 선택된 기존 문제로 인출 연습을 합니다.");
-            groups.push({ task_id: t.task_id, kind: "UNIT_RECALL", unit_id: unit.unit_id });
+          if (!qs.length) {
+            diagnostics.push({ code: "EMPTY_PROBLEM_SET", scope_id: set.problem_set_id, message: `${set.label}: 등록된 문항이 없어 풀이 과업을 만들지 않았습니다.` });
+            continue;
           }
-          const series = newId("series");
-          for (let round = 1; round <= (pref?.review_count ?? INITIAL_TASK_POLICY.reviewCount); round++) {
-            const t = add(course.course_id, "REVIEW", "EXTRA", [{ kind: "UNIT", id: unit.unit_id }], [unit.unit_id],
-              `${unit.name} — 핵심 개념 요약·재학습 (${round}차 복습)`, 30,
-              round === 1 ? "기본 복습 1회입니다. 가용시간에 따라 배치가 보류될 수 있습니다." : "구성 의견에서 요청한 추가 복습입니다.",
-              round, series, lastLearn.get(unit.unit_id)!);
-            groups.push({ task_id: t.task_id, kind: "REVIEW", unit_id: unit.unit_id });
-          }
-        }
-
-        for (const setId of prefs.whole_exam_set_ids.filter((id) => setMap.get(id)!.course_id === course.course_id)) {
-          const qs = courseQuestions.filter((q) => q.problem_set_id === setId);
-          if (!qs.length) diagnostics.push({ code: "EMPTY_EXAM", scope_id: setId, message: "기출 한 회분으로 지정했지만 등록된 문항이 없습니다." });
+          usedQuestions.push(...qs);
           const chunks = packQuestions(qs, questionMinutes);
           chunks.forEach((chunk, index) => {
-            const t = add(course.course_id, "RECALL", "CORE", chunk.map((q) => ({ kind: "QUESTION", id: q.question_id })),
-              units.map((u) => u.unit_id), `${setMap.get(setId)!.label} 한 회분 풀이 ${index + 1}/${chunks.length}: ${questionText(chunk)}`,
-              chunk.reduce((sum, q) => sum + questionMinutes(q), 0), "제공된 시험범위 전체를 학습한 뒤 기출 한 회분을 별도로 풉니다. 단원별 인출과 중복하지 않습니다.");
-            groups.push({ task_id: t.task_id, kind: "EXAM", problem_set_id: setId });
+            const t = add(course.course_id, "EXAM", "CORE", chunk.map((q) => ({ kind: "QUESTION", id: q.question_id })),
+              allUnitIds, `${set.label} 풀이${chunks.length > 1 ? ` ${index + 1}/${chunks.length}` : ""}: ${questionText(chunk)}`,
+              chunk.reduce((sum, q) => sum + questionMinutes(q), 0),
+              "시험범위 전체의 첫 학습을 마친 뒤 기출문제를 풉니다.");
+            groups.push({ task_id: t.task_id, kind: "EXAM", problem_set_id: set.problem_set_id });
           });
+        }
+        if (!usedQuestions.length) {
+          diagnostics.push({ code: "NO_EXAM", scope_id: course.course_id, message: `${course.name}: 풀 수 있는 기출 자료가 없어 전체 학습 뒤 바로 복습으로 넘어갑니다.` });
+        } else {
+          const covered = new Set(usedQuestions.flatMap((q) => q.unit_ids));
+          const uncovered = units.filter((u) => !covered.has(u.unit_id));
+          if (uncovered.length) diagnostics.push({ code: "UNITS_WITHOUT_QUESTIONS", scope_id: course.course_id, message: `${course.name}: 다음 중단원은 기출 문항이 없어 학습·복습으로만 다룹니다 — ${uncovered.map((u) => u.name).join(", ")}`, unit_ids: uncovered.map((u) => u.unit_id) });
+        }
+
+        // ③ 복습: 중단원별. 차수 순서(1차 전체 → 2차 전체)로 만든다.
+        // TODO(스케줄러 파트): '기출 완료 후 복습'은 현재 공통 계약으로 강제할 수 없다. 지금은 복습을 EXTRA로 만들어
+        // 스케줄러의 CORE 우선 정렬에 기대며, 전체 학습 완료 조건만 required_unit_ids로 보장한다.
+        // 시험일까지 남은 시간에 따른 실제 배치·보류는 스케줄러가 결정한다.
+        const series = new Map(units.map((u) => [u.unit_id, newId("series")]));
+        const rounds = Math.max(...units.map((u) => unitPrefs.get(u.unit_id)?.review_count ?? INITIAL_TASK_POLICY.reviewCount));
+        for (let round = 1; round <= rounds; round++) {
+          for (const unit of units) {
+            if (round > (unitPrefs.get(unit.unit_id)?.review_count ?? INITIAL_TASK_POLICY.reviewCount)) continue;
+            const t = add(course.course_id, "REVIEW", "EXTRA", [{ kind: "UNIT", id: unit.unit_id }], allUnitIds,
+              `${unit.name} — 핵심 개념 요약·재학습 (${round}차 복습)`, 30,
+              round === 1 ? `${usedQuestions.length ? "전체 학습과 기출문제풀이" : "전체 학습"} 뒤 남은 시간에 하는 기본 복습입니다. 가용시간에 따라 보류될 수 있습니다.`
+                : "구성 의견에서 요청한 추가 복습입니다.",
+              round, series.get(unit.unit_id)!, lastLearn.get(unit.unit_id)!);
+            groups.push({ task_id: t.task_id, kind: "REVIEW", unit_id: unit.unit_id });
+          }
         }
       }
 
