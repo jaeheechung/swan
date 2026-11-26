@@ -126,6 +126,16 @@ export const ProgressRecord = z.object({
 });
 export type ProgressRecord = z.infer<typeof ProgressRecord>;
 
+/**
+ * Task의 실제 완료 시각 (#96, 재계획 입력 completedTaskEnds의 근거).
+ * 구현 가정(#96, 설계 정리 D2): 그 Task의 잔여율을 처음 0으로 만든 수행률 기록을 기준으로, 연결된 종료 세션의 ended_at →
+ *   연결된 배정의 end_at(기록 시각보다 늦으면 기록 시각) → 기록의 created_at 순으로 고른다. 재계획 now는 쓰지 않음.
+ *   기록·세션·지난 배정은 수정되지 않으므로 다시 조회해도 같은 값. 출처는 source.
+ */
+export const TaskCompletionSource = z.enum(["SESSION_END", "BLOCK_END", "RECORDED"]);
+export const TaskCompletion = z.object({ task_id: Id, record_id: Id, completed_at: IsoDateTime, source: TaskCompletionSource });
+export type TaskCompletion = z.infer<typeof TaskCompletion>;
+
 // ───────────────────────── 추가 블록 요청 (F09, #82) ─────────────────────────
 
 /** 구현 가정(§11 추가 요청 통제, 이슈 #82 제안): 요청 텍스트 상한 2,000자 (trim 후, 메모 상한과 같음) */
