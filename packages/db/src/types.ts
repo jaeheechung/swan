@@ -14,6 +14,27 @@ export const ExternalSourceKind = z.enum(["SYLLABUS", "PSEUDO_SYLLABUS", "RECALL
 export type ExternalSourceKind = z.infer<typeof ExternalSourceKind>;
 
 /**
+ * 실제 실라버스 파일 업로드 원본 기록 (#168, 구현 가정). 파일 내용은 저장하지 않고 이름·형식·크기·SHA-256만 남김
+ * (업로드 한도 최대 20MB·강의계획서 개인정보 — 해석 뒤 다시 읽는 곳이 없음). 형식·개수·크기 제한은 API·에이전트가 먼저 확인.
+ * 파일과 텍스트 중 하나 이상. 텍스트·시험범위는 앞뒤 공백을 지우고, 비면 null로 저장
+ */
+export const SyllabusUploadFile = z.object({
+  name: z.string().trim().min(1).max(255),
+  mime_type: z.string().min(1),
+  size_bytes: z.number().int().positive(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/, "sha256은 소문자 16진수 64자여야 합니다"),
+});
+export type SyllabusUploadFile = z.infer<typeof SyllabusUploadFile>;
+const OptionalText = z
+  .string()
+  .nullish()
+  .transform((v) => v?.trim() || null);
+export const SyllabusUploadRecord = z
+  .object({ files: z.array(SyllabusUploadFile), text: OptionalText, exam_scope: OptionalText })
+  .refine((v) => v.files.length > 0 || v.text !== null, "실라버스 파일이나 텍스트를 하나 이상 넣어 주세요");
+export type SyllabusUploadRecord = z.input<typeof SyllabusUploadRecord>;
+
+/**
  * 과목 수정 입력 (F01, PATCH /api/courses/:courseId). 보낸 필드만 바꿈.
  * CourseInput.partial()은 쓰지 않음 — zod 4에서 priority_level 기본값(NORMAL)이 partial 뒤에도 채워져,
  * 이름만 바꿔도 HIGH 과목이 NORMAL로 초기화되고 중요도가 "바뀐" 것으로 보여 재계획까지 돔.

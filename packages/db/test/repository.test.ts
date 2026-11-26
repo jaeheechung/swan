@@ -507,6 +507,37 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     });
   });
 
+  describe("실라버스 파일 업로드 원본 (F02, #168)", () => {
+    const pdf = { name: "강의계획서.pdf", mime_type: "application/pdf", size_bytes: 1234, sha256: "a".repeat(64) };
+    const png = { name: "2쪽.png", mime_type: "image/png", size_bytes: 99, sha256: "b".repeat(64) };
+
+    it("파일은 이름·형식·크기·해시만 순서대로 남기고, 텍스트·시험범위는 다듬어 저장(비면 null)", async () => {
+      const id = await repo.saveSyllabusUpload(OWNER, course.course_id, { files: [pdf, png], text: "  ", exam_scope: " 기말고사 " });
+      const row = await db.externalSource.findUniqueOrThrow({ where: { source_id: id }, include: { files: { orderBy: { position: "asc" } } } });
+      expect(row).toMatchObject({ course_id: course.course_id, kind: "SYLLABUS", raw_text: null, exam_scope: "기말고사" });
+      expect(row.files.map(({ source_id: _s, ...f }) => f)).toEqual([
+        { position: 0, ...pdf },
+        { position: 1, ...png },
+      ]);
+    });
+
+    it("텍스트만 올려도 저장, 파일·텍스트가 모두 없으면 거부", async () => {
+      const id = await repo.saveSyllabusUpload(OWNER, course.course_id, { files: [], text: "1주 오리엔테이션" });
+      expect(await db.externalSource.findUniqueOrThrow({ where: { source_id: id } })).toMatchObject({ raw_text: "1주 오리엔테이션", exam_scope: null });
+      await expect(repo.saveSyllabusUpload(OWNER, course.course_id, { files: [], text: " " })).rejects.toThrow("하나 이상");
+      await expect(repo.saveSyllabusUpload(OWNER, course.course_id, { files: [{ ...pdf, sha256: "xyz" }] })).rejects.toThrow();
+      expect(await db.externalSource.count()).toBe(1);
+    });
+
+    it("남의 과목이면 NotFoundError, 과목을 지우면 파일 기록도 함께 지워짐", async () => {
+      await expect(repo.saveSyllabusUpload(OTHER, course.course_id, { files: [pdf] })).rejects.toThrow(NotFoundError);
+      await repo.saveSyllabusUpload(OWNER, course.course_id, { files: [pdf] });
+      await repo.deleteCourse(OWNER, course.course_id);
+      expect(await db.externalSourceFile.count()).toBe(0);
+      await expect(repo.saveSyllabusUpload(OWNER, course.course_id, { files: [pdf] })).rejects.toThrow(NotFoundError);
+    });
+  });
+
   describe("자료 재제출 교체 (F02·F03, #83)", () => {
     const syllabus = (tag: string, n = 2, courseId = course.course_id, kind: "SYLLABUS" | "PSEUDO_SYLLABUS" = "SYLLABUS") => ({
       kind,

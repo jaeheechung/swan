@@ -84,6 +84,7 @@ import {
   ResumeNoteUpdate,
   ReviewInput,
   type ScheduleBlockRecord,
+  SyllabusUploadRecord,
   TaskCompletion,
   WeeklyAvailabilitySlot,
   TaskPlanMeta,
@@ -560,6 +561,32 @@ function buildRepository(db: Db, scope: Scope) {
         return row.source_id;
       } catch (e) {
         // 잠금 없는 한 행 INSERT라, 확인 뒤 과목 삭제(deleteCourse)가 먼저 커밋되면 FK 위반(P2003) → 500이 아닌 404
+        if (isPrismaCode(e, "P2003")) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        throw e;
+      }
+    },
+
+    /**
+     * 실제 실라버스 파일 업로드의 원본 기록 (#168). 종류는 SYLLABUS 고정, 파일은 메타데이터만(SyllabusUploadRecord).
+     * saveExternalSource와 같이 잠금 없이 LLM 전에 저장 — 해석이 실패해도 남음. 과목이 없거나 남의 것이면 NotFoundError
+     */
+    async saveSyllabusUpload(ownerId: string, courseId: string, record: SyllabusUploadRecord): Promise<string> {
+      const { files, text, exam_scope } = SyllabusUploadRecord.parse(record);
+      const course = await c.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+      if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+      try {
+        const row = await c.externalSource.create({
+          data: {
+            source_id: newId("src"),
+            course_id: courseId,
+            kind: "SYLLABUS",
+            raw_text: text,
+            exam_scope,
+            files: { create: files.map((f, position) => ({ position, ...f })) },
+          },
+        });
+        return row.source_id;
+      } catch (e) {
         if (isPrismaCode(e, "P2003")) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
         throw e;
       }

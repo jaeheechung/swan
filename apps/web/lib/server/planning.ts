@@ -1,7 +1,8 @@
 /**
  * 계획·재계획·조회 서비스 (백엔드)
  *
- * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03)·최초 블록 구성(F04)·추가 블록 요청(F09)에서만 부릅니다.
+ * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03, 실제 실라버스 파일 직접 해석 #168 포함)·최초 블록 구성(F04)·
+ *   추가 블록 요청(F09)에서만 부릅니다.
  *   같은 과목+종류의 자료를 다시 내면 교체(#83, submitExternalSource) — 교체·판정은 코드.
  *   추가 요청(#82, requestExtraBlocks)은 새 블록 구성만 LLM, 상한·재전송 판정·재배정은 코드.
  * - 하루 정리(#88, submitDailyReview): 지난 배정마다 명시적 수행률을 recordProgress로 적용 + 재계획 한 번 (LLM 없음).
@@ -12,7 +13,17 @@
  *   구현 가정: 같은 사용자의 동시 요청은 병합하지 않고 직렬화 (§11 "중복 호출 병합" 미정) — 재계획은 코드라
  *   결정적이어서 순서대로 다시 해도 결과가 같음.
  */
-import { AgentInputError, AgentOutputError, DEFAULT_STUDY_INTENSITY, type PlanContext, type StudyIntensity, type SwanAgent } from "@swan/agent";
+import { createHash } from "node:crypto";
+import {
+  AgentInputError,
+  AgentOutputError,
+  DEFAULT_STUDY_INTENSITY,
+  type ParseSyllabusResult,
+  type PlanContext,
+  type ReadSyllabusInput,
+  type StudyIntensity,
+  type SwanAgent,
+} from "@swan/agent";
 import type { Chapter, Course, PlanData, ProblemSet, QuestionItem, StudyUnit, Task } from "@swan/contracts";
 import {
   assertSourceReplaceable,
@@ -362,15 +373,8 @@ export async function submitExternalSource(
   ownerId: string,
   input: { course_id: string; kind: ExternalSourceKind; text: string },
 ): Promise<SourceSubmitResult> {
-  const course = await repo.getCourse(ownerId, input.course_id);
-  const plan = await repo.loadPlanData(ownerId);
-  const { removed, kept } = splitForReplacement(plan, course.course_id, input.kind);
-  if (hasReplacementTargets(removed)) assertSourceReplaceable(await repo.courseActivity(ownerId, course.course_id));
-
+  const { course, ctx } = await prepareSourceReplacement(repo, ownerId, input.course_id, input.kind);
   const source_id = await repo.saveExternalSource(ownerId, course.course_id, input.kind, input.text);
-  // 에이전트에는 교체될 행을 뺀 맥락을 넘김 — 검증 래퍼의 (ctx + 결과) 검증과 mock의 display_order 이어 붙이기가
-  // 지워질 옛 단원·문항을 기준으로 하지 않게 함. 다른 과목 데이터는 참조 맥락으로 그대로.
-  const ctx = contextOf(kept);
 
   if (input.kind === "RECALL_PROBLEM_LIST") {
     const out = await agent.parseProblemList(course, input.text, ctx);
@@ -385,10 +389,62 @@ export async function submitExternalSource(
     };
   }
   const out = await agent.parseSyllabus(course, input.kind, input.text, ctx);
-  const res = await repo.replaceCourseSource(ownerId, course.course_id, { kind: input.kind, chapters: out.chapters, units: out.units });
+  return saveSyllabusResult(repo, ownerId, course, input.kind, source_id, out);
+}
+
+/**
+ * 실제 실라버스 파일 업로드 (F02, #168): 서비스 LLM이 파일(PDF·이미지)·텍스트를 직접 읽음(agent.readSyllabus).
+ * 교체·동시성·원문 보관 시점은 submitExternalSource의 SYLLABUS와 같음(같은 과목의 실라버스 계열을 교체).
+ * 구현 가정: 원본은 파일 이름·형식·크기·SHA-256과 텍스트·시험범위만 보관하고 파일 내용은 저장하지 않음 (repo.saveSyllabusUpload).
+ * 형식·개수·크기 제한은 라우트가 먼저 거르고, 에이전트 검증 래퍼도 같은 한도(SYLLABUS_INPUT_LIMITS)로 AgentInputError를 냄.
+ */
+export async function submitSyllabusUpload(
+  repo: Repository,
+  agent: SwanAgent,
+  ownerId: string,
+  input: { course_id: string } & ReadSyllabusInput,
+): Promise<SourceSubmitResult> {
+  const { course, ctx } = await prepareSourceReplacement(repo, ownerId, input.course_id, "SYLLABUS");
+  const source_id = await repo.saveSyllabusUpload(ownerId, course.course_id, {
+    files: input.files.map((f) => ({
+      name: f.name,
+      mime_type: f.mime_type,
+      size_bytes: f.data.byteLength,
+      sha256: createHash("sha256").update(f.data).digest("hex"),
+    })),
+    text: input.text,
+    exam_scope: input.exam_scope,
+  });
+  const out = await agent.readSyllabus(course, { files: input.files, text: input.text, exam_scope: input.exam_scope }, ctx);
+  return saveSyllabusResult(repo, ownerId, course, "SYLLABUS", source_id, out);
+}
+
+/**
+ * 자료 제출 공통 ① (잠금 밖 빠른 확인): 과목 확인, 교체할 것이 있으면 교체 가능 여부(409) 확인.
+ * 에이전트에는 교체될 행을 뺀 맥락을 넘김 — 검증 래퍼의 (ctx + 결과) 검증과 mock의 display_order 이어 붙이기가
+ * 지워질 옛 단원·문항을 기준으로 하지 않게 함. 다른 과목 데이터는 참조 맥락으로 그대로.
+ */
+async function prepareSourceReplacement(repo: Repository, ownerId: string, courseId: string, kind: ExternalSourceKind) {
+  const course = await repo.getCourse(ownerId, courseId);
+  const plan = await repo.loadPlanData(ownerId);
+  const { removed, kept } = splitForReplacement(plan, course.course_id, kind);
+  if (hasReplacementTargets(removed)) assertSourceReplaceable(await repo.courseActivity(ownerId, course.course_id));
+  return { course, ctx: contextOf(kept) };
+}
+
+/** 자료 제출 공통 ③: 실라버스 계열 해석 결과를 잠금 안에서 교체 저장하고 응답을 만듦 (텍스트·파일 공용) */
+async function saveSyllabusResult(
+  repo: Repository,
+  ownerId: string,
+  course: Course,
+  kind: Exclude<ExternalSourceKind, "RECALL_PROBLEM_LIST">,
+  source_id: string,
+  out: ParseSyllabusResult,
+): Promise<SourceSubmitResult> {
+  const res = await repo.replaceCourseSource(ownerId, course.course_id, { kind, chapters: out.chapters, units: out.units });
   return {
     source_id,
-    kind: input.kind,
+    kind,
     chapters: out.chapters,
     units: out.units,
     warnings: [
