@@ -150,39 +150,45 @@ async function main() {
   await repo.replaceAvailability(DEMO_USER_ID, windows);
 
   // 배정: [며칠 뒤, 시작, 끝, 블록]. 지난 날은 기록으로 남고, 앞으로는 재계획하면 스케줄러가 다시 놓음
+  // 블록 길이를 20~80분으로 고루 섞음 → 돌 길이(20분 = 동그라미, 10분마다 길어짐)를 화면에서 확인
+  // 구현 가정: 데모 확인용. 명세의 계획 블록은 최대 60분이라 70·80분 블록은 실제 계획에선 나오지 않음
   const plan: [number, string, string, string][] = [
-    [-4, "19:00", "20:00", "demo-t-binomial"],
-    [-4, "20:10", "21:00", "demo-t-eigen"],
-    [-3, "14:00", "15:00", "demo-t-fe-recall12"],
-    [-3, "19:00", "19:50", "demo-t-replicate"],
-    [-3, "20:00", "21:00", "demo-t-bs"],
-    [-2, "14:00", "14:50", "demo-t-diag"],
-    [-2, "19:00", "19:40", "demo-t-fe-review1"],
-    [-2, "19:50", "20:50", "demo-t-la-recall"],
-    [-1, "14:00", "15:00", "demo-t-bs"],
-    [-1, "19:00", "19:50", "demo-t-greeks"],
-    [-1, "20:00", "20:30", "demo-t-svd"],
-    [1, "14:00", "15:00", "demo-t-fe-recall345"],
-    [1, "19:00", "19:30", "demo-t-fe-review2"],
-    [1, "19:40", "20:30", "demo-t-diag"],
-    [2, "19:00", "20:00", "demo-t-la-recall"],
-    [2, "20:10", "20:50", "demo-t-iv"],
-    [3, "14:00", "14:50", "demo-t-la-review"],
-    [4, "10:00", "10:40", "demo-t-fe-review1"],
-    [5, "14:00", "14:50", "demo-t-svd"],
+    [-4, "19:00", "20:20", "demo-t-binomial"], // 80
+    [-4, "20:30", "21:00", "demo-t-eigen"], // 30
+    [-3, "14:00", "14:20", "demo-t-fe-recall12"], // 20
+    [-3, "19:00", "19:50", "demo-t-replicate"], // 50
+    [-3, "20:00", "21:10", "demo-t-bs"], // 70
+    [-2, "14:00", "14:40", "demo-t-diag"], // 40
+    [-2, "19:00", "19:20", "demo-t-fe-review1"], // 20
+    [-2, "19:30", "20:50", "demo-t-la-recall"], // 80
+    [-1, "14:00", "15:00", "demo-t-bs"], // 60
+    [-1, "19:00", "19:30", "demo-t-greeks"], // 30
+    [-1, "19:40", "20:30", "demo-t-svd"], // 50
+    [1, "14:00", "15:20", "demo-t-fe-recall345"], // 80
+    [1, "19:00", "19:20", "demo-t-fe-review2"], // 20
+    [1, "19:30", "20:10", "demo-t-diag"], // 40
+    [2, "19:00", "20:10", "demo-t-la-recall"], // 70
+    [2, "20:20", "20:50", "demo-t-iv"], // 30
+    [3, "14:00", "14:50", "demo-t-la-review"], // 50
+    [4, "10:00", "11:00", "demo-t-fe-review1"], // 60
+    [5, "14:00", "14:30", "demo-t-svd"], // 30
   ];
   // 오늘 배정은 지금 시각 기준으로 놓음 (언제 실행해도 지난 블록 · 진행 중 블록 · 남은 블록이 보이게)
-  // 구현 가정: 자정 가까이 실행하면 뒤쪽 블록이 다음 날로 넘어갈 수 있음
+  // 구현 가정: 새벽에 실행하면 지난 블록이 어제로 넘어가지 않게 오늘 0시 뒤로 밀어 둠
   const nowMs = Date.now();
-  const base = Math.floor(nowMs / 600_000) * 600_000;
-  const rel = (min: number) => new Date(base + min * 60_000).toISOString();
   const today: [number, number, string][] = [
-    [-180, -120, "demo-t-fe-recall345"],
-    [-110, -60, "demo-t-eigen"],
-    [-30, 20, "demo-t-greeks"],
-    [30, 70, "demo-t-iv"],
-    [80, 130, "demo-t-la-review"],
+    [-170, -90, "demo-t-fe-recall345"], // 80
+    [-80, -50, "demo-t-eigen"], // 30
+    [-30, 20, "demo-t-greeks"], // 50 · 지금
+    [30, 90, "demo-t-iv"], // 60
+    [100, 120, "demo-t-la-review"], // 20
+    [130, 200, "demo-t-fe-review2"], // 70
   ];
+  const dayStart = Math.floor((nowMs + KST) / DAY) * DAY - KST;
+  let base = Math.floor(nowMs / 600_000) * 600_000;
+  const earliest = base + today[0]![0] * 60_000;
+  if (earliest < dayStart) base += Math.ceil((dayStart - earliest) / 600_000) * 600_000;
+  const rel = (min: number) => new Date(base + min * 60_000).toISOString();
   const nowIso = new Date(nowMs).toISOString();
   const { blocks } = await repo.replaceSchedule(DEMO_USER_ID, {
     now: nowIso,
@@ -211,9 +217,9 @@ async function main() {
 
   // 지난 배정의 수행률 (잔여율은 applyProgress로만 바뀜). 일부러 기록하지 않은 배정도 남김 → 하루 정리 패널
   const records: [string, number | null, string, number, string | null, string | null][] = [
-    ["demo-t-fe-recall345", null, rel(-180), 40, "4번 마지막 계산 다시", null],
+    ["demo-t-fe-recall345", null, rel(today[0]![0]), 40, "4번 마지막 계산 다시", null],
     ["demo-t-binomial", -4, "19:00", 100, null, session.session_id],
-    ["demo-t-eigen", -4, "20:10", 60, "예제 4.3부터 이어서", null],
+    ["demo-t-eigen", -4, "20:30", 60, "예제 4.3부터 이어서", null],
     ["demo-t-fe-recall12", -3, "14:00", 100, null, null],
     ["demo-t-replicate", -3, "19:00", 100, null, null],
     ["demo-t-bs", -3, "20:00", 47, "1기간 예제까지 완료, 2기간 트리부터", null],

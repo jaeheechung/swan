@@ -320,7 +320,8 @@ function StonePath({ blocks, taskId, blockId }: { blocks: Block[]; taskId: strin
             <span className="path-stone" style={{ left: x, top: y }}>
               <Stone
                 seed={b.block_id}
-                size={sizes[i]}
+                size={sizes[i]! * 0.85}
+                minutes={(new Date(b.end).getTime() - new Date(b.start).getTime()) / 60_000}
                 fill={(100 - b.task.remaining_percent) / 100}
                 color={courseColor(b.task.course_id)}
                 focus={isF}
