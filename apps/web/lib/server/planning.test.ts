@@ -41,6 +41,7 @@ import {
   submitDailyReview,
   submitExternalSource,
   submitProgressAndReplan,
+  submitSyllabusUpload,
   updateCourseAndReplan,
   updateTaskNote,
 } from "./planning";
@@ -709,6 +710,58 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       const scope = await scopeOf(c2.course_id);
       expect(scope.questions).toEqual([]);
       expect(unitIds(scope.units)).toEqual(unitIds(s2.units!));
+    });
+  });
+
+  describe("실라버스 파일 업로드 (F02, #168)", () => {
+    const pdf = { name: "강의계획서.pdf", mime_type: "application/pdf" as const, data: new TextEncoder().encode("%PDF-1.7 ...") };
+    const newCourse = () => repo.createCourse(OWNER, { name: "인공지능", exam_date: "2026-12-18", priority_level: "NORMAL" });
+
+    it("파일·시험범위를 readSyllabus로 넘기고 단원을 저장, warnings는 그대로, 원본은 메타데이터만", async () => {
+      const c = await newCourse();
+      const mock = createMockAgent();
+      const calls: Parameters<SwanAgent["readSyllabus"]>[] = [];
+      const a = withValidation({ ...mock, readSyllabus: (...args) => (calls.push(args), mock.readSyllabus(...args)) });
+
+      const r = await submitSyllabusUpload(repo, a, OWNER, { course_id: c.course_id, files: [pdf], exam_scope: "기말고사" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]![0].course_id).toBe(c.course_id);
+      expect(calls[0]![1]).toEqual({ files: [pdf], text: undefined, exam_scope: "기말고사" });
+      expect(r.kind).toBe("SYLLABUS");
+      expect(r.warnings).toEqual([expect.stringContaining("[mock]")]);
+      const plan = await repo.loadPlanData(OWNER);
+      const chapterIds = new Set(plan.chapters.filter((ch) => ch.course_id === c.course_id).map((ch) => ch.chapter_id));
+      expect(plan.units.filter((u) => chapterIds.has(u.chapter_id)).map((u) => u.unit_id).sort()).toEqual(r.units!.map((u) => u.unit_id).sort());
+      expect(r.units!.length).toBeGreaterThan(0);
+
+      const src = await db.externalSource.findUniqueOrThrow({ where: { source_id: r.source_id }, include: { files: true } });
+      expect(src).toMatchObject({ kind: "SYLLABUS", raw_text: null, exam_scope: "기말고사" });
+      expect(src.files).toEqual([
+        expect.objectContaining({ name: "강의계획서.pdf", mime_type: "application/pdf", size_bytes: pdf.data.byteLength, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) }),
+      ]);
+    });
+
+    it("텍스트로 낸 실라버스를 파일 업로드로 다시 내면 교체 (#83), 문제 목록이 지워지면 경고", async () => {
+      const c = await newCourse();
+      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: "Ch.1 탐색 ..." });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "RECALL_PROBLEM_LIST", text: "기출 1-3번" });
+      const before = await repo.loadPlanData(OWNER);
+      const oldUnits = before.units.filter((u) => before.chapters.some((ch) => ch.chapter_id === u.chapter_id && ch.course_id === c.course_id));
+
+      const r = await submitSyllabusUpload(repo, agent, OWNER, { course_id: c.course_id, files: [pdf], text: "붙여넣은 계획서" });
+      expect(r.removed.units).toBe(oldUnits.length);
+      expect(r.removed.problem_sets).toBe(1);
+      expect(r.warnings).toContain(PROBLEM_LIST_REMOVED_WARNING);
+      const after = await repo.loadPlanData(OWNER);
+      expect(after.units.some((u) => oldUnits.some((o) => o.unit_id === u.unit_id))).toBe(false);
+    });
+
+    it("에이전트가 입력을 거부하면(AgentInputError) 단원은 그대로, 원본 기록은 남음", async () => {
+      const c = await newCourse();
+      const tooMany = Array.from({ length: 6 }, (_, i) => ({ ...pdf, name: `${i}.pdf` }));
+      await expect(submitSyllabusUpload(repo, agent, OWNER, { course_id: c.course_id, files: tooMany })).rejects.toBeInstanceOf(AgentInputError);
+      expect((await repo.loadPlanData(OWNER)).chapters.some((ch) => ch.course_id === c.course_id)).toBe(false);
+      expect(await db.externalSource.count({ where: { course_id: c.course_id } })).toBe(1);
     });
   });
 

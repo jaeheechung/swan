@@ -226,17 +226,37 @@ enum ExternalSourceKind {
 }
 
 /// 구현 가정: 사용자가 붙여넣은 외부 AI 아웃풋 원문 보존 (§8.3.4 원문 저장 키 미정)
+/// 실제 실라버스 파일 업로드(#168)는 파일 자체를 보관하지 않고 files에 이름·형식·크기·해시만 남김.
+/// raw_text는 파일만 올린 제출이면 null, exam_scope는 업로드 때 적은 시험범위 한 줄(없으면 null)
 model ExternalSource {
   source_id  String             @id
   course_id  String
   kind       ExternalSourceKind
-  raw_text   String
+  raw_text   String?
+  exam_scope String?
   created_at DateTime           @default(now()) @db.Timestamptz(3)
 
-  course Course @relation(fields: [course_id], references: [course_id], onDelete: Cascade)
+  course Course               @relation(fields: [course_id], references: [course_id], onDelete: Cascade)
+  files  ExternalSourceFile[]
 
   @@index([course_id])
   @@map("external_source")
+}
+
+/// 구현 가정(#168): 실라버스 업로드 파일의 메타데이터. 파일 내용은 Gemini에 보내 해석만 하고 저장하지 않음
+/// (최대 20MB·개인정보 — 다시 읽는 곳이 없음). sha256으로 같은 파일 재제출 여부만 확인할 수 있음
+model ExternalSourceFile {
+  source_id  String
+  position   Int
+  name       String
+  mime_type  String
+  size_bytes Int
+  sha256     String
+
+  source ExternalSource @relation(fields: [source_id], references: [source_id], onDelete: Cascade)
+
+  @@id([source_id, position])
+  @@map("external_source_file")
 }
 
 /// 구현 가정: 7번 Task에 없는 계획용 보조값 (§8.6 instruction_text, 초기 예상시간)
