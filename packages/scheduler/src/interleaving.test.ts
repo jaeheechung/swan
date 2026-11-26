@@ -46,7 +46,9 @@ it("목표일이 더 적절한 중단원과 핵심 과업을 교차보다 먼저
   const a = { ...task("la", "A", "LEARN"), remaining_percent: 0 }, b = { ...task("lb", "B", "LEARN"), remaining_percent: 0 };
   const history = { ...task("prior", "A", "REVIEW"), remaining_percent: 0 };
   const i = input([a, b, history, { ...reviews("B1"), review_anchor_task_id: "lb" }, { ...reviews("A1"), review_anchor_task_id: "la" }],
-    { now: iso(8), windows: [window(8, "10:10")], completedTaskEnds: { la: iso(4), lb: iso(1), prior: iso(8, "09:00") } });
+    { now: iso(8), windows: [window(8, "10:10")], completedTaskEnds: { la: iso(4), lb: iso(7), prior: iso(8, "09:00") } });
   expect(order(i)).toEqual(["A1"]);
+  // Both would lose their only seat. An earlier target takes precedence over chapter rotation.
+  expect(order({ ...i, completedTaskEnds: { ...i.completedTaskEnds, lb: iso(1) } })).toEqual(["B1"]);
   expect(order({ ...i, estimatedMinutes: { ...i.estimatedMinutes, paper: 9 }, tasks: [...i.tasks, task("paper", "A", "RECALL")] })).toEqual(["paper"]);
 });

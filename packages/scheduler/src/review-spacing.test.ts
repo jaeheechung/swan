@@ -99,3 +99,16 @@ it("두 복습의 중요도와 양보 비용이 같으면 더 이른 목표일�
   expect(daysOf(i, "r1")).toEqual([6]);
   expect(daysOf(i, "rb")).toEqual([8]);
 });
+
+it("복습 목표일을 개선해도 다른 HIGH 과목의 유일한 첫 복습을 빼지 않는다", () => {
+  const x = { ...course, priority_level: "HIGH" as const };
+  const y = { ...x, course_id: "y" };
+  const b = { ...task("lb", "B", "LEARN"), course_id: "y", remaining_percent: 0 };
+  const previous = { ...task("prev", "B", "REVIEW"), course_id: "y", remaining_percent: 0 };
+  const extra = { ...task("again", "B", "REVIEW", 2, "prev"), course_id: "y" };
+  const i = input([{ ...learn, remaining_percent: 0 }, b, previous, first, extra], {
+    courses: [x, y], completedTaskEnds: { learn: iso(4), lb: iso(1), prev: "2026-11-22T10:00:00+09:00" },
+    now: iso(8), windows: [window(8, "10:10")],
+  });
+  expect(schedule(i).blocks.map(b => b.task_id)).toEqual(["r1"]);
+});

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { schedule, type ScheduleResult } from "../src/index";
+import { schedule, type ScheduleInput, type ScheduleResult } from "../src/index";
 import { schedule as original } from "./fixtures/baseline-909b0e9";
 import { fiveCourses } from "./fixtures/five-courses";
 
@@ -35,6 +35,40 @@ function measure(input: ReturnType<typeof fiveCourses>, result: ScheduleResult) 
     unknownAnchor: reviews.length - offsets.length, totalDayError: offsets.reduce((a,b) => a+b,0) };
 }
 
+/** Check each placement against the real calendar, including plans rebuilt for a HIGH reservation. */
+function verifyCalendar(input: ScheduleInput, plan: ScheduleResult) {
+  const tasks = new Map(input.tasks.map(t => [t.task_id, t]));
+  const deadlines = new Map(input.courses.map(c => [c.course_id, Date.parse(c.exam_date + "T00:00:00+09:00")]));
+  const first = new Map<string, number>(), last = new Map<string, number>(), minutes = new Map<string, number>();
+  let priorEnd = -Infinity, consecutive = 0;
+  for (const block of [...plan.blocks].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))) {
+    const task = tasks.get(block.task_id)!;
+    const start = Date.parse(block.start), end = Date.parse(block.end);
+    expect(end).toBeGreaterThan(start);
+    expect(start).toBeGreaterThanOrEqual(priorEnd);
+    expect(end).toBeLessThanOrEqual(deadlines.get(task.course_id)!);
+    expect(input.windows.some(w => Date.parse(w.start) <= start && end <= Date.parse(w.end))).toBe(true);
+    if (start - priorEnd >= 600_000) consecutive = 0;
+    const length = (end - start) / 60_000;
+    expect(length % 10).toBe(0);
+    consecutive += length;
+    expect(consecutive).toBeLessThanOrEqual(60);
+    priorEnd = end;
+    if (!first.has(task.task_id)) first.set(task.task_id, start);
+    last.set(task.task_id, end);
+    minutes.set(task.task_id, (minutes.get(task.task_id) ?? 0) + length);
+  }
+  for (const [id, start] of first) {
+    const t = tasks.get(id)!;
+    expect(minutes.get(id)).toBe(Math.ceil(input.estimatedMinutes[id]! / 10) * 10);
+    for (const p of input.tasks.filter(p => p.course_id === t.course_id && p.round_no === 1)) {
+      if ((t.activity !== "LEARN" && p.activity === "LEARN") || (t.activity === "REVIEW" && p.activity === "RECALL"))
+        expect(last.get(p.task_id) ?? Infinity).toBeLessThanOrEqual(start);
+    }
+    if (t.review_anchor_task_id) expect(last.get(t.review_anchor_task_id) ?? Infinity).toBeLessThanOrEqual(start);
+  }
+}
+
 describe("동일한 가상 학생의 5과목 시간표 비교", () => {
   it.each([Infinity, 80, 60])("가용 구간 상한 %s분", (cap) => {
     const input = fiveCourses(cap);
@@ -50,6 +84,7 @@ describe("동일한 가상 학생의 5과목 시간표 비교", () => {
     console.info(JSON.stringify({ cap: Number.isFinite(cap) ? cap : "전체", baseline: measure(input, before),
       current: measure(input, after), delayedByChapterRotation: delayed,
       baselineSchedule: before.blocks, currentSchedule: after.blocks }));
+    verifyCalendar(input, after);
     expect(input.tasks).toHaveLength(63);
     expect(schedule(input)).toEqual(after);
     if (!Number.isFinite(cap)) {
@@ -58,5 +93,5 @@ describe("동일한 가상 학생의 5과목 시간표 비교", () => {
     const occupied = new Set(after.blocks.map(b => b.task_id));
     expect(after.unplaced.every(h => !occupied.has(h.task_id))).toBe(true);
     expect(occupied.size + after.unplaced.length).toBe(63);
-  });
+  }, 30_000);
 });

@@ -1,13 +1,14 @@
 /** 규칙 기반 최초 배치·재계획 엔진 (§4.3, §4.5, §9). */
+import type { Course, StudyUnit, Task } from "@swan/contracts";
 import { resolveCoreConflicts } from "./core-conflicts";
 import { subtractBusyWindows, type TimeWindow } from "./availability-intervals";
 import { examDayPeriods } from "./exam-day";
 import { reserveFirstReviews } from "./first-review";
-import type { Course, Task } from "@swan/contracts";
+import { nextReview, preservesCoverage } from "./interleaving";
+import { reviewAnchor, singleUnit } from "./review-target";
+import { spaceReviews } from "./review-spacing";
 import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
 export type { AvailabilityWindow, WeeklyAvailability } from "./dated-availability";
-
-import { spaceReviews } from "./review-spacing";
 
 export const MAX_BLOCK_MINUTES = 60;
 const ALLOCATION_MINUTES = 10;
@@ -27,6 +28,8 @@ export interface ScheduleInput extends AvailabilityChanges {
   /** 과목별로 확인된 시험 종료 시각(시간대 포함 ISO 8601). */
   examEndByCourseId?: Readonly<Record<string, string>>;
   tasks: Task[];
+  units?: StudyUnit[];
+  reviewNeededUnitIds?: string[];
   /** task_id → 잔여 예상시간(분). 예상시간 보정(F08)은 별도 모듈 */
   estimatedMinutes: Record<string, number>;
   /** 실제 학습 완료가 확인된 unit_id (선행학습 판단용) */
@@ -70,11 +73,27 @@ export function schedule(input: ScheduleInput): ScheduleResult {
   const prepared = { ...input, windows: windows.map(w => ({
     start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString(),
   })) };
-  const base = resolveCoreConflicts(prepared, (promote, defer) => allocateInOrder(prepared, undefined, promote, defer));
-  return reserveFirstReviews(prepared, order => order ? allocateInOrder(prepared, order) : base);
+  const base = resolveCoreConflicts(prepared, (promote, defer) => {
+    const normal = allocateInOrder(prepared, undefined, promote, defer);
+    if (!prepared.units?.length) return normal;
+    const rotated = allocateInOrder(prepared, undefined, promote, defer, true);
+    return preservesCoverage(prepared.tasks, normal.blocks, rotated.blocks) ? rotated : normal;
+  });
+  const finish = (plan: SchedulePlan) => reserveFirstReviews(
+    prepared,
+    order => order ? allocateInOrder(prepared, order) : plan,
+    ordinary => spaceReviews(prepared, ordinary, single => allocateInOrder(single)),
+  );
+  if (!base.conflict) return finish(base);
+  const [left, right] = base.conflict.options.map(finish) as [SchedulePlan, SchedulePlan];
+  const [a, b] = base.conflict.taskIds;
+  const has = (plan: SchedulePlan, id: string) => plan.blocks.some(block => block.task_id === id);
+  if (has(left, a) && !has(left, b) && has(right, b) && !has(right, a))
+    return { ...left, conflict: { taskIds: [a, b], options: [left, right] } };
+  return left;
 }
 
-function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string): ScheduleResult {
+function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string, rotate = false): ScheduleResult {
   const now = Date.parse(input.now);
   const windows = input.windows.map(w => ({ start: Date.parse(w.start), end: Date.parse(w.end) }));
   const courseById = new Map(input.courses.map(c => [c.course_id, c]));
@@ -114,6 +133,8 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     unfinishedByCourse.set(task.course_id, phase);
   }
 
+  const taskById = new Map([...input.tasks, ...(input.inProgressTasks ?? [])].map(t => [t.task_id, t]));
+  const finished = new Set(input.tasks.filter(t => t.remaining_percent === 0).map(t => t.task_id));
   const learnedUnits = new Set(input.completedUnitIds);
   const scheduledLearnUnits = new Set<string>();
   const blocks: ScheduleBlock[] = [];
@@ -124,8 +145,9 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
 
   while (pending.length) {
     // Cursor may still point at the end of the previous window when the next task is picked.
-    const open = windows.slice(wi).find((w) => w.end - Math.max(w.start, cursor) >= 60_000);
-    const at = open ? Math.max(open.start, cursor) : Infinity;
+    const earliest = cursor + (studySinceBreak === STUDY_BEFORE_BREAK ? 60_000 * BREAK_MINUTES : 0);
+    const open = rotate ? windows.slice(wi).find(w => w.end - Math.max(w.start, earliest) >= ALLOCATION_MINUTES * 60_000) : undefined;
+    const at = open ? Math.max(open.start, earliest) : Infinity;
     const index = rotate && Number.isFinite(at)
       ? nextReview(input, pending, blocks, at, new Set([...learnedUnits, ...scheduledLearnUnits])) : 0;
     const task = pending.splice(index, 1)[0]!;
@@ -133,7 +155,12 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     const phase = unfinishedByCourse.get(task.course_id);
     const waitingForLearning = task.activity !== "LEARN" && !!phase?.learning.size;
     const waitingForPaper = task.activity === "REVIEW" && !!phase?.papers.size;
-    if (!prereqOk || waitingForLearning || waitingForPaper) {
+    const anchor = task.activity === "REVIEW" ? reviewAnchor(task, input.tasks) : undefined;
+    const waitingForAnchor = anchor && taskById.has(anchor) && !finished.has(anchor);
+    const unit = task.activity === "REVIEW" && singleUnit(task);
+    const waitingForRound = unit && input.tasks.some(other => other.activity === "REVIEW" &&
+      other.course_id === task.course_id && singleUnit(other) === unit && other.round_no < task.round_no && !finished.has(other.task_id));
+    if (!prereqOk || waitingForLearning || waitingForPaper || waitingForAnchor || waitingForRound) {
       unplaced.push({ task_id: task.task_id, reason: "PREREQUISITE" });
       continue;
     }
@@ -175,6 +202,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
       continue;
     }
     blocks.push(...placed);
+    finished.add(task.task_id);
     phase?.learning.delete(task.task_id);
     phase?.papers.delete(task.task_id);
     wi = localWi;

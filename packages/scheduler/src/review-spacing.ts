@@ -164,6 +164,9 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
   const byId = new Map(input.tasks.map((t) => [t.task_id, t]));
   const courses = new Map(input.courses.map((c) => [c.course_id, c]));
   const flagged = new Set(input.reviewNeededUnitIds ?? []);
+  const highFirst = (task: Task) => task.activity === "REVIEW" && task.round_no === 1 &&
+    courses.get(task.course_id)?.priority_level === "HIGH";
+  const completedFirst = new Set(input.tasks.filter(t => highFirst(t) && t.remaining_percent === 0).map(t => t.course_id));
   const initialHold = new Map(initial.unplaced.map((h) => [h.task_id, h.reason]));
   const reviews = input.tasks.filter((t) => t.activity === "REVIEW" && t.tier !== "CORE" && t.remaining_percent > 0 &&
     initialHold.get(t.task_id) !== "PREREQUISITE" && courses.has(t.course_id));
@@ -240,6 +243,12 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
       const second = bestFit(other, reserved, state);
       if (!second.length && input.tasks.some((t) => dependsOn(t, other.task_id) && state.starts.has(t.task_id))) continue;
       const trial = [...reserved, ...second].sort(timeOrder);
+      // An improved target day cannot cost a different HIGH course its only first review.
+      if (!second.length && highFirst(other) && !completedFirst.has(other.course_id) &&
+          !trial.some(block => {
+            const kept = byId.get(block.task_id)!;
+            return kept.course_id === other.course_id && highFirst(kept);
+          })) continue;
       const next = facts(trial), contestants = [task, other];
       const seatDay = koreaDay(occupiedStart);
       if (!isBetter(score(next, contestants, seatDay), score(state, contestants, seatDay))) continue;
