@@ -11,20 +11,22 @@
  *
  * 모든 출력은 withValidation이 zod + validatePlanData로 검증한 뒤에만 저장·스케줄러로 전달됩니다.
  */
-import { createMockAgent } from "./mock";
+import { createRuleBasedAgent } from "./rule-based";
 import type { SwanAgent } from "./types";
 import { withValidation } from "./validated";
 
 export * from "./types";
 export { createMockAgent, type MockAgentOptions } from "./mock";
+export { createRuleBasedAgent } from "./rule-based";
 export { AgentInputError, AgentOutputError, type AgentIssue, withValidation } from "./validated";
 
 /**
  * 앱이 쓰는 에이전트. 항상 검증 래퍼를 거칩니다.
- * TODO(LLM 파트): 실제 LLM 구현이 생기면 LLM_PROVIDER 등 환경변수로 mock/실제를 고르도록 교체
+ * 최초 과업은 규칙 기반 정책(#110), 해석·추가 요청은 아직 mock입니다(rule-based.ts).
+ * TODO(LLM 파트): 실제 LLM 구현이 생기면 LLM_PROVIDER 등 환경변수로 규칙 기반/실제를 고르도록 교체
  */
 export function createSwanAgent(): SwanAgent {
-  return withValidation(createMockAgent());
+  return withValidation(createRuleBasedAgent());
 }
 
 export { EXTERNAL_PROMPTS } from "./external-prompts";
