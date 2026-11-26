@@ -90,3 +90,12 @@ it("동률로 한 건만 남길 때 복습 필요 표시는 미완료 첫 복습
     windows: [window(6, "10:10")], reviewNeededUnitIds: ["B"] });
   expect(daysOf(ordinary, "r1")).toEqual([6]);
 });
+it("두 복습의 중요도와 양보 비용이 같으면 더 이른 목표일의 단원이 겹친 자리를 쓴다", () => {
+  const b = { ...task("lb", "B", "LEARN"), remaining_percent: 0 };
+  const rb = task("rb", "B", "REVIEW", 1, "lb");
+  const i = input([b, { ...learn, remaining_percent: 0 }, rb, first], {
+    now: iso(6), completedTaskEnds: { lb: "2026-11-30T10:00:00+09:00", learn: "2026-11-29T10:00:00+09:00" },
+    windows: [window(6, "10:10"), window(8, "10:10")] });
+  expect(daysOf(i, "r1")).toEqual([6]);
+  expect(daysOf(i, "rb")).toEqual([8]);
+});

@@ -179,7 +179,7 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
     return { ends, starts, targets };
   };
   type Facts = ReturnType<typeof facts>;
-  const score = ({ starts, targets }: Facts, contestants: Task[]) => {
+  const score = ({ starts, targets }: Facts, contestants: Task[], seatDay: number) => {
     const placed = reviews.filter((t) => starts.has(t.task_id));
     const error = (t: Task) => Math.abs(koreaDay(starts.get(t.task_id)!) - (targets.get(t.task_id) ?? koreaDay(starts.get(t.task_id)!)));
     const values = [-placed.length];
@@ -190,6 +190,10 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
     // first-review mark, decide the tie. A scheduled or partial first review does not consume the mark.
     if (kept.length === 1) values.push(targets.get(kept[0]!.task_id) ?? Infinity, marked(kept[0]!) ? -1 : 0);
     for (const level of levels) values.push(placed.filter((t) => priority(t) === level).reduce((sum, t) => sum + error(t), 0));
+    if (kept.length === 2) {
+      const atSeat = kept.filter((t) => koreaDay(starts.get(t.task_id)!) === seatDay);
+      values.push(atSeat.length === 1 ? targets.get(atSeat[0]!.task_id) ?? Infinity : Infinity);
+    }
     return values;
   };
   const isBetter = (a: number[], b: number[]) => {
@@ -237,7 +241,8 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
       if (!second.length && input.tasks.some((t) => dependsOn(t, other.task_id) && state.starts.has(t.task_id))) continue;
       const trial = [...reserved, ...second].sort(timeOrder);
       const next = facts(trial), contestants = [task, other];
-      if (!isBetter(score(next, contestants), score(state, contestants))) continue;
+      const seatDay = koreaDay(occupiedStart);
+      if (!isBetter(score(next, contestants, seatDay), score(state, contestants, seatDay))) continue;
       blocks = trial;
       state = next;
       break;
