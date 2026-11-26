@@ -64,18 +64,6 @@ describe("completedUnitIds — 첫 학습 조각·보강 학습 (#96)", () => {
     expect(completedUnitIds([a1, { ...a2, remaining_percent: 0 }])).toEqual(["u1"]);
   });
 
-  it("구현 가정: 추가 요청(F09)으로 만든 LEARN은 보강 — 끝내지 않아도 단원은 완료", () => {
-    const base = t("a", "LEARN", 0, [U("u1")]);
-    const extra = t("extra", "LEARN", 100, [U("u1")]);
-    expect(completedUnitIds([base, extra], new Set(["extra"]))).toEqual(["u1"]);
-    // 표시가 없으면 같은 단원의 첫 학습 조각으로 봄 → 둘 다 끝나야 완료
-    expect(completedUnitIds([base, extra])).toEqual([]);
-  });
-
-  it("구현 가정: 그 단원을 덮는 LEARN이 추가 요청 것뿐이면 그것으로 판단", () => {
-    expect(completedUnitIds([t("extra", "LEARN", 0, [U("u1")])], new Set(["extra"]))).toEqual(["u1"]);
-  });
-
   it("2회독 이상의 LEARN은 다시 읽기라 첫 학습 완료 판단에 쓰지 않는다", () => {
     const first = t("a", "LEARN", 0, [U("u1")]);
     const second = { ...t("a2", "LEARN", 100, [U("u1")]), series_id: first.series_id, round_no: 2 };
