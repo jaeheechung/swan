@@ -43,14 +43,15 @@ function withSecondCourse(ctx: PlanContext): PlanContext {
 }
 
 describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습", () => {
-  it("모든 중단원 학습 뒤 기출을 풀고, 이후 중단원별 복습 1회를 둔다", async () => {
+  it("모든 중단원 학습 뒤 기출을 풀고, 이후 중단원별 복습 1차·2차를 둔다 (기본 강도, 설계 정리 D3)", async () => {
     const ctx = policyFixture();
     const result = await createInitialTaskPreviewer().preview(ctx, { preferences: EXAM });
     expect(phaseSequence(result)).toEqual(["LEARN", "EXAM", "REVIEW"]);
     expect(scopesOf(result, "LEARN")).toEqual(["u1", "u2", "u3"]);
     expect(scopesOf(result, "EXAM")).toEqual(["q1", "q2", "q3", "q4", "q5"]);
-    expect(scopesOf(result, "REVIEW")).toEqual(["u1", "u2", "u3"]);
-    expect(tasksOf(result, "REVIEW").every((t) => t.tier === "EXTRA" && t.round_no === 1)).toBe(true);
+    expect(scopesOf(result, "REVIEW")).toEqual(["u1", "u2", "u3", "u1", "u2", "u3"]);
+    expect(tasksOf(result, "REVIEW").map((t) => t.round_no)).toEqual([1, 1, 1, 2, 2, 2]);
+    expect(tasksOf(result, "REVIEW").every((t) => t.tier === "EXTRA")).toBe(true);
     expect(validatePlanData({ ...ctx, tasks: result.plan.tasks })).toEqual([]);
     expect(result.plan.tasks.every((t) => t.remaining_percent === 100 && t.resume_note === null)).toBe(true);
     expect(new Set(result.plan.meta.map((m) => m.task_id))).toEqual(new Set(result.plan.tasks.map((t) => t.task_id)));
@@ -187,14 +188,14 @@ describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습
     ctx.units.reverse();
     const result = await createInitialTaskPreviewer().preview(ctx);
     expect(scopesOf(result, "LEARN")).toEqual(["u1", "u2", "u3"]);
-    expect(scopesOf(result, "REVIEW")).toEqual(["u1", "u2", "u3"]);
+    expect(scopesOf(result, "REVIEW")).toEqual(["u1", "u2", "u3", "u1", "u2", "u3"]);
   });
 });
 
 describe("복습 횟수와 학습 분할", () => {
   it("요청한 복습은 기본 포함 최대 3회이며, 차수 순서(1차 전체 → 2차 …)로 만든다", async () => {
     const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { units: [
-      { unit_id: "u1", review_count: 3 }, { unit_id: "u2", review_count: 2 },
+      { unit_id: "u1", review_count: 3 }, { unit_id: "u2", review_count: 1 },
     ] } });
     const reviews = tasksOf(result, "REVIEW", "u1");
     expect(reviews.map((t) => t.round_no)).toEqual([1, 2, 3]);
@@ -203,9 +204,9 @@ describe("복습 횟수와 학습 분할", () => {
     expect(reviews.map((t) => t.review_anchor_task_id)).toEqual([
       tasksOf(result, "LEARN", "u1").at(-1)!.task_id, reviews[0]!.task_id, reviews[1]!.task_id,
     ]);
-    expect(tasksOf(result, "REVIEW", "u3")).toHaveLength(1);
+    expect(tasksOf(result, "REVIEW", "u3")).toHaveLength(2); // 요청 없는 단원은 기본 2회
     expect(tasksOf(result, "REVIEW").map((t) => `${t.items[0]!.scope_ref.id}:${t.round_no}`)).toEqual([
-      "u1:1", "u2:1", "u3:1", "u1:2", "u2:2", "u1:3",
+      "u1:1", "u2:1", "u3:1", "u1:2", "u3:2", "u1:3",
     ]);
   });
 
@@ -213,24 +214,26 @@ describe("복습 횟수와 학습 분할", () => {
     await expect(createInitialTaskPreviewer().preview(policyFixture(), { preferences: { units: [{ unit_id: "u1", review_count }] } })).rejects.toBeInstanceOf(AgentInputError);
   });
 
-  it("학습 강도는 복습 횟수만 바꾼다: 핵심 위주 1 · 기본 1 · 반복 강화 2 (#109·#114)", async () => {
+  it("학습 강도는 복습 횟수만 바꾼다: 핵심 위주 1 · 기본 2 · 반복 강화 3 (#109·#114, 설계 정리 D3)", async () => {
     const planner = createInitialTaskPreviewer();
     const run = (intensity?: "FOCUSED" | "STANDARD" | "REINFORCED") => planner.preview(policyFixture(), { preferences: EXAM, intensity });
     const [omitted, focused, standard, reinforced] = await Promise.all([run(), run("FOCUSED"), run("STANDARD"), run("REINFORCED")]);
     expect(omitted.intensity).toBe("STANDARD");
-    for (const r of [omitted, focused, standard]) expect(tasksOf(r, "REVIEW").map((t) => t.round_no)).toEqual([1, 1, 1]);
-    expect(tasksOf(reinforced, "REVIEW").map((t) => `${t.items[0]!.scope_ref.id}:${t.round_no}`)).toEqual(["u1:1", "u2:1", "u3:1", "u1:2", "u2:2", "u3:2"]);
+    expect(tasksOf(focused, "REVIEW").map((t) => t.round_no)).toEqual([1, 1, 1]);
+    for (const r of [omitted, standard]) expect(tasksOf(r, "REVIEW").map((t) => t.round_no)).toEqual([1, 1, 1, 2, 2, 2]);
+    expect(tasksOf(reinforced, "REVIEW").map((t) => `${t.items[0]!.scope_ref.id}:${t.round_no}`)).toEqual(["u1:1", "u2:1", "u3:1", "u1:2", "u2:2", "u3:2", "u1:3", "u2:3", "u3:3"]);
     // 학습·기출문제풀이는 강도와 관계없이 같다.
     for (const kind of ["LEARN", "EXAM"]) expect(scopesOf(reinforced, kind)).toEqual(scopesOf(focused, kind));
-    const second = tasksOf(reinforced, "REVIEW").find((t) => t.round_no === 2)!;
-    expect(reinforced.plan.meta.find((m) => m.task_id === second.task_id)!.rationale).toContain("반복 강화");
+    const rationale = (r: typeof reinforced, round: number) => r.plan.meta.find((m) => m.task_id === tasksOf(r, "REVIEW").find((t) => t.round_no === round)!.task_id)!.rationale;
+    expect(rationale(standard, 2)).toContain("기본 2차 복습");
+    expect(rationale(reinforced, 3)).toContain("반복 강화");
   });
 
   it("단원별 복습 횟수 요청은 학습 강도보다 우선한다", async () => {
     const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { units: [{ unit_id: "u1", review_count: 3 }, { unit_id: "u2", review_count: 1 }] }, intensity: "REINFORCED" });
     expect(tasksOf(result, "REVIEW", "u1")).toHaveLength(3);
     expect(tasksOf(result, "REVIEW", "u2")).toHaveLength(1);
-    expect(tasksOf(result, "REVIEW", "u3")).toHaveLength(2);
+    expect(tasksOf(result, "REVIEW", "u3")).toHaveLength(3);
   });
 
   it("허용하지 않은 학습 강도는 거부한다", async () => {

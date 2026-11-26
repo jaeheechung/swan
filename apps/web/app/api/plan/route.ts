@@ -1,4 +1,8 @@
-// F04 최초 계획: POST /api/plan {course_ids?} → 블록 구성(LLM) → 저장 → 재계획(코드)
+// F04 최초 계획: POST /api/plan {course_ids?, intensity?} → 블록 구성(LLM) → 저장 → 재계획(코드)
+// intensity(#113): "FOCUSED"(핵심 위주) | "STANDARD"(기본) | "REINFORCED"(반복 강화). 생략하면 STANDARD (기존 클라이언트 호환).
+//   구현 가정(#109 결정 전): 이번 요청의 대상 과목 전체에 같은 값, 저장하지 않음. 그 밖의 값은 400 VALIDATION (path "intensity")
+// TODO(프론트 파트): S01 강도 선택 UI는 #115
+import { StudyIntensity } from "@swan/agent";
 import { z } from "zod";
 import { handler, readJson } from "@/lib/server/http";
 import { buildInitialPlan } from "@/lib/server/planning";
@@ -8,10 +12,13 @@ import { currentUserId, getAgent, getRepo } from "@/lib/server/repo";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const Body = z.object({ course_ids: z.array(z.string().min(1)).max(50).optional() });
+const Body = z.object({
+  course_ids: z.array(z.string().min(1)).max(50).optional(),
+  intensity: z.enum(StudyIntensity.options, { error: `학습 강도는 ${StudyIntensity.options.join(", ")} 중 하나여야 합니다` }).optional(),
+});
 
 export const POST = handler(async (req) => {
-  const { course_ids } = await readJson(req, Body);
+  const { course_ids, intensity } = await readJson(req, Body);
   const userId = await currentUserId();
-  return Response.json({ schedule: await buildInitialPlan(getRepo(), getAgent(), userId, course_ids) }, { status: 201 });
+  return Response.json({ schedule: await buildInitialPlan(getRepo(), getAgent(), userId, course_ids, new Date(), { intensity }) }, { status: 201 });
 });

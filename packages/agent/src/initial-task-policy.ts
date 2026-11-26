@@ -6,12 +6,13 @@
 import { randomUUID } from "node:crypto";
 import { Chapter, Course, Id, ProblemSet, QuestionItem, StudyUnit, type Task, validatePlanData } from "@swan/contracts";
 import { z } from "zod";
-import type { BuildTasksResult, PlanContext, TaskBlockMeta } from "./types";
+import { type BuildTasksResult, DEFAULT_STUDY_INTENSITY, type PlanContext, StudyIntensity, type TaskBlockMeta } from "./types";
 import { AgentInputError, checkTasks } from "./validated";
 
 export const INITIAL_TASK_POLICY = Object.freeze({
-  // 구현 가정: 복습 기본 1회, 요청 시 기본 포함 최대 3회 (LLM 파트 결정, #108 팀 확정 전).
-  reviewCount: 1,
+  // 구현 가정(설계 정리 D3, #108 팀 확정 전): 복습 기본 2회(1차·2차) — 스케줄러가 과목마다 1·2차 자리를 예약하는
+  // 설계(packages/scheduler/DESIGN.md §4)와 맞춤. 요청 시 기본 포함 최대 3회.
+  reviewCount: 2,
   maxReviewCount: 3,
   targetMinMinutes: 30,
   maxMinutes: 60,
@@ -28,12 +29,10 @@ export type PolicyKind = keyof typeof POLICY_KIND_ACTIVITY;
 
 /**
  * 학습 강도별 중단원당 기본 복습 횟수 (#109·#114). 학습·기출문제풀이는 강도와 관계없이 같다.
- * 구현 가정(LLM 파트 결정, #109 팀 확정 전): 핵심 위주 1 · 기본 1 · 반복 강화 2. 3회는 사용자 요청으로만.
- * TODO(LLM 파트): #155가 병합되면 같은 값의 `StudyIntensity`(types.ts)를 가져와 쓴다.
+ * 구현 가정(설계 정리 D3, #108·#109 팀 확정 전): 핵심 위주 1 · 기본 2 · 반복 강화 3. 기본값(STANDARD)에서 중단원마다
+ *   1차·2차 복습이 생겨 스케줄러의 2차 복습 확보 단계가 비지 않음. 강도 값은 앱 요청과 같은 `StudyIntensity`(types.ts, #155).
  */
-export const INTENSITY_REVIEW_COUNT = Object.freeze({ FOCUSED: 1, STANDARD: 1, REINFORCED: 2 } as const);
-export const PolicyIntensity = z.enum(["FOCUSED", "STANDARD", "REINFORCED"]);
-export type PolicyIntensity = z.infer<typeof PolicyIntensity>;
+export const INTENSITY_REVIEW_COUNT = Object.freeze({ FOCUSED: 1, STANDARD: 2, REINFORCED: 3 } as const satisfies Record<StudyIntensity, number>);
 
 // 30분은 목표이며, 작은 범위를 억지로 늘리지 않는다. 60분 초과는 재분할이 필요하다.
 // 10분 단위가 아닌 값은 조용히 올리거나 내리지 않고 거부한다. 문항·학습 부분이 10분 단위면 묶음 합계도 10분 단위다.
@@ -82,14 +81,14 @@ export interface InitialTaskPreview {
   diagnostics: PolicyDiagnostic[];
   user_request: string;
   preferences: InitialTaskPreferences;
-  intensity: PolicyIntensity;
+  intensity: StudyIntensity;
 }
 
 export interface InitialTaskPreviewRequest {
   user_request?: string;
   preferences?: InitialTaskPreferencesInput;
   /** 생략하면 STANDARD. 단원별 review_count 설정이 있으면 그 단원은 설정을 따른다. */
-  intensity?: PolicyIntensity;
+  intensity?: StudyIntensity;
 }
 
 export interface InitialTaskPreviewOptions {
@@ -174,7 +173,7 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
       const request = parse(z.object({
         user_request: z.string().trim().default(""),
         preferences: InitialTaskPreferences.optional(),
-        intensity: PolicyIntensity.default("STANDARD"),
+        intensity: StudyIntensity.default(DEFAULT_STUDY_INTENSITY),
       }).strict(), input, "최초 계획 요청");
       if (request.user_request && request.preferences !== undefined) {
         throw new AgentInputError("자연어 요청과 직접 구성 의견 중 하나만 전달하세요 (우선순위 미정)");
@@ -285,7 +284,9 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
             const t = add(course.course_id, "REVIEW", "EXTRA", [{ kind: "UNIT", id: unit.unit_id }], allUnitIds,
               `${unit.name} — 핵심 개념 요약·재학습 (${round}차 복습)${practice ? ` · 연습문제: ${practice.join(" / ")}` : ""}`, 30,
               round === 1 ? `${usedQuestions.length ? "전체 학습과 기출문제풀이" : "전체 학습"} 뒤 남은 시간에 하는 기본 복습입니다. 가용시간에 따라 보류될 수 있습니다.`
-                : unitPrefs.get(unit.unit_id)?.review_count ? "구성 의견에서 요청한 추가 복습입니다." : "선택한 학습 강도(반복 강화)에 따른 추가 복습입니다.",
+                : unitPrefs.get(unit.unit_id)?.review_count ? "구성 의견에서 요청한 추가 복습입니다."
+                : round <= INTENSITY_REVIEW_COUNT.STANDARD ? "1차 복습 뒤 간격을 두고 다시 보는 기본 2차 복습입니다. 가용시간에 따라 보류될 수 있습니다."
+                : "선택한 학습 강도(반복 강화)에 따른 추가 복습입니다.",
               round, series.get(unit.unit_id)!, previousAnchor.get(unit.unit_id)!);
             previousAnchor.set(unit.unit_id, t.task_id);
             groups.push({ task_id: t.task_id, kind: "REVIEW", unit_id: unit.unit_id });

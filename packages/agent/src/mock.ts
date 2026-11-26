@@ -105,6 +105,7 @@ export function createMockAgent(opts: MockAgentOptions = {}): SwanAgent {
       };
     },
 
+    // TODO(LLM 파트): 학습 강도(options.intensity, #113)를 아직 쓰지 않음 — 강도별 생성 정책은 #114
     async buildInitialTasks(ctx) {
       const tasks: Task[] = [];
       const metas: TaskBlockMeta[] = [];

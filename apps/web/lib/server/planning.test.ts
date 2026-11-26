@@ -2,7 +2,7 @@
  * 계획·재계획·수행률 서비스 테스트 — 테스트용 DB(TEST_DATABASE_URL), mock 에이전트(검증 래퍼 포함).
  * 명세 §10.2 사례를 이름에 그대로 씁니다. 마이그레이션은 packages/db의 global setup이 적용합니다.
  */
-import { AgentOutputError, createMockAgent, type SwanAgent, withValidation } from "@swan/agent";
+import { AgentInputError, AgentOutputError, createMockAgent, type StudyIntensity, type SwanAgent, withValidation } from "@swan/agent";
 import type { Course } from "@swan/contracts";
 import {
   ConflictError,
@@ -112,6 +112,50 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
   it("최초 계획은 과목당 한 번 — 이미 계획이 있으면 409", async () => {
     await expect(buildInitialPlan(repo, agent, OWNER, undefined, at("00:00"))).rejects.toBeInstanceOf(ConflictError);
     await expect(buildInitialPlan(repo, agent, OWNER, [course.course_id], at("00:00"))).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  describe("학습 강도 (F04, #113)", () => {
+    /** 구현체가 받은 강도와 대상 과목을 기록하는 에이전트 (검증 래퍼 포함) */
+    const recording = () => {
+      const raw = createMockAgent();
+      const seen: { intensity: unknown; courses: string[] }[] = [];
+      const a = withValidation({
+        ...raw,
+        async buildInitialTasks(ctx, options) {
+          seen.push({ intensity: options?.intensity, courses: ctx.courses.map((c) => c.course_id) });
+          return raw.buildInitialTasks(ctx, options);
+        },
+      });
+      return { agent: a, seen };
+    };
+    const scopedCourse = async (name: string) => {
+      const c = await repo.createCourse(OWNER, { name, exam_date: "2026-12-20" });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: `${name} 실라버스` });
+      return c;
+    };
+
+    it("강도를 보내지 않으면 기본값 STANDARD, 명시한 값은 대상 과목 전체의 에이전트 입력에 그대로", async () => {
+      const c2 = await scopedCourse("선형대수");
+      const c3 = await scopedCourse("확률론");
+      const rec = recording();
+      await buildInitialPlan(repo, rec.agent, OWNER, [c2.course_id], at("00:00"));
+      await buildInitialPlan(repo, rec.agent, OWNER, undefined, at("00:00"), { intensity: "REINFORCED" });
+      expect(rec.seen).toEqual([
+        { intensity: "STANDARD", courses: [c2.course_id] },
+        { intensity: "REINFORCED", courses: [c3.course_id] },
+      ]);
+    });
+
+    it("허용하지 않은 강도는 입력 오류(AgentInputError → 400)이고 아무것도 저장하지 않는다", async () => {
+      const c2 = await scopedCourse("선형대수");
+      const rec = recording();
+      const before = (await repo.loadPlanData(OWNER)).tasks.length;
+      await expect(
+        buildInitialPlan(repo, rec.agent, OWNER, [c2.course_id], at("00:00"), { intensity: "MAX" as StudyIntensity }),
+      ).rejects.toBeInstanceOf(AgentInputError);
+      expect(rec.seen).toEqual([]);
+      expect((await repo.loadPlanData(OWNER)).tasks.length).toBe(before);
+    });
   });
 
   it("처음 블록을 70% 수행하고 종료 → 잔여 100→30, 메모 유지, 실제시간은 따로, 같은 블록이 줄어든 시간으로 재배치", async () => {

@@ -27,6 +27,24 @@ export const TaskBlockMeta = z.object({
 });
 export type TaskBlockMeta = z.infer<typeof TaskBlockMeta>;
 
+/**
+ * 학습 강도 (F04 최초 블록 구성 입력, #113). 공통 스키마가 아니라 에이전트 입력 옵션입니다.
+ * 구현 가정(#109 결정 전): 제안 문구 "핵심 위주 / 기본 / 반복 강화" → FOCUSED / STANDARD / REINFORCED, 기본값 STANDARD.
+ *  - 적용 범위: 최초 계획 요청 한 번에 하나(요청의 대상 과목 전체에 같은 값). 과목별 선택은 #109 결정 후
+ *  - 저장하지 않음: 이번 생성 요청에만 쓰고 DB·재계획·추가 요청(F09)에는 남기지 않음
+ *  - 과목 중요도(priority_level)와 별개 — 중요도는 스케줄링 우선순위로만 씀
+ * 강도별 생성 정책(필수 활동 유지, 단계별 추가 인출·복습과 상한)은 #114. TODO(LLM 파트)
+ */
+export const StudyIntensity = z.enum(["FOCUSED", "STANDARD", "REINFORCED"]);
+export type StudyIntensity = z.infer<typeof StudyIntensity>;
+/** 구현 가정(#109 결정 전): 강도를 보내지 않은 요청(기존 클라이언트 포함)의 기본값 */
+export const DEFAULT_STUDY_INTENSITY: StudyIntensity = "STANDARD";
+
+/** 최초 블록 구성(F04) 옵션. 생략하면 { intensity: DEFAULT_STUDY_INTENSITY } */
+export interface InitialTaskOptions {
+  intensity: StudyIntensity;
+}
+
 /** 해석·구성에 필요한 기존 계획 맥락 (전부 검증된 공통 스키마) */
 export interface PlanContext {
   courses: Course[];
@@ -68,8 +86,8 @@ export interface SwanAgent {
   parseSyllabus(course: Course, kind: SyllabusKind, text: string, ctx: PlanContext): Promise<ParseSyllabusResult>;
   /** F03: 기보유 문제 태스크 리스트 → 4번 ProblemSet / QuestionItem (ctx의 단원에 연결) */
   parseProblemList(course: Course, text: string, ctx: PlanContext): Promise<ParseProblemListResult>;
-  /** F04: 최초 블록 구성. ctx.courses 전체가 대상 */
-  buildInitialTasks(ctx: PlanContext): Promise<BuildTasksResult>;
+  /** F04: 최초 블록 구성. ctx.courses 전체가 대상. options.intensity는 대상 과목 전체에 적용 (#113) */
+  buildInitialTasks(ctx: PlanContext, options?: InitialTaskOptions): Promise<BuildTasksResult>;
   /** F09: 추가 블록 요청. 기존 블록은 바꾸지 않고 새 블록만 돌려줌 */
   buildExtraTasks(ctx: PlanContext, existing: Task[], userRequest: string): Promise<BuildTasksResult>;
 }
