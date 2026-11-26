@@ -19,8 +19,8 @@ export type SyllabusKind = Exclude<ExternalOutputKind, "RECALL_PROBLEM_LIST">;
  */
 export const TaskBlockMeta = z.object({
   task_id: Id,
-  /** 블록 전체(잔여 100%)의 초기 예상 소요시간(분). 확정 계산·보정은 코드(F08) */
-  estimated_minutes: z.number().int().positive().max(24 * 60),
+  /** 새 과업 전체(잔여 100%)의 예상시간. 저장 전에 10분 단위로 올린다. */
+  estimated_minutes: z.number().int().positive().max(24 * 60).transform((minutes) => Math.ceil(minutes / 10) * 10),
   /** 수행 지침. 예: "2025년 기출 3–5번 풀이" */
   instruction_text: z.string().trim().min(1),
   rationale: z.string().nullable().default(null),

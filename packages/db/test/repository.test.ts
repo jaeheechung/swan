@@ -1139,18 +1139,28 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     });
   });
 
-  describe("학습 완료 시각 (F07·F09, #96)", () => {
-    const NOW = "2026-12-01T13:00:00.000Z";
+  describe("실제 완료 시각 (F07·F09, #96 · 설계 정리 D2)", () => {
+    // 기록 created_at은 DB 시계(실제 현재 시각)라, 배정 종료를 쓰는 경우는 그보다 이른 날짜의 배정으로 확인한다
+    const NOW = "2026-11-01T13:00:00.000Z";
     beforeEach(async () => {
       await repo.savePlanAdditions(OWNER, plan());
     });
     const submit = (request_id: string, task_id: string, progress_percent: number) =>
       repo.submitProgress(OWNER, { request_id, task_id, progress_percent });
 
-    it("현재 잔여분을 100% 수행하고 종료 → 그 기록의 생성 시각이 완료 시각", async () => {
+    it("세션·배정 없이 100% 응답 → 그 기록의 생성 시각이 완료 시각 (RECORDED)", async () => {
       const res = await submit("req-done-01", "t-learn", 100);
       expect(await repo.listTaskCompletions(OWNER)).toEqual([
-        { task_id: "t-learn", record_id: res.record.record_id, completed_at: res.record.created_at },
+        { task_id: "t-learn", record_id: res.record.record_id, completed_at: res.record.created_at, source: "RECORDED" },
+      ]);
+    });
+
+    it("타이머 세션을 끝내고 100% 응답 → 세션 종료 시각이 완료 시각 (SESSION_END, 응답 시각과 다름)", async () => {
+      const s = await repo.startSession(OWNER, { task_id: "t-learn", at: "2026-11-01T10:00:00Z" });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", "2026-11-01T10:50:00Z");
+      const res = await repo.submitProgress(OWNER, { request_id: "req-sess-01", task_id: "t-learn", session_id: s.session_id, progress_percent: 100 });
+      expect(await repo.listTaskCompletions(OWNER)).toEqual([
+        { task_id: "t-learn", record_id: res.record.record_id, completed_at: "2026-11-01T10:50:00.000Z", source: "SESSION_END" },
       ]);
     });
 
@@ -1163,7 +1173,7 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       const first = await submit("req-cont-01", "t-learn", 70);
       const second = await submit("req-cont-02", "t-learn", 100);
       const [c] = await repo.listTaskCompletions(OWNER);
-      expect(c).toEqual({ task_id: "t-learn", record_id: second.record.record_id, completed_at: second.record.created_at });
+      expect(c).toEqual({ task_id: "t-learn", record_id: second.record.record_id, completed_at: second.record.created_at, source: "RECORDED" });
       expect(c!.record_id).not.toBe(first.record.record_id);
     });
 
@@ -1192,26 +1202,37 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect(after[0]!.completed_at).toBe(res.record.created_at);
     });
 
-    it("하루 정리로 지난 배정을 100% 응답 → 완료 시각은 응답 기록 시각 (계획상 종료·엔진 now와 다름)", async () => {
+    it("하루 정리로 지난 배정을 나중에 100% 응답 → 완료 시각은 그 배정의 종료 시각 (BLOCK_END, 응답 시각·엔진 now와 다름)", async () => {
       const { blocks } = await repo.replaceSchedule(OWNER, {
-        now: "2026-12-01T00:00:00Z",
-        blocks: [{ task_id: "t-learn", start: "2026-12-01T10:00:00Z", end: "2026-12-01T11:00:00Z", split_index: 0 }],
+        now: "2026-11-01T00:00:00Z",
+        blocks: [{ task_id: "t-learn", start: "2026-11-01T10:00:00Z", end: "2026-11-01T11:00:00Z", split_index: 0 }],
         holds: [],
       });
       const res = await repo.submitReview(OWNER, { request_id: "review-done-01", items: [{ block_id: blocks[0]!.block_id, progress_percent: 100 }] }, NOW);
       const record = res.items[0]!.record;
       const [c] = await repo.listTaskCompletions(OWNER);
-      expect(c).toEqual({ task_id: "t-learn", record_id: record.record_id, completed_at: record.created_at });
-      expect(c!.completed_at).not.toBe(blocks[0]!.end);
+      expect(c).toEqual({ task_id: "t-learn", record_id: record.record_id, completed_at: blocks[0]!.end, source: "BLOCK_END" });
+      expect(c!.completed_at).not.toBe(record.created_at);
       expect(c!.completed_at).not.toBe(NOW);
+    });
+
+    it("앞으로의 배정을 미리 100% 응답 → 배정 종료가 아니라 응답 시각 (완료 시각이 미래가 되지 않음)", async () => {
+      const { blocks } = await repo.replaceSchedule(OWNER, {
+        now: "2026-11-01T00:00:00Z",
+        blocks: [{ task_id: "t-learn", start: "2099-01-01T10:00:00Z", end: "2099-01-01T11:00:00Z", split_index: 0 }],
+        holds: [],
+      });
+      const res = await repo.submitProgress(OWNER, { request_id: "req-early-01", task_id: "t-learn", block_id: blocks[0]!.block_id, progress_percent: 100 });
+      const [c] = await repo.listTaskCompletions(OWNER);
+      expect(c).toEqual({ task_id: "t-learn", record_id: res.record.record_id, completed_at: res.record.created_at, source: "BLOCK_END" });
     });
 
     it("하루 정리 한 번에 같은 Task를 50%→100%로 정리 → 0에 도달한 기록 하나만 완료", async () => {
       const { blocks } = await repo.replaceSchedule(OWNER, {
-        now: "2026-12-01T00:00:00Z",
+        now: "2026-11-01T00:00:00Z",
         blocks: [
-          { task_id: "t-learn", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 },
-          { task_id: "t-learn", start: "2026-12-01T10:00:00Z", end: "2026-12-01T11:00:00Z", split_index: 1 },
+          { task_id: "t-learn", start: "2026-11-01T09:00:00Z", end: "2026-11-01T10:00:00Z", split_index: 0 },
+          { task_id: "t-learn", start: "2026-11-01T10:00:00Z", end: "2026-11-01T11:00:00Z", split_index: 1 },
         ],
         holds: [],
       });
@@ -1223,7 +1244,7 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       );
       const zero = res.items.find((i) => i.record.remaining_after === 0)!.record;
       expect(zero.block_id).toBe(b1!.block_id);
-      expect(await repo.listTaskCompletions(OWNER)).toEqual([{ task_id: "t-learn", record_id: zero.record_id, completed_at: zero.created_at }]);
+      expect(await repo.listTaskCompletions(OWNER)).toEqual([{ task_id: "t-learn", record_id: zero.record_id, completed_at: b1!.end, source: "BLOCK_END" }]);
     });
 
     it("다른 사용자의 완료 기록은 섞이지 않는다", async () => {

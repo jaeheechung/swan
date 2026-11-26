@@ -41,7 +41,7 @@ import {
   type WindowInput,
 } from "@swan/db";
 import { type ScheduleInput, schedule } from "@swan/scheduler";
-import { completedUnitIds, remainingEstimate, subtractIntervals, unitCompletedAt } from "@/lib/shared/plan-math";
+import { completedTaskEnds, completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
 import {
   type AddedTask,
   buildOverview,
@@ -84,7 +84,7 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  *
  * - 잔여율 > 0 인 같은 블록을 메모와 함께 다시 배치, 잔여율 0은 제외 (스케줄러가 거름)
  * - 이미 지난 시간은 가용시간이 아님 (스케줄러가 now로 자름)
- * - 완료 단원과 그 실제 학습 완료 시각(#96, unitCompletedAt)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
+ * - 완료 단원과 Task별 실제 완료 시각(#96, completedTaskEnds)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
  * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
  *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
  *
@@ -94,8 +94,6 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음 (보호 대상은 db의 listLockedBlocks가 정함)
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
- * TODO(스케줄러 파트): unitCompletedAt은 아직 배치에 쓰지 않음 (#96) — 복습 간격·최근성에 쓸지와 출처
- *   (구현 가정: 수행률 기록 생성 시각, 세션 종료 시각 아님)를 확정
  */
 export async function replan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
   return repo.runExclusive(ownerId, (r) => replanLocked(r, ownerId, now));
@@ -115,11 +113,12 @@ export interface ReplanInput {
  * 운영 경로는 항상 replanLocked를 거침(잠금 트랜잭션 하나에서 읽어 일관된 스냅샷). 일반 Repository를 넘기면 조회가
  * 따로따로(병렬) 실행돼 같은 스냅샷이 보장되지 않으므로 테스트·조회 확인용으로만 씀.
  *
- * - completedUnitIds·unitCompletedAt(#96)은 실행 중 배정을 빼기 전의 전체 plan.tasks로 계산
- * - unitCompletedAt: 단원 → 실제 학습 완료 시각 (잔여율을 처음 0으로 만든 수행률 기록의 생성 시각).
- *   계획상 종료 시각(배정 end_at)·now와 구분 — 0%·70% 응답·타이머만 끝낸 학습에는 생기지 않음
- * - 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료, 시각은 마지막 조각의 완료 시각. 추가 요청(F09)으로 만든 LEARN은
- *   보강이라 판단에서 뺌 (listSupplementalTaskIds, plan-math의 learnBasisByUnit)
+ * - completedUnitIds·completedTaskEnds(#96)는 실행 중 배정을 빼기 전의 전체 plan.tasks로 계산
+ * - completedTaskEnds: task_id → 실제 완료 시각 (설계 정리 D2). 잔여율을 처음 0으로 만든 기록 기준으로 종료 세션 →
+ *   연결 배정 종료 → 기록 시각 순 (listTaskCompletions). now와 구분 — 0%·70% 응답·타이머만 끝낸 과업에는 생기지 않음
+ * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료. 추가 요청(F09)으로 만든 LEARN은 보강이라
+ *   판단에서 뺌 (listSupplementalTaskIds, plan-math의 learnBasisByUnit)
+ * - 실행 중 배정은 busy로 넘겨 가용시간에서 빼고(스케줄러), 그 Task는 inProgressTasks로 선행조건에 남김
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
@@ -146,11 +145,14 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
   const input: ScheduleInput = {
     now: nowIso,
     courses: plan.courses,
+    units: plan.units,
     tasks,
     estimatedMinutes,
+    completedTaskEnds: completedTaskEnds(plan.tasks, completions),
+    inProgressTasks: plan.tasks.filter((t) => lockedTaskIds.has(t.task_id)),
     completedUnitIds: completedUnitIds(plan.tasks, supplemental),
-    unitCompletedAt: unitCompletedAt(plan.tasks, completions, supplemental),
-    windows: subtractIntervals(availability, locked),
+    windows: availability,
+    busy: locked,
   };
   return { input, plan, meta, availability };
 }

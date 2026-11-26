@@ -69,7 +69,7 @@ pnpm dev                # http://localhost:3000
 | DB | `packages/db` | ✅ 동작 | Prisma 7 스키마·마이그레이션·시드, 저장소 계층, 타이머 계산 |
 | API | `apps/web/app/api` | ✅ 동작 | 과목·외부 AI 텍스트·가용시간·계획·스케줄·재계획·타이머·수행률 |
 | 서비스 LLM | `packages/agent` | 🟡 mock | 고정 예시 응답 + 출력 검증 래퍼(실제 LLM 붙이면 그대로 사용) |
-| 스케줄러 | `packages/scheduler` | 🟡 기본형 | greedy 배치: 지난 시간 제외, 60분 분할, 10% 여유, 선행학습, 보류 후보 |
+| 스케줄러 | `packages/scheduler` | 🟡 기본형 | greedy 배치: 지난 시간 제외, 60분 분할, 선행학습, 보류 후보. 최초·재계획의 10% 여유 폐지는 [구현 PR #142](https://github.com/jaeheechung/swan/pull/142)에서 추적 |
 | 화면 | `apps/web/app` | 🟡 임시 디자인 | S01~S04 + 사이드바. **로컬 확인용이며 최종 디자인 아님** |
 | 배포 | `apps/web/vercel.json` | ⏸ 설정만 | Vercel 서울 리전 + main 머지 시 마이그레이션 (계정 없음) |
 
