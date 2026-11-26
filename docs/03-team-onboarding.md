@@ -68,7 +68,7 @@ pnpm dev                # http://localhost:3000
 | 공통 계약 | `packages/contracts` | ✅ 확정 | Data 2·3·4·7 zod 스키마, 참조·중복 검증, 수행률→잔여율 규칙 |
 | DB | `packages/db` | ✅ 동작 | Prisma 7 스키마·마이그레이션·시드, 저장소 계층, 타이머 계산 |
 | API | `apps/web/app/api` | ✅ 동작 | 과목·외부 AI 텍스트·가용시간·계획·스케줄·재계획·타이머·수행률 |
-| 서비스 LLM | `packages/agent` | 🟡 mock | 고정 예시 응답 + 출력 검증 래퍼(실제 LLM 붙이면 그대로 사용) |
+| 서비스 LLM | `packages/agent` | 🟡 일부 연결 | `.env`의 `LLM_PROVIDER=gemini`면 외부 AI 텍스트·실라버스 파일 해석을 Gemini(`gemini-3.5-flash-lite`)로, 아니면 mock. 최초 계획은 규칙 기반 정책. 모든 출력은 검증 래퍼 통과 |
 | 스케줄러 | `packages/scheduler` | 🟡 기본형 | greedy 배치: 지난 시간 제외, 60분 분할, 선행학습, 보류 후보. 최초·재계획의 10% 여유 폐지는 [구현 PR #142](https://github.com/jaeheechung/swan/pull/142)에서 추적 |
 | 화면 | `apps/web/app` | 🟡 임시 디자인 | S01~S04 + 사이드바. **로컬 확인용이며 최종 디자인 아님** |
 | 배포 | `apps/web/vercel.json` | ⏸ 설정만 | Vercel 서울 리전 + main 머지 시 마이그레이션 (계정 없음) |
@@ -86,8 +86,8 @@ grep -rn "구현 가정" apps packages     # 명세 §11 미정값을 임시로 
 | --- | --- | --- |
 | **LLM** | `packages/agent/src/mock.ts`, `index.ts`, `validated.ts` | 서비스 LLM 선택 → F02·F03 실제 해석, F04 블록 구성. 검증 실패 시 재시도·호출 상한 정하기 |
 | **스케줄러** | `packages/scheduler/src/index.ts` | 짧은 조각 블록 줄이기(아래 6번 3), 정렬 정책 확정, 실행 중 학습의 선행학습 인정 |
-| **백엔드** | `packages/db`, `apps/web/app/api`, `apps/web/lib/server` | 과목 수정·삭제 API, 메모만 고치는 API, F09 추가 블록·F11 선택 API, 로그인·캘린더(결정 후) |
-| **프론트** | `apps/web/app/**`, `apps/web/lib/client` | 최종 디자인, 하루 정리 UX(미기록과 미수행 구별), F09·F11 화면 |
+| **백엔드** | `packages/db`, `apps/web/app/api`, `apps/web/lib/server` | 과목 수정·삭제 API, 메모만 고치는 API, F11 선택 API, 로그인·캘린더(결정 후). F09 추가 블록은 [#172](https://github.com/jaeheechung/swan/issues/172)로 제거 |
+| **프론트** | `apps/web/app/**`, `apps/web/lib/client` | 최종 디자인, 하루 정리 UX(미기록과 미수행 구별), F11 화면. F09 추가 요청 화면은 [#172](https://github.com/jaeheechung/swan/issues/172)로 제거 |
 
 규칙은 [AGENTS.md](../AGENTS.md) §1, 협업 방법은 [CONTRIBUTING.md](../CONTRIBUTING.md)에 있습니다. 특히:
 - `main`에 직접 push하지 않고 브랜치 → PR → 리뷰 1명 → 머지
@@ -105,6 +105,6 @@ grep -rn "구현 가정" apps packages     # 명세 §11 미정값을 임시로 
 | 6 | 과목 삭제 API가 없어 테스트 과목이 쌓임 (지우려면 데모 초기화 = 전체 삭제) | 백엔드 |
 
 ## 7. 팀 결정이 필요한 것
-1. **서비스 LLM 선택** — 제안은 Claude API + 구조화 출력. LLM 파트가 바로 시작하려면 먼저 필요
+1. ~~**서비스 LLM 선택**~~ — `gemini-3.5-flash-lite` + 구조화 출력으로 결정([#5](https://github.com/jaeheechung/swan/issues/5))
 2. **로그인·Google Calendar** — "Google 로그인 = 캘린더 연동"으로 묶을지, MVP 초반엔 지금처럼 가용시간 수동 입력으로 갈지. 백엔드·프론트 모두 영향
 3. **GitHub 저장소 설정** — 팀원 초대, CODEOWNERS, F01~F12 이슈 생성 (CONTRIBUTING.md "GitHub 저장소 설정")
