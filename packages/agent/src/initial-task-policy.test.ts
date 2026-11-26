@@ -199,7 +199,10 @@ describe("복습 횟수와 학습 분할", () => {
     const reviews = tasksOf(result, "REVIEW", "u1");
     expect(reviews.map((t) => t.round_no)).toEqual([1, 2, 3]);
     expect(new Set(reviews.map((t) => t.series_id)).size).toBe(1);
-    expect(reviews.every((t) => t.review_anchor_task_id !== null)).toBe(true);
+    // 복습 기준 과업은 사슬로 잇는다: 1차 → 마지막 학습, 2차 → 1차, 3차 → 2차.
+    expect(reviews.map((t) => t.review_anchor_task_id)).toEqual([
+      tasksOf(result, "LEARN", "u1").at(-1)!.task_id, reviews[0]!.task_id, reviews[1]!.task_id,
+    ]);
     expect(tasksOf(result, "REVIEW", "u3")).toHaveLength(1);
     expect(tasksOf(result, "REVIEW").map((t) => `${t.items[0]!.scope_ref.id}:${t.round_no}`)).toEqual([
       "u1:1", "u2:1", "u3:1", "u1:2", "u2:2", "u1:3",
