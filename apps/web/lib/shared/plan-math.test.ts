@@ -107,12 +107,54 @@ describe("unitCompletedAt (#96)", () => {
     expect(completedUnitIds(tasks)).toEqual(["u1"]);
   });
 
-  it("구현 가정: 한 단원을 덮는 LEARN이 여럿이면 가장 이른 완료 시각 (추가 학습은 보강)", () => {
-    const tasks = [t("extra", "LEARN", 0, [U("u1")]), t("a", "LEARN", 0, [U("u1")])];
-    // 오프셋이 있는 시각도 같은 순간으로 비교
-    const earlier = "2026-12-01T18:00:00+09:00"; // = 09:00Z
-    expect(unitCompletedAt(tasks, [{ task_id: "extra", completed_at: T2 }, { task_id: "a", completed_at: earlier }])).toEqual({ u1: earlier });
-    expect(unitCompletedAt([...tasks].reverse(), [{ task_id: "a", completed_at: earlier }, { task_id: "extra", completed_at: T2 }])).toEqual({ u1: earlier });
+  it("첫 학습이 두 블록(A1·A2)으로 나뉘면 A1 100%·A2 70%로는 단원 미완료, A2의 잔여까지 끝내면 마지막 완료 시각 (#96 인계)", () => {
+    const a1 = t("a1", "LEARN", 0, [U("u1")]);
+    const a2Partial = t("a2", "LEARN", 30, [U("u1")]);
+    expect(completedUnitIds([a1, a2Partial])).toEqual([]);
+    expect(unitCompletedAt([a1, a2Partial], [{ task_id: "a1", completed_at: T1 }])).toEqual({});
+
+    const a2Done = { ...a2Partial, remaining_percent: 0 };
+    const completions = [{ task_id: "a1", completed_at: T1 }, { task_id: "a2", completed_at: T2 }];
+    expect(completedUnitIds([a1, a2Done])).toEqual(["u1"]);
+    expect(unitCompletedAt([a1, a2Done], completions)).toEqual({ u1: T2 });
+    // 순서와 무관, 오프셋이 있는 시각도 문자열이 아니라 같은 순간으로 비교
+    const a1At = "2026-12-01T12:00:00.000Z";
+    const a2At = "2026-12-01T20:00:00+09:00"; // = 11:00Z, a1보다 이름
+    expect(unitCompletedAt([a2Done, a1], [{ task_id: "a2", completed_at: a2At }, { task_id: "a1", completed_at: a1At }])).toEqual({ u1: a1At });
+  });
+
+  it("구현 가정: 추가 요청(F09)으로 만든 LEARN은 보강 — 끝내지 않아도 단원은 완료, 끝내도 완료 시각을 옮기지 않음", () => {
+    const base = t("a", "LEARN", 0, [U("u1")]);
+    const extraPending = t("extra", "LEARN", 100, [U("u1")]);
+    const extras = new Set(["extra"]);
+    expect(completedUnitIds([base, extraPending], extras)).toEqual(["u1"]);
+    expect(unitCompletedAt([base, extraPending], [{ task_id: "a", completed_at: T1 }], extras)).toEqual({ u1: T1 });
+
+    const extraDone = { ...extraPending, remaining_percent: 0 };
+    expect(unitCompletedAt([extraDone, base], [{ task_id: "extra", completed_at: T2 }, { task_id: "a", completed_at: T1 }], extras)).toEqual({ u1: T1 });
+    // 표시가 없으면 같은 단원의 첫 학습 조각으로 봄 → 둘 다 끝나야 완료
+    expect(completedUnitIds([base, extraPending])).toEqual([]);
+  });
+
+  it("구현 가정: 그 단원을 덮는 LEARN이 추가 요청 것뿐이면 그것으로 판단", () => {
+    const extra = t("extra", "LEARN", 0, [U("u1")]);
+    expect(completedUnitIds([extra], new Set(["extra"]))).toEqual(["u1"]);
+    expect(unitCompletedAt([extra], [{ task_id: "extra", completed_at: T2 }], new Set(["extra"]))).toEqual({ u1: T2 });
+  });
+
+  it("2회독 이상의 LEARN은 다시 읽기라 첫 학습 완료 판단에 쓰지 않는다", () => {
+    const first = t("a", "LEARN", 0, [U("u1")]);
+    const second = { ...t("a2", "LEARN", 100, [U("u1")]), series_id: first.series_id, round_no: 2 };
+    expect(completedUnitIds([second, first])).toEqual(["u1"]);
+    expect(unitCompletedAt([second, first], [{ task_id: "a", completed_at: T1 }])).toEqual({ u1: T1 });
+  });
+
+  it("두 단원에 걸친 학습과 한 단원 학습이 섞이면 단원마다 따로 판단", () => {
+    // ab: u1·u2, b2: u2만. ab만 끝내면 u1 완료, u2는 b2가 남아 미완료
+    const ab = t("ab", "LEARN", 0, [U("u1"), U("u2")]);
+    const b2 = t("b2", "LEARN", 50, [U("u2")]);
+    expect(completedUnitIds([ab, b2])).toEqual(["u1"]);
+    expect(unitCompletedAt([ab, b2], [{ task_id: "ab", completed_at: T1 }])).toEqual({ u1: T1 });
   });
 
   it("문제 범위는 무시하고, 키는 항상 completedUnitIds의 부분집합", () => {

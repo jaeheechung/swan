@@ -3,7 +3,7 @@
  *
  * - 가용시간에서 실행 중 배정 구간 빼기
  * - 잔여 예상시간 (F08 산식 미정 → 선형 비례 가정)
- * - 실제 학습 완료가 확인된 단원 (선행학습 판단용)
+ * - 실제 학습 완료가 확인된 단원과 그 완료 시각 (선행학습 판단·#96)
  */
 import type { Task } from "@swan/contracts";
 
@@ -49,41 +49,72 @@ export function remainingEstimate(estimatedMinutes: number, remainingPercent: nu
   return Math.max(1, Math.ceil((estimatedMinutes * remainingPercent) / 100));
 }
 
-/** 실제 학습 완료가 확인된 단원 = 잔여율 0인 LEARN 블록의 UNIT 범위 */
-export function completedUnitIds(tasks: Task[]): string[] {
-  const ids = new Set<string>();
+/**
+ * 단원마다 "그 단원의 학습"으로 보는 LEARN 블록 (completedUnitIds·unitCompletedAt 공용, #96 인계 메모).
+ *
+ * - 한 단원의 첫 학습이 여러 블록으로 나뉠 수 있음(A1·A2, 서로 다른 series의 1회차) → 그 단원의 UNIT 범위를 가진
+ *   LEARN 중 가장 낮은 회차(round_no)를 모두 봄. 2회독 이상은 다시 읽기라 선행학습 완료 판단에서 뺌.
+ * - 구현 가정(#96): F09 추가 요청으로 만든 LEARN(supplementalTaskIds)은 보강이라 뺌 — 첫 학습을 끝낸 단원이 보강
+ *   학습 때문에 다시 미완료가 되지 않게. 그 단원을 덮는 LEARN이 추가 요청 것뿐이면 그것들을 씀.
+ */
+function learnBasisByUnit(tasks: Task[], supplementalTaskIds: ReadonlySet<string>): Map<string, Task[]> {
+  const all = new Map<string, Task[]>();
   for (const t of tasks) {
-    if (t.activity !== "LEARN" || t.remaining_percent !== 0) continue;
-    for (const item of t.items) if (item.scope_ref.kind === "UNIT") ids.add(item.scope_ref.id);
+    if (t.activity !== "LEARN") continue;
+    for (const item of t.items) {
+      if (item.scope_ref.kind !== "UNIT") continue;
+      const list = all.get(item.scope_ref.id) ?? [];
+      if (!list.includes(t)) list.push(t);
+      all.set(item.scope_ref.id, list);
+    }
   }
-  return [...ids];
+  const out = new Map<string, Task[]>();
+  for (const [unitId, list] of all) {
+    const base = list.filter((t) => !supplementalTaskIds.has(t.task_id));
+    const pool = base.length > 0 ? base : list;
+    const firstRound = Math.min(...pool.map((t) => t.round_no));
+    out.set(unitId, pool.filter((t) => t.round_no === firstRound));
+  }
+  return out;
+}
+
+/**
+ * 실제 학습 완료가 확인된 단원 = 그 단원의 학습 블록(learnBasisByUnit)이 모두 잔여율 0.
+ * A1 100%·A2 70%처럼 첫 학습의 한 조각만 끝냈으면 미완료 (#96 인계 메모). 0% 응답·부분 수행·복습은 완료가 아님.
+ */
+export function completedUnitIds(tasks: Task[], supplementalTaskIds: ReadonlySet<string> = new Set()): string[] {
+  const ids: string[] = [];
+  for (const [unitId, basis] of learnBasisByUnit(tasks, supplementalTaskIds)) {
+    if (basis.every((t) => t.remaining_percent === 0)) ids.push(unitId);
+  }
+  return ids;
 }
 
 /**
  * 단원별 실제 학습 완료 시각 (#96, 재계획 입력 unitCompletedAt). unit_id → UTC ISO 8601.
  * completions는 저장소의 listTaskCompletions 결과 (Task를 처음 잔여율 0으로 만든 수행률 기록의 생성 시각).
  *
- * - completedUnitIds와 같은 규칙(잔여율 0인 LEARN의 UNIT 범위)만 보므로 키는 항상 completedUnitIds의 부분집합.
+ * - completedUnitIds와 같은 규칙으로 완료된 단원만 보므로 키는 항상 completedUnitIds의 부분집합.
  *   tasks는 실행 중 배정을 빼기 전의 전체 plan.tasks를 넘긴다 (completedUnitIds와 같게).
- * - 구현 가정(#96): 한 단원을 덮는 LEARN이 여럿이면 가장 이른 완료 시각 — 단원의 완료는 그 학습을 처음 끝낸 때
- *   (선행조건 충족 시점)이고, 이후 F09로 추가한 LEARN은 보강이라 완료 시각을 옮기지 않음.
- * - 구현 가정(#96): 잔여율 0인데 완료 기록이 없는 LEARN(정상 경로에서는 없음)은 키를 만들지 않음 — 완료 단원으로는
- *   남지만(completedUnitIds) now 등으로 시각을 지어내지 않음.
+ * - 첫 학습이 여러 블록으로 나뉘었으면 마지막 조각을 끝낸 시각(가장 늦은 완료 시각) — 단원 전체를 처음 다 배운 때.
+ *   A1 100%·A2 70%이면 시각 없음, A2의 잔여까지 끝내면 그 기록 시각 (#96 인계 메모).
+ * - 구현 가정(#96): 추가 요청(F09)으로 만든 LEARN·2회독 이상은 보강이라 완료 시각을 옮기지 않음 (learnBasisByUnit).
+ * - 구현 가정(#96): 그 단원의 학습 블록 중 하나라도 완료 기록이 없으면(잔여 0인데 기록 없음, 정상 경로에서는 없음) 키를
+ *   만들지 않음 — 완료 단원으로는 남지만(completedUnitIds) now 등으로 시각을 지어내지 않음.
  * - 구현 가정(#96): 완료 기록을 고치는 기능이 생기면 이 규칙을 다시 봐야 함 (지금 기록은 수정되지 않음).
  */
-export function unitCompletedAt(tasks: Task[], completions: { task_id: string; completed_at: string }[]): Record<string, string> {
+export function unitCompletedAt(
+  tasks: Task[],
+  completions: { task_id: string; completed_at: string }[],
+  supplementalTaskIds: ReadonlySet<string> = new Set(),
+): Record<string, string> {
   const byTask = new Map(completions.map((c) => [c.task_id, c.completed_at]));
   const out: Record<string, string> = {};
-  for (const t of tasks) {
-    if (t.activity !== "LEARN" || t.remaining_percent !== 0) continue;
-    const at = byTask.get(t.task_id);
-    if (at === undefined) continue;
-    for (const item of t.items) {
-      if (item.scope_ref.kind !== "UNIT") continue;
-      const id = item.scope_ref.id;
-      const prev = out[id];
-      if (prev === undefined || new Date(at).getTime() < new Date(prev).getTime()) out[id] = at;
-    }
+  for (const [unitId, basis] of learnBasisByUnit(tasks, supplementalTaskIds)) {
+    if (!basis.every((t) => t.remaining_percent === 0)) continue;
+    const times = basis.map((t) => byTask.get(t.task_id));
+    if (times.some((at) => at === undefined)) continue;
+    out[unitId] = (times as string[]).reduce((a, b) => (new Date(b).getTime() > new Date(a).getTime() ? b : a));
   }
   return out;
 }

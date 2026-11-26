@@ -118,16 +118,20 @@ export interface ReplanInput {
  * - completedUnitIds·unitCompletedAt(#96)은 실행 중 배정을 빼기 전의 전체 plan.tasks로 계산
  * - unitCompletedAt: 단원 → 실제 학습 완료 시각 (잔여율을 처음 0으로 만든 수행률 기록의 생성 시각).
  *   계획상 종료 시각(배정 end_at)·now와 구분 — 0%·70% 응답·타이머만 끝낸 학습에는 생기지 않음
+ * - 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료, 시각은 마지막 조각의 완료 시각. 추가 요청(F09)으로 만든 LEARN은
+ *   보강이라 판단에서 뺌 (listSupplementalTaskIds, plan-math의 learnBasisByUnit)
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, availability, locked, completions] = await Promise.all([
+  const [plan, meta, availability, locked, completions, supplementalIds] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
     r.listLockedBlocks(ownerId, nowIso),
     r.listTaskCompletions(ownerId),
+    r.listSupplementalTaskIds(ownerId),
   ]);
+  const supplemental = new Set(supplementalIds);
 
   const lockedTaskIds = new Set(locked.map((b) => b.task_id));
   const tasks = plan.tasks.filter((t) => !lockedTaskIds.has(t.task_id));
@@ -144,8 +148,8 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     courses: plan.courses,
     tasks,
     estimatedMinutes,
-    completedUnitIds: completedUnitIds(plan.tasks),
-    unitCompletedAt: unitCompletedAt(plan.tasks, completions),
+    completedUnitIds: completedUnitIds(plan.tasks, supplemental),
+    unitCompletedAt: unitCompletedAt(plan.tasks, completions, supplemental),
     windows: subtractIntervals(availability, locked),
   };
   return { input, plan, meta, availability };

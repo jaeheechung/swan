@@ -1121,6 +1121,16 @@ function buildRepository(db: Db, scope: Scope) {
       }
       return [...first.values()];
     },
+
+    /**
+     * 추가 블록 요청(F09)으로 만든 task_id (#96, 단원 학습 완료 판단에서 보강 학습을 가리는 데 씀). 소유자 범위, 조회만.
+     * 완료(COMPLETED)한 요청의 task_ids만 — 처리 중·실패한 요청은 블록을 저장하지 않았음.
+     * 구현 가정: 데모 초기화가 추가 요청 기록을 지우면(그때 블록도 함께 지워짐) 여기서도 빠짐.
+     */
+    async listSupplementalTaskIds(ownerId: string): Promise<string[]> {
+      const rows = await c.extraRequest.findMany({ where: { owner_id: ownerId, status: "COMPLETED" }, select: { task_ids: true } });
+      return rows.flatMap((r) => r.task_ids);
+    },
   };
 }
 

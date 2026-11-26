@@ -1196,6 +1196,28 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect(input.unitCompletedAt).toEqual({ [unitOf(a!)]: done.record.created_at });
       expectSubset(input);
     });
+
+    it("추가 요청(F09)으로 같은 단원의 학습을 더해도 단원 완료·원래 완료 시각이 그대로 (보강 학습)", async () => {
+      const [a] = await learnTasks();
+      const unit = unitOf(a!);
+      const done = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-sup1", task_id: a!.task_id, progress_percent: 100 }, at("08:00"));
+      const raw = createMockAgent({ newId: (p) => `${p}_sup` });
+      // 같은 단원의 새 시리즈 1회차 LEARN — 표시가 없으면 첫 학습 조각과 구분되지 않는 모양
+      const learnAgent = withValidation({
+        ...raw,
+        async buildExtraTasks(ctx, existing, text) {
+          const out = await raw.buildExtraTasks(ctx, existing, text);
+          const t = out.tasks[0]!;
+          return { ...out, tasks: [{ ...t, activity: "LEARN" as const, series_id: "series_sup", round_no: 1, required_unit_ids: [], items: [{ ...t.items[0]!, scope_ref: { kind: "UNIT" as const, id: unit } }] }] };
+        },
+      });
+      const r = await requestExtraBlocks(repo, learnAgent, OWNER, { request_id: "extra-unit-sup1", text: "바이노미얼 모델 다시 공부", course_id: null }, at("08:30"));
+      expect(r.added[0]!.task).toMatchObject({ activity: "LEARN", remaining_percent: 100 });
+
+      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
+      expect(input.completedUnitIds).toContain(unit);
+      expect(input.unitCompletedAt).toEqual({ [unit]: done.record.created_at });
+    });
   });
 
   describe("동시 요청 직렬화 (#84)", () => {
