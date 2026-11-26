@@ -1,20 +1,41 @@
 "use client";
-// S02 스케줄: 날짜별 돌 줄(블록 하나 = 돌 하나), 블록 → S04, 보류 후보. 디자인: docs/design/stone
-// TODO(프론트 파트): 오늘/전체 기간 보기, 지난 배정의 수행 여부 확인 흐름(§4.7 하루 정리 UX — 미기록과 미수행 구별)
-// TODO(프론트 파트): 상시 추가 블록 요청 창구(F09) 화면, 핵심 충돌 시 두 후보 비교·선택(F11) 화면
-// TODO(백엔드 파트): 추가 블록 요청 API·F11 선택 반영 API 없음 (에이전트의 buildExtraTasks mock은 있음)
+// S02 스케줄 — 디자인: docs/design/stone (04 오늘 목록 · 06 전체 기간 · 09 전날 미기록)
+// - 오늘: 점선 길 위에 블록마다 돌 하나. 지금 블록은 크게, 빈 시간은 "N시간 비어 있음"
+// - 전체 기간: 날마다 돌을 쌓은 기둥, 고른 날의 블록 목록, 추가 블록 요청(F09)
+// - 지난 배정의 기록이 없으면(UNRECORDED) 위에 하루 정리 패널 (§4.7, 미기록 ≠ 미수행, 자동 0% 없음)
+// TODO(프론트 파트): 핵심 충돌 시 두 후보 비교·선택(F11) 화면 — 시안 08
+import type { Course } from "@swan/contracts";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
-import { ACTIVITY_LABEL, courseColor, formatDate, formatPercent, formatTime, HOLD_REASON_LABEL, kstDateKey, TIER_LABEL } from "@/lib/client/format";
+import {
+  ACTIVITY_LABEL,
+  courseColor,
+  daysBetween,
+  formatDateLong,
+  formatDayKey,
+  formatMinutes,
+  formatPercent,
+  formatTime,
+  formatWeekday,
+  kstDateKey,
+  minutesBetween,
+  newRequestId,
+} from "@/lib/client/format";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../stone";
 
+type Block = ScheduleView["blocks"][number];
+
 /** 블록 길이로 돌 크기를 정함 (최대 60분) */
-const stoneSize = (start: string, end: string) => 24 + (Math.min(60, (new Date(end).getTime() - new Date(start).getTime()) / 60_000) / 60) * 10;
+const stoneSize = (b: Block) => 26 + (Math.min(60, minutesBetween(b.start, b.end)) / 60) * 10;
+const needsReview = (b: Block) => b.review_status === "UNRECORDED" && b.task.remaining_percent > 0;
+const titleOf = (b: Block) => b.task.instruction_text ?? b.task.scope_labels.join(", ");
 
 export default function ScheduleList() {
   const [view, setView] = useState<ScheduleView | null>(null);
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [tab, setTab] = useState<"today" | "period">("today");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -33,108 +54,306 @@ export default function ScheduleList() {
 
   useEffect(() => {
     void load("GET");
+    api<{ courses: Course[] }>("/api/courses")
+      .then((r) => setCourses(r.courses))
+      .catch(() => setCourses([]));
   }, [load]);
 
-  const days = new Map<string, ScheduleView["blocks"]>();
-  for (const b of view?.blocks ?? []) {
-    const key = kstDateKey(b.start);
-    days.set(key, [...(days.get(key) ?? []), b]);
-  }
-  const today = view ? kstDateKey(view.now) : null;
-  const nowMs = view ? new Date(view.now).getTime() : 0;
+  const pending = useMemo(() => (view?.blocks ?? []).filter(needsReview), [view]);
 
   return (
     <div className="page">
-      <header className="page-head">
-        <div>
-          <div className="eyebrow">스케줄</div>
-          <h1>공부할 돌</h1>
-          <p className="sub">수행률을 기록하거나 가용시간을 바꾸면 자동으로 다시 계산됩니다.</p>
-        </div>
-        <button className="primary" disabled={busy} onClick={() => load("POST")}>↻ 재계획</button>
-      </header>
+      <div className="tabs">
+        <button className={`tab${tab === "today" ? " on" : ""}`} onClick={() => setTab("today")}>오늘</button>
+        <button className={`tab${tab === "period" ? " on" : ""}`} onClick={() => setTab("period")}>전체 기간</button>
+        <span className="tabs-gap" />
+        <button className="ghost small" disabled={busy} onClick={() => load("POST")}>↻ 다시 맞추기</button>
+      </div>
       {error && <p className="notice error">{error}</p>}
       {!view && !error && <p className="muted">불러오는 중…</p>}
+
       {view && view.blocks.length === 0 && (
-        <div className="card empty">
-          <strong>배정된 블록이 없습니다</strong>
-          <p>계획을 아직 만들지 않았다면 <Link href="/plan/new">계획 만들기</Link>에서 시작하세요.</p>
-          <p className="small">시드 데이터를 막 넣었다면 블록은 있지만 아직 배치 전입니다. 재계획을 누르면 배치됩니다.</p>
-          <button className="primary" disabled={busy} onClick={() => load("POST")} style={{ marginTop: 8 }}>지금 재계획</button>
+        <div className="empty">
+          <strong>아직 놓인 돌이 없어요</strong>
+          <p>계획을 만들지 않았다면 <Link href="/plan/new">계획</Link>에서 시작하세요.</p>
+          <p className="small">예시 데이터를 막 넣었다면 블록은 있지만 아직 배치 전이에요.</p>
+          <button className="primary" disabled={busy} onClick={() => load("POST")} style={{ marginTop: 12 }}>지금 배치하기</button>
         </div>
       )}
 
-      {[...days.entries()].map(([day, blocks]) => (
-        <section key={day} className="day">
-          <div className="day-head">
-            <h2>{formatDate(blocks[0]!.start)}</h2>
-            {day === today && <span className="badge partial">오늘</span>}
-            <span className="muted small">블록 {blocks.length}개</span>
-          </div>
-          <div className="timeline">
-            {blocks.map((b) => {
-              const isNow = !b.is_past && new Date(b.start).getTime() <= nowMs;
-              return (
-                <div key={b.block_id} className={`slot${b.is_past ? " past" : ""}${isNow ? " now" : ""}`}>
-                  <div className="slot-time">
-                    {formatTime(b.start)}
-                    <span className="end">{formatTime(b.end)}</span>
-                  </div>
-                  <div className="slot-stone">
-                    <Stone
-                      seed={b.block_id}
-                      size={stoneSize(b.start, b.end) * (isNow ? 1.12 : 1)}
-                      fill={(100 - b.task.remaining_percent) / 100}
-                      color={courseColor(b.task.course_id)}
-                      focus={isNow}
-                      memo={!!b.task.resume_note}
-                    />
-                  </div>
-                  <Link href={`/run/${b.task_id}?block=${b.block_id}`} className="block">
-                    <div className="row">
-                      <span className="dot" style={{ background: courseColor(b.task.course_id) }} />
-                      <strong className="small">{b.task.course_name}</strong>
-                      <span className={`badge act-${b.task.activity}`}>{ACTIVITY_LABEL[b.task.activity]} {b.task.round_no}차</span>
-                      <span className="badge">{TIER_LABEL[b.task.tier]}</span>
-                      {isNow && <span className="badge partial">진행 시간</span>}
-                      {b.is_past && <span className="badge">지난 배정</span>}
-                    </div>
-                    <div className="title">{b.task.instruction_text ?? b.task.scope_labels.join(", ")}</div>
-                    <div className="meta">
-                      범위 {b.task.scope_labels.join(", ")} · 잔여 {formatPercent(b.task.remaining_percent)}
-                      {b.task.resume_note && <> · 메모: {b.task.resume_note}</>}
-                    </div>
-                  </Link>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      ))}
+      {view && pending.length > 0 && <ReviewPanel blocks={pending} onDone={setView} />}
 
-      {view && view.holds.length > 0 && (
-        <section className="card">
-          <div className="card-head">
-            <h2>보류 후보 <span className="muted small">F10</span></h2>
-            <span className="badge hold">{view.holds.length}개</span>
-          </div>
-          <p className="muted small">기한·가용시간 안에 배치하지 못한 블록입니다. 삭제되거나 완료된 것이 아니며, 여유가 생기면 다시 배치됩니다.</p>
-          <ul className="plain">
-            {view.holds.map((h) => (
-              <li key={h.task_id}>
-                <div className="row">
-                  <Stone seed={h.task_id} size={20} fill={0} color={courseColor(h.task.course_id)} hold />
-                  <span className="badge hold">{HOLD_REASON_LABEL[h.reason]}</span>
-                  <span>{h.task.course_name}</span>
-                  <span className={`badge act-${h.task.activity}`}>{ACTIVITY_LABEL[h.task.activity]} {h.task.round_no}차</span>
-                  <Link href={`/run/${h.task_id}`}>{h.task.instruction_text ?? h.task.scope_labels.join(", ")}</Link>
-                </div>
-                <div className="muted small">잔여 {formatPercent(h.task.remaining_percent)}{h.task.resume_note && <> · 메모: {h.task.resume_note}</>}</div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+      {view && view.blocks.length > 0 && tab === "today" && <TodayLine view={view} />}
+      {view && view.blocks.length > 0 && tab === "period" && <PeriodView view={view} courses={courses} onChange={setView} />}
     </div>
   );
 }
+
+/* ───────────── 오늘: 점선 길 위의 돌 (시안 04) ───────────── */
+function TodayLine({ view }: { view: ScheduleView }) {
+  const nowMs = new Date(view.now).getTime();
+  const todayKey = kstDateKey(view.now);
+  const byDay = new Map<string, Block[]>();
+  for (const b of view.blocks) byDay.set(kstDateKey(b.start), [...(byDay.get(kstDateKey(b.start)) ?? []), b]);
+  // 오늘 배정이 없으면 가장 가까운 다음 공부일을 보여줌
+  const dayKey = byDay.has(todayKey) ? todayKey : ([...byDay.keys()].sort().find((k) => k > todayKey) ?? [...byDay.keys()].sort().at(-1)!);
+  const list = byDay.get(dayKey) ?? [];
+  const focusIdx = (() => {
+    const running = list.findIndex((b) => new Date(b.start).getTime() <= nowMs && nowMs < new Date(b.end).getTime());
+    return running >= 0 ? running : list.findIndex((b) => new Date(b.start).getTime() > nowMs);
+  })();
+  const total = list.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
+
+  return (
+    <section className="line">
+      <div className="line-head">
+        <span className="label">
+          {dayKey === todayKey ? "오늘" : `다음 공부일 · ${formatDateLong(list[0]!.start)}`} · {list.length}개 · {formatMinutes(total)}
+        </span>
+      </div>
+      <ol className="line-list">
+        {list.map((b, i) => {
+          const isFocus = i === focusIdx;
+          const done = b.task.remaining_percent === 0;
+          const mins = minutesBetween(b.start, b.end);
+          const next = list[i + 1];
+          const gap = next ? minutesBetween(b.end, next.start) : 0;
+          return (
+            <li key={b.block_id} className={`line-item${isFocus ? " focus" : ""}${done ? " done" : ""}`}>
+              <span className="line-time num">{formatTime(b.start)}</span>
+              <span className="line-stone">
+                <Stone
+                  seed={b.block_id}
+                  size={stoneSize(b) * (isFocus ? 1.12 : 1)}
+                  fill={(100 - b.task.remaining_percent) / 100}
+                  color={courseColor(b.task.course_id)}
+                  focus={isFocus}
+                  memo={!!b.task.resume_note}
+                  unrecorded={needsReview(b)}
+                />
+              </span>
+              <div className="line-body">
+                <div className="row" style={{ gap: 18 }}>
+                  <Link href={`/run/${b.task_id}?block=${b.block_id}`} className="line-title">{titleOf(b)}</Link>
+                  {isFocus && <Link href={`/run/${b.task_id}?block=${b.block_id}`} className="btn sm">열기</Link>}
+                </div>
+                <div className="line-meta">
+                  <span>{b.task.course_name} · {ACTIVITY_LABEL[b.task.activity]} {b.task.round_no}차 · {mins}분</span>
+                  {done ? (
+                    <span>완료</span>
+                  ) : needsReview(b) ? (
+                    <span className="warn-text"><i className="storm-dot" />기록 필요</span>
+                  ) : b.task.remaining_percent < 100 ? (
+                    <span className="mini">
+                      <span className="mini-bar"><span style={{ width: `${100 - b.task.remaining_percent}%` }} /></span>
+                      잔여 {formatPercent(b.task.remaining_percent)}{isFocus && " · 진행 중"}
+                    </span>
+                  ) : null}
+                </div>
+                {b.task.resume_note && <div className="line-memo">{b.task.resume_note}</div>}
+                {gap >= 60 && <div className="line-gap">{formatMinutes(gap)} 비어 있음</div>}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      {view.holds.length > 0 && (
+        <p className="muted small" style={{ marginTop: 28 }}>
+          시간 안에 넣지 못해 옆에 놓아 둔 돌이 {view.holds.length}개 있어요. <Link href="/tasks">보류 보기 →</Link>
+        </p>
+      )}
+    </section>
+  );
+}
+
+/* ───────────── 전체 기간: 날마다 쌓은 돌 (시안 06) ───────────── */
+function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: Course[]; onChange: (v: ScheduleView) => void }) {
+  const todayKey = kstDateKey(view.now);
+  const nowMs = new Date(view.now).getTime();
+  const byDay = new Map<string, Block[]>();
+  for (const b of view.blocks) byDay.set(kstDateKey(b.start), [...(byDay.get(kstDateKey(b.start)) ?? []), b]);
+  // 시험일까지 보이도록 과목 시험일도 범위에 넣음
+  const keys = [...byDay.keys(), todayKey, ...courses.map((c) => c.exam_date).filter((d) => d >= todayKey)].sort();
+  const first = keys[0]!;
+  const last = keys.at(-1)!;
+  // 구현 가정: 화면에는 최대 21일까지만 기둥으로 보여줌
+  const span = Math.min(daysBetween(first, last), 20);
+  const days = Array.from({ length: span + 1 }, (_, i) => {
+    const d = new Date(Date.parse(`${first}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10);
+    return d;
+  });
+  const [selected, setSelected] = useState(() => days.find((d) => d > todayKey && byDay.has(d)) ?? todayKey);
+  const [text, setText] = useState("");
+  const [requestId, setRequestId] = useState(newRequestId);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const future = view.blocks.filter((b) => new Date(b.end).getTime() > nowMs);
+  const futureMin = future.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
+  const sel = byDay.get(selected) ?? [];
+
+  const requestExtra = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api<{ message: string | null; added: unknown[]; schedule: ScheduleView }>("/api/extra-requests", {
+        method: "POST",
+        body: { request_id: requestId, text },
+      });
+      onChange(r.schedule);
+      setMsg(r.message ?? `새 블록 ${r.added.length}개를 놓았어요`);
+      setText("");
+      setRequestId(newRequestId());
+    } catch (e) {
+      setMsg(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="period">
+      <div className="period-main">
+        <p className="muted small">쌓인 돌은 지나간 날이에요. 빗금이 없는 돌은 아직 비어 있는 계획이고, 공부한 만큼 빗금으로 채워져요.</p>
+        <div className="columns">
+          {days.map((d) => {
+            const blocks = byDay.get(d) ?? [];
+            const past = d < todayKey;
+            const exams = courses.filter((c) => c.exam_date === d);
+            return (
+              <button key={d} className={`col${d === selected ? " sel" : ""}${d === todayKey ? " today" : ""}`} onClick={() => setSelected(d)}>
+                {exams.map((c) => (
+                  <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험</span></span>
+                ))}
+                <span className={`col-stones${past ? " stacked" : ""}`}>
+                  {blocks.map((b) => (
+                    <Stone
+                      key={b.block_id}
+                      seed={b.block_id}
+                      size={20}
+                      fill={(100 - b.task.remaining_percent) / 100}
+                      color={courseColor(b.task.course_id)}
+                      unrecorded={needsReview(b)}
+                    />
+                  ))}
+                </span>
+                <span className="col-date num">{formatDayKey(d)}</span>
+                <span className="col-wd">{d === todayKey ? "오늘" : formatWeekday(`${d}T12:00:00+09:00`)}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="stats-row">
+          <div><span className="label">남은 블록</span><strong className="num">{future.length}</strong></div>
+          <div><span className="label">남은 시간</span><strong className="num">{formatMinutes(futureMin)}</strong></div>
+          <div><span className="label">보류</span><strong className="num">{view.holds.length}</strong></div>
+          {view.holds.length > 0 && <Link href="/tasks" className="small">보류 보기 →</Link>}
+        </div>
+      </div>
+
+      <aside className="period-side">
+        <span className="label">{formatDateLong(`${selected}T12:00:00+09:00`)}</span>
+        <h2 className="side-title">블록 {sel.length}개 · {formatMinutes(sel.reduce((s, b) => s + minutesBetween(b.start, b.end), 0))}</h2>
+        <ul className="side-list">
+          {sel.map((b) => (
+            <li key={b.block_id}>
+              <span className="num side-time">{formatTime(b.start)}</span>
+              <span className="dot" style={{ background: courseColor(b.task.course_id) }} />
+              <div>
+                <Link href={`/run/${b.task_id}?block=${b.block_id}`} className="side-name">{titleOf(b)}</Link>
+                <div className="label">
+                  {b.task.course_name} · {ACTIVITY_LABEL[b.task.activity]} {b.task.round_no}차
+                  {b.task.remaining_percent > 0 && b.task.remaining_percent < 100 && ` · 잔여 ${formatPercent(b.task.remaining_percent)}`}
+                </div>
+              </div>
+            </li>
+          ))}
+          {sel.length === 0 && <li className="muted small">이날은 놓인 돌이 없어요</li>}
+        </ul>
+        <div className="hair-line" />
+        <span className="label">추가 요청</span>
+        <div className="ask">
+          <input value={text} onChange={(e) => setText(e.target.value)} placeholder="예: 3장 인출을 한 번 더" />
+          <button className="primary sm" disabled={busy || !text.trim()} onClick={requestExtra}>요청</button>
+        </div>
+        {msg && <p className="small" style={{ marginTop: 8 }}>{msg}</p>}
+        <p className="label" style={{ marginTop: 10 }}>새 블록은 AI가 만들고, 시간은 스케줄러가 맞춰요</p>
+      </aside>
+    </section>
+  );
+}
+
+/* ───────────── 하루 정리: 기록하지 않은 돌 (시안 09) ───────────── */
+const PRESETS = [0, 25, 50, 75, 100];
+
+function ReviewPanel({ blocks, onDone }: { blocks: Block[]; onDone: (v: ScheduleView) => void }) {
+  const [answers, setAnswers] = useState<Record<string, { percent: number | null; note: string }>>({});
+  const [requestId, setRequestId] = useState(newRequestId);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const shown = blocks.slice(0, 5);
+  const ready = shown.filter((b) => answers[b.block_id]?.percent != null);
+
+  const set = (id: string, patch: Partial<{ percent: number | null; note: string }>) =>
+    setAnswers((a) => ({ ...a, [id]: { percent: a[id]?.percent ?? null, note: a[id]?.note ?? "", ...patch } }));
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api<{ schedule: ScheduleView }>("/api/review", {
+        method: "POST",
+        body: {
+          request_id: requestId,
+          items: ready.map((b) => ({ block_id: b.block_id, progress_percent: answers[b.block_id]!.percent!, note: answers[b.block_id]!.note.trim() || null })),
+        },
+      });
+      setAnswers({});
+      setRequestId(newRequestId());
+      onDone(r.schedule);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="review">
+      <span className="label">지난 배정 · 기록이 없어요</span>
+      <h1 className="review-title">기록하지 않은 돌이 {blocks.length === 1 ? "하나" : `${blocks.length}개`} 있어요</h1>
+      <p className="lead">기록이 없다고 안 한 걸로 치지 않아요. 얼마나 했는지 알려 주면 남은 계획에 맞춰 놓을게요.</p>
+      {error && <p className="notice error">{error}</p>}
+      {shown.map((b) => {
+        const a = answers[b.block_id];
+        return (
+          <div key={b.block_id} className="review-item">
+            <Stone seed={b.block_id} size={30} fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} unrecorded />
+            <div className="review-body">
+              <span className="label num">
+                {formatDayKey(kstDateKey(b.start))} {formatTime(b.start)} – {formatTime(b.end)} · {b.task.course_name} · {ACTIVITY_LABEL[b.task.activity]} {b.task.round_no}차
+              </span>
+              <div className="review-name">{titleOf(b)}</div>
+              <span className="label">지금 잔여 {formatPercent(b.task.remaining_percent)} · 얼마나 했나요?</span>
+              <div className="pills">
+                {PRESETS.map((p) => (
+                  <button key={p} className={`pill${a?.percent === p ? " on" : ""}`} onClick={() => set(b.block_id, { percent: p })}>
+                    {p === 0 ? "못 했어요 0%" : p === 100 ? "다 했어요 100%" : `${p}%`}
+                  </button>
+                ))}
+              </div>
+              {a?.percent != null && a.percent < 100 && (
+                <input className="underline-input" value={a.note} onChange={(e) => set(b.block_id, { note: e.target.value })} placeholder="메모 · 다음에 이어서 (선택)" />
+              )}
+            </div>
+          </div>
+        );
+      })}
+      <div className="row" style={{ marginTop: 18, gap: 12 }}>
+        <button className="primary" disabled={busy || ready.length === 0} onClick={submit}>기록하고 다시 맞추기</button>
+        <span className="label">답한 돌만 기록해요. 나머지는 잔여 그대로 남아요.{blocks.length > shown.length && ` (${blocks.length - shown.length}개 더 있음)`}</span>
+      </div>
+    </section>
+  );
+}
+

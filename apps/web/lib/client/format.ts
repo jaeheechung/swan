@@ -61,3 +61,40 @@ export function formatDurationWords(seconds: number): string {
   if (m > 0) return s > 0 ? `${m}분 ${s}초` : `${m}분`;
   return `${s}초`;
 }
+
+const longDateFmt = new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, month: "long", day: "numeric", weekday: "long" });
+const shortDayFmt = new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, weekday: "short" });
+
+/** "11월 24일 화요일" */
+export const formatDateLong = (d: string | Date) => longDateFmt.format(new Date(d));
+/** "화" */
+export const formatWeekday = (d: string | Date) => shortDayFmt.format(new Date(d)).replace("요일", "");
+/** "11.24" (KST 날짜 키에서) */
+export const formatDayKey = (key: string) => `${Number(key.slice(5, 7))}.${Number(key.slice(8, 10))}`;
+
+/** KST 날짜 키(YYYY-MM-DD) 사이의 날 수 (b − a) */
+export const daysBetween = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+
+/** 시험 D-day 표시: "D-9", "D-day", 지났으면 "시험 끝" */
+export function formatDday(todayKey: string, examDate: string): string {
+  const n = daysBetween(todayKey, examDate);
+  return n > 0 ? `D-${n}` : n === 0 ? "D-day" : "시험 끝";
+}
+
+/** 두 ISO 시각 사이의 분 */
+export const minutesBetween = (start: string, end: string) => Math.round((new Date(end).getTime() - new Date(start).getTime()) / 60_000);
+
+/** "1시간 20분" / "50분" */
+export function formatMinutes(min: number): string {
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return [h ? `${h}시간` : "", m ? `${m}분` : ""].filter(Boolean).join(" ") || "0분";
+}
+
+/** 요청 ID. crypto.randomUUID는 https·localhost에서만 있으므로 LAN(http) 테스트용 대체값을 둠 */
+export function newRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return `req-${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}

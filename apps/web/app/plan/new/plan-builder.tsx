@@ -1,16 +1,34 @@
 "use client";
-// S01 계획 만들기. 디자인: docs/design/stone. TODO(프론트 파트): 단계 구성·입력 보완 UX(과목·시간 화면 시안 01)는 프론트 파트가 확정
+// S01 계획 만들기 — 디자인: docs/design/stone (01 과목·시간 입력 · 02 학습 범위 · 03 계획 확인)
+// 1 과목·시간: 과목(돌 색 = 과목, 크기 = 중요도) + 한 주 시간표(월~일 × 0~24시)
+// 2 학습 범위: 외부 AI 프롬프트 복사 → 결과 붙여넣기 → 서비스 AI 해석(F02·F03)
+// 3 계획 확인: 계획 생성(F04) 후 날마다 놓인 돌
 import type { ExternalOutputKind } from "@swan/agent";
 import type { Chapter, Course, PriorityLevel, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
-import { useRouter } from "next/navigation";
-import { type FormEvent, useEffect, useState } from "react";
+import Link from "next/link";
+import { type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
-import { courseColor, formatTime, kstDateKey, kstDatePlus, kstToIso, PRIORITY_LABEL } from "@/lib/client/format";
+import {
+  courseColor,
+  daysBetween,
+  formatDayKey,
+  formatDday,
+  formatMinutes,
+  formatTime,
+  formatWeekday,
+  kstDateKey,
+  kstDatePlus,
+  kstToIso,
+  minutesBetween,
+  PRIORITY_LABEL,
+} from "@/lib/client/format";
+import type { ScheduleView } from "@/lib/server/views";
+import { Stone } from "../../stone";
 
 const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
-  { kind: "SYLLABUS", title: "실라버스", hint: "실제 실라버스 파일을 외부 AI에 주고 정리받은 텍스트" },
-  { kind: "PSEUDO_SYLLABUS", title: "짭라버스 (가상 실라버스)", hint: "실라버스가 없을 때, 교안·학습 자료로 외부 AI가 만든 가상 실라버스" },
-  { kind: "RECALL_PROBLEM_LIST", title: "인출연습용 문제 리스트", hint: "가지고 있는 연습문제 자료에서 외부 AI가 추출한 문제 목록 (실라버스를 먼저 제출하세요)" },
+  { kind: "SYLLABUS", title: "실라버스", hint: "실라버스 파일과 함께 다른 AI에 넣어 주세요" },
+  { kind: "PSEUDO_SYLLABUS", title: "짭라버스", hint: "실라버스가 없으면 교안·학습 자료와 함께 넣어 주세요" },
+  { kind: "RECALL_PROBLEM_LIST", title: "문제 리스트", hint: "연습문제 자료와 함께 넣어 주세요 (실라버스를 먼저 내세요)" },
 ];
 
 type SourceResult = {
@@ -22,17 +40,69 @@ type SourceResult = {
   warnings: string[];
 };
 
-interface WindowRow {
-  date: string;
-  start: string;
-  end: string;
+const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
+const PRIORITY_SIZE: Record<PriorityLevel, number> = { HIGH: 38, NORMAL: 31, LOW: 25 };
+type Week = boolean[][]; // [요일 0=월][시 0~23]
+
+const emptyWeek = (): Week => DAYS.map(() => Array.from({ length: 24 }, () => false));
+// 구현 가정: 시간표가 비어 있으면 매일 19~22시를 기본값으로 보여줌
+const defaultWeek = (): Week => DAYS.map(() => Array.from({ length: 24 }, (_, h) => h >= 19 && h < 22));
+/** KST 날짜 키 → 월=0 … 일=6 */
+const weekdayOf = (key: string) => (new Date(`${key}T00:00:00Z`).getUTCDay() + 6) % 7;
+const nextKey = (key: string) => new Date(Date.parse(`${key}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+const hh = (h: number) => `${String(h).padStart(2, "0")}:00`;
+
+/** 하루 24칸 → 연속 구간 [시작, 끝) */
+function runsOf(day: boolean[]): [number, number][] {
+  const out: [number, number][] = [];
+  for (let h = 0; h < 24; h++) {
+    if (!day[h]) continue;
+    const s = h;
+    while (h < 24 && day[h]) h++;
+    out.push([s, h]);
+  }
+  return out;
 }
 
-// 구현 가정: 가용시간 기본값은 오늘부터 7일, 매일 19:00~22:00 (KST)
-const defaultWindows = (): WindowRow[] => Array.from({ length: 7 }, (_, i) => ({ date: kstDatePlus(i), start: "19:00", end: "22:00" }));
+/** 저장된 가용시간 구간 → 요일별 시간표 (앞으로의 구간만 봄) */
+function weekFromWindows(windows: { start: string; end: string }[]): Week | null {
+  const week = emptyWeek();
+  let any = false;
+  for (const w of windows) {
+    if (new Date(w.end).getTime() <= Date.now()) continue;
+    const key = kstDateKey(w.start);
+    const d = weekdayOf(key);
+    const sh = Number(formatTime(w.start).slice(0, 2));
+    const endKey = kstDateKey(w.end);
+    const eh = endKey > key ? 24 : Math.ceil(Number(formatTime(w.end).slice(0, 2)) + Number(formatTime(w.end).slice(3, 5)) / 60);
+    for (let h = sh; h < eh; h++) week[d]![h] = true;
+    any = true;
+  }
+  return any ? week : null;
+}
+
+/**
+ * 한 주 시간표 → 실제 날짜 구간 (오늘부터 마지막 시험 전날까지)
+ * 구현 가정: 시간표는 매주 반복, 마지막 시험일 당일은 넣지 않음, 과목이 없으면 2주
+ */
+function windowsFromWeek(week: Week, lastExam: string | null): { start: string; end: string }[] {
+  const todayKey = kstDateKey(new Date().toISOString());
+  const until = lastExam ?? kstDatePlus(14);
+  const n = Math.max(0, daysBetween(todayKey, until));
+  const out: { start: string; end: string }[] = [];
+  let key = todayKey;
+  for (let i = 0; i < n; i++, key = nextKey(key)) {
+    for (const [a, b] of runsOf(week[weekdayOf(key)]!)) {
+      const end = b === 24 ? kstToIso(nextKey(key), "00:00") : kstToIso(key, hh(b));
+      if (new Date(end).getTime() <= Date.now()) continue;
+      out.push({ start: kstToIso(key, hh(a)), end });
+    }
+  }
+  return out.slice(0, 500);
+}
 
 export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutputKind, string> }) {
-  const router = useRouter();
+  const [step, setStep] = useState<1 | 2 | 3>(1);
   const [courses, setCourses] = useState<Course[]>([]);
   const [selected, setSelected] = useState<string>("");
   const [form, setForm] = useState<{ name: string; exam_date: string; priority_level: PriorityLevel }>({
@@ -40,9 +110,11 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
     exam_date: kstDatePlus(14),
     priority_level: "NORMAL",
   });
+  const [kind, setKind] = useState<ExternalOutputKind>("SYLLABUS");
   const [texts, setTexts] = useState<Partial<Record<ExternalOutputKind, string>>>({});
   const [results, setResults] = useState<Record<string, SourceResult[]>>({});
-  const [windows, setWindows] = useState<WindowRow[]>([]);
+  const [week, setWeek] = useState<Week>(defaultWeek);
+  const [schedule, setSchedule] = useState<ScheduleView | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ type: "ok" | "error"; text: string } | null>(null);
 
@@ -55,16 +127,18 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
     api<{ windows: { start: string; end: string }[] }>("/api/availability")
       .then((r) => {
-        // 이미 지난 구간만 남아 있으면 기본값을 보여줌 (지난 시간은 어차피 배치에 쓰지 않음)
-        const upcoming = r.windows.filter((w) => new Date(w.end).getTime() > Date.now());
-        setWindows(
-          upcoming.length > 0
-            ? upcoming.map((w) => ({ date: kstDateKey(w.start), start: formatTime(w.start), end: formatTime(w.end) }))
-            : defaultWindows(),
-        );
+        const w = weekFromWindows(r.windows);
+        if (w) setWeek(w);
       })
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
   }, []);
+
+  useEffect(() => {
+    if (step !== 3) return;
+    api<{ schedule: ScheduleView }>("/api/schedule")
+      .then((r) => setSchedule(r.schedule))
+      .catch((e) => setMessage({ type: "error", text: errorText(e) }));
+  }, [step]);
 
   async function run(fn: () => Promise<string | void>) {
     setBusy(true);
@@ -79,36 +153,43 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
     }
   }
 
-  const addCourse = (e: FormEvent) => {
-    e.preventDefault();
-    void run(async () => {
+  const lastExam = courses.length ? courses.map((c) => c.exam_date).sort().at(-1)! : null;
+  const windows = useMemo(() => windowsFromWeek(week, lastExam), [week, lastExam]);
+
+  const addCourse = () =>
+    run(async () => {
       const { course } = await api<{ course: Course }>("/api/courses", { method: "POST", body: form });
       setCourses((cs) => [...cs, course]);
       setSelected(course.course_id);
       setForm((f) => ({ ...f, name: "" }));
-      return `과목 "${course.name}"을 등록했습니다`;
+      return `과목 "${course.name}"을 등록했어요`;
     });
-  };
 
-  const submitSource = (kind: ExternalOutputKind) =>
+  const setPriority = (c: Course, priority_level: PriorityLevel) =>
+    run(async () => {
+      const r = await api<{ course: Course }>(`/api/courses/${c.course_id}`, { method: "PATCH", body: { priority_level } });
+      setCourses((cs) => cs.map((x) => (x.course_id === c.course_id ? r.course : x)));
+    });
+
+  const saveWeekAndNext = () =>
+    run(async () => {
+      await api("/api/availability", { method: "PUT", body: { windows } });
+      setStep(2);
+    });
+
+  const submitSource = () =>
     run(async () => {
       const r = await api<SourceResult>(`/api/courses/${selected}/sources`, { method: "POST", body: { kind, text: texts[kind] ?? "" } });
-      setResults((all) => ({ ...all, [selected]: [...(all[selected] ?? []), r] }));
+      setResults((all) => ({ ...all, [selected]: [...(all[selected] ?? []).filter((x) => x.kind !== r.kind), r] }));
       setTexts((t) => ({ ...t, [kind]: "" }));
-      return "텍스트를 해석해 학습범위에 연결했습니다";
-    });
-
-  const saveWindows = () =>
-    run(async () => {
-      const body = { windows: windows.map((w) => ({ start: kstToIso(w.date, w.start), end: kstToIso(w.date, w.end) })) };
-      const r = await api<{ schedule: { blocks: unknown[] } }>("/api/availability", { method: "PUT", body });
-      return `가용시간 ${windows.length}개 구간을 저장했습니다 (현재 배정 ${r.schedule.blocks.length}개)`;
+      return "읽어서 학습 범위에 연결했어요";
     });
 
   const createPlan = () =>
     run(async () => {
       await api("/api/plan", { method: "POST", body: {} });
-      router.push("/schedule");
+      const r = await api<{ schedule: ScheduleView }>("/api/schedule");
+      setSchedule(r.schedule);
     });
 
   const resetDemo = () => {
@@ -118,150 +199,273 @@ export default function PlanBuilder({ prompts }: { prompts: Record<ExternalOutpu
       setCourses([]);
       setSelected("");
       setResults({});
-      setWindows(defaultWindows());
-      return "데모 데이터를 초기화했습니다";
+      setWeek(defaultWeek());
+      setSchedule(null);
+      setStep(1);
+      return "데모 데이터를 초기화했어요";
     });
   };
 
-  const course = courses.find((c) => c.course_id === selected);
-  const hasScope = (results[selected] ?? []).some((r) => (r.units?.length ?? 0) > 0);
-
   return (
     <div className="page">
-      <header className="page-head">
-        <div>
-          <div className="eyebrow">계획 만들기</div>
-          <h1>어떤 시험을 준비하나요?</h1>
-          <p className="sub">과목을 등록하고, 외부 AI 결과를 붙여넣고, 공부할 시간을 정하면 블록을 만들어 배치합니다.</p>
-        </div>
-        <button className="ghost danger" disabled={busy} onClick={resetDemo}>데모 초기화</button>
-      </header>
+      <div className="steps">
+        {(["과목 · 시간", "학습 범위", "계획 확인"] as const).map((s, i) => {
+          const n = (i + 1) as 1 | 2 | 3;
+          return (
+            <button key={s} className={`step-tab${n === step ? " on" : ""}`} onClick={() => setStep(n)} disabled={n > 1 && courses.length === 0}>
+              <Stone seed={`step-${n}`} size={14} fill={n < step ? 1 : 0} focus={n === step} />
+              {n}  {s}
+            </button>
+          );
+        })}
+        <span className="tabs-gap" />
+        <button className="ghost small" disabled={busy} onClick={resetDemo}>데모 초기화</button>
+      </div>
       {message && <p className={`notice ${message.type === "ok" ? "ok" : "error"}`}>{message.text}</p>}
 
-      <section className={`card step${courses.length > 0 ? " is-done" : ""}`}>
-        <div className="step-num">1</div>
-        <div className="step-body">
-          <h2>과목 입력 <span className="muted small">F01</span></h2>
-          <form onSubmit={addCourse} className="row">
-            <input required placeholder="과목명 (예: 금융공학)" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} style={{ flex: "1 1 180px" }} />
-            <label className="inline">
-              시험일 <input required type="date" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} />
-            </label>
-            <label className="inline">
-              중요도
-              <select value={form.priority_level} onChange={(e) => setForm({ ...form, priority_level: e.target.value as PriorityLevel })}>
-                {(["HIGH", "NORMAL", "LOW"] as const).map((p) => (
-                  <option key={p} value={p}>{PRIORITY_LABEL[p]}</option>
-                ))}
-              </select>
-            </label>
-            <button type="submit" disabled={busy}>과목 추가</button>
-          </form>
-          {courses.length > 0 && (
-            <div style={{ marginTop: 12 }}>
+      {step === 1 && (
+        <div className="two-col">
+          <section>
+            <span className="label">과목</span>
+            <h1 className="hero-title">어떤 시험을 준비하나요?</h1>
+            <ul className="course-list">
               {courses.map((c) => (
-                <label key={c.course_id} className={`course-pick${c.course_id === selected ? " selected" : ""}`}>
-                  <input type="radio" name="course" checked={c.course_id === selected} onChange={() => setSelected(c.course_id)} />
+                <li key={c.course_id}>
+                  <Stone seed={c.course_id} size={PRIORITY_SIZE[c.priority_level]} fill={1} color={courseColor(c.course_id)} />
+                  <div className="course-info">
+                    <strong>{c.name}</strong>
+                    <span className="label">{c.exam_date.slice(5).replace("-", "월 ")}일 시험 · {formatDday(kstDatePlus(0), c.exam_date)}</span>
+                  </div>
+                  <div className="prio">
+                    {(["HIGH", "NORMAL", "LOW"] as const).map((p) => (
+                      <button key={p} className={`prio-btn${c.priority_level === p ? " on" : ""}`} disabled={busy} onClick={() => c.priority_level !== p && setPriority(c, p)}>
+                        {PRIORITY_LABEL[p]}
+                      </button>
+                    ))}
+                  </div>
+                </li>
+              ))}
+              <li className="add-row">
+                <span className="add-circle">+</span>
+                <form
+                  className="add-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void addCourse();
+                  }}
+                >
+                  <input required placeholder="과목 추가 (예: 금융공학)" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+                  <input required type="date" aria-label="시험일" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} />
+                  <select aria-label="중요도" value={form.priority_level} onChange={(e) => setForm({ ...form, priority_level: e.target.value as PriorityLevel })}>
+                    {(["HIGH", "NORMAL", "LOW"] as const).map((p) => <option key={p} value={p}>{PRIORITY_LABEL[p]}</option>)}
+                  </select>
+                  <button type="submit" className="sm" disabled={busy || !form.name.trim()}>추가</button>
+                </form>
+              </li>
+            </ul>
+            <p className="label" style={{ marginTop: 20 }}>과목은 돌의 색, 중요도는 돌의 크기로 보여요. 과목명 · 시험일 · 중요도만 직접 적어요.</p>
+          </section>
+
+          <section>
+            <span className="label">공부할 수 있는 시간</span>
+            <div className="row spread" style={{ alignItems: "baseline" }}>
+              <h2 className="sub-title">한 주 시간표</h2>
+              <span className="label num">월요일 0시 – 일요일 24시</span>
+            </div>
+            <WeekGrid week={week} onChange={setWeek} />
+            <div className="row spread" style={{ marginTop: 14 }}>
+              <span className="label">칸을 누르거나 끌어서 칠하세요. 이 한 주가 시험일까지 반복돼요.</span>
+              <span className="legend-item"><i className="legend-bar" />공부</span>
+            </div>
+            <div className="hair-line" />
+            <div className="stats-row">
+              <div><span className="label">한 주</span><strong className="num">{week.flat().filter(Boolean).length}시간</strong></div>
+              <div>
+                <span className="label">{lastExam ? `${formatDayKey(lastExam)} 시험까지` : "앞으로 2주"}</span>
+                <strong className="num">{formatMinutes(windows.reduce((s, w) => s + minutesBetween(w.start, w.end), 0))}</strong>
+              </div>
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", marginTop: 16 }}>
+              <button className="primary" disabled={busy || courses.length === 0} onClick={saveWeekAndNext}>다음 · 학습 범위</button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {step === 2 && (
+        <div className="two-col">
+          <section>
+            <span className="label">외부 AI에게 맡기기</span>
+            <div className="course-tabs">
+              {courses.map((c) => (
+                <button key={c.course_id} className={`course-tab${c.course_id === selected ? " on" : ""}`} onClick={() => setSelected(c.course_id)}>
                   <span className="dot" style={{ background: courseColor(c.course_id) }} />
-                  <strong>{c.name}</strong>
-                  <span className="muted small" style={{ marginLeft: "auto" }}>시험 {c.exam_date} · 중요도 {PRIORITY_LABEL[c.priority_level]}</span>
-                </label>
+                  {c.name}
+                </button>
               ))}
             </div>
-          )}
-        </div>
-      </section>
+            <div className="kind-tabs">
+              {KINDS.map((k) => (
+                <button key={k.kind} className={`kind-tab${k.kind === kind ? " on" : ""}`} onClick={() => setKind(k.kind)}>{k.title}</button>
+              ))}
+              <span className="label" style={{ marginLeft: "auto" }}>실라버스가 없으면 짭라버스</span>
+            </div>
+            <p className="step-line">① 이 프롬프트를 복사해, {KINDS.find((k) => k.kind === kind)!.hint}</p>
+            <div className="prompt-box">
+              <pre>{prompts[kind]}</pre>
+              <button className="sm copy" onClick={() => void navigator.clipboard?.writeText(prompts[kind]).then(() => setMessage({ type: "ok", text: "프롬프트를 복사했어요" }))}>복사</button>
+            </div>
+            <p className="step-line">② 받은 결과를 그대로 붙여 넣어 주세요</p>
+            <textarea className="paste-box" value={texts[kind] ?? ""} onChange={(e) => setTexts({ ...texts, [kind]: e.target.value })} placeholder="외부 AI 결과 텍스트" />
+            <div className="row" style={{ marginTop: 12, gap: 14 }}>
+              <button className="primary" disabled={busy || !selected || !(texts[kind] ?? "").trim()} onClick={submitSource}>해석하기</button>
+              <span className="label">서비스 AI가 읽고, 저장 전에 형식을 확인해요</span>
+            </div>
+          </section>
 
-      <section className={`card step${hasScope ? " is-done" : ""}`}>
-        <div className="step-num">2</div>
-        <div className="step-body">
-          <h2>
-            외부 AI 아웃풋 붙여넣기 <span className="muted small">F02·F03</span>
-            {course && <span className="badge" style={{ marginLeft: 8 }}>{course.name}</span>}
-          </h2>
-          {!course ? (
-            <p className="muted">먼저 과목을 추가하거나 선택하세요.</p>
-          ) : (
-            <>
-              <p className="muted small">
-                아래 프롬프트를 평소 쓰는 AI에 원자료와 함께 넣고, 받은 결과 텍스트를 붙여넣으세요. 실라버스와 짭라버스는 둘 중 하나만 내면 됩니다.
-              </p>
-              {KINDS.map(({ kind, title, hint }) => (
-                <div key={kind} className="source-box">
-                  <h3>{title}</h3>
-                  <p className="muted small">{hint}</p>
-                  <details>
-                    <summary>외부 AI용 프롬프트 보기</summary>
-                    <pre className="prompt">{prompts[kind]}</pre>
-                  </details>
-                  <textarea value={texts[kind] ?? ""} onChange={(e) => setTexts({ ...texts, [kind]: e.target.value })} placeholder="외부 AI 결과 텍스트를 붙여넣으세요" />
-                  <div className="row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
-                    <button disabled={busy || !(texts[kind] ?? "").trim()} onClick={() => submitSource(kind)}>제출</button>
+          <section>
+            <span className="label">해석 결과</span>
+            {(results[selected] ?? []).length === 0 && <p className="muted" style={{ marginTop: 14 }}>아직 해석한 결과가 없어요. 왼쪽에서 결과를 붙여 넣고 해석하세요.</p>}
+            {(results[selected] ?? []).map((r) => (
+              <div key={r.kind} className="result">
+                {r.chapters?.map((ch, i) => (
+                  <div key={ch.chapter_id} className="chapter">
+                    <div className="row spread">
+                      <span><span className="muted num" style={{ marginRight: 12 }}>{i + 1}</span><strong>{ch.name}</strong></span>
+                    </div>
+                    <div className="units">
+                      {r.units?.filter((u) => u.chapter_id === ch.chapter_id).map((u) => (
+                        <span key={u.unit_id} className="unit"><Stone seed={u.unit_id} size={11} fill={0} color={courseColor(selected)} />{u.name}</span>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              ))}
-              {(results[selected] ?? []).map((r, i) => (
-                <div key={i} className="card flat">
-                  <strong>{KINDS.find((k) => k.kind === r.kind)?.title} 해석 결과</strong>
-                  {r.chapters?.map((ch) => (
-                    <div key={ch.chapter_id} className="small">
-                      <strong>{ch.name}</strong> — {r.units?.filter((u) => u.chapter_id === ch.chapter_id).map((u) => u.name).join(", ")}
-                    </div>
-                  ))}
-                  {r.problemSets?.map((ps) => (
-                    <div key={ps.problem_set_id} className="small">
-                      <strong>{ps.label}</strong> ({ps.question_range_raw}) — {r.questions?.filter((q) => q.problem_set_id === ps.problem_set_id).map((q) => `${q.label}번`).join(", ")}
-                    </div>
-                  ))}
-                  {r.warnings.map((w) => (
-                    <div key={w} className="small warn">⚠ {w}</div>
-                  ))}
-                </div>
-              ))}
-            </>
-          )}
-        </div>
-      </section>
-
-      <section className="card step">
-        <div className="step-num">3</div>
-        <div className="step-body">
-          <h2>가용시간 <span className="muted small">한국 시간</span></h2>
-          {/* 구현 가정: Google Calendar 연동 대신 날짜별 시간 구간을 직접 입력. TODO(백엔드 파트): 캘린더 연동 */}
-          <p className="muted small">공부할 수 있는 시간 구간을 날짜별로 입력하세요. 이미 지난 시간은 배치에 쓰지 않습니다.</p>
-          <div>
-            {windows.map((w, i) => (
-              <div key={i} className="window-row">
-                <input type="date" aria-label="날짜" value={w.date} onChange={(e) => setWindows(windows.map((x, j) => (j === i ? { ...x, date: e.target.value } : x)))} />
-                <input type="time" aria-label="시작" value={w.start} onChange={(e) => setWindows(windows.map((x, j) => (j === i ? { ...x, start: e.target.value } : x)))} />
-                <span className="muted tilde">~</span>
-                <input type="time" aria-label="종료" value={w.end} onChange={(e) => setWindows(windows.map((x, j) => (j === i ? { ...x, end: e.target.value } : x)))} />
-                <button className="ghost" aria-label="구간 삭제" onClick={() => setWindows(windows.filter((_, j) => j !== i))}>삭제</button>
+                ))}
+                {r.problemSets?.map((ps) => (
+                  <div key={ps.problem_set_id} className="chapter">
+                    <strong>{ps.label}</strong> <span className="muted small">{ps.question_range_raw}</span>
+                    <div className="units">{r.questions?.filter((q) => q.problem_set_id === ps.problem_set_id).map((q) => <span key={q.question_id} className="unit">{q.label}번</span>)}</div>
+                  </div>
+                ))}
+                {r.warnings.map((w) => <p key={w} className="warn-text small"><i className="storm-dot" />{w}</p>)}
               </div>
             ))}
-          </div>
-          <div className="row" style={{ marginTop: 10 }}>
-            <button
-              onClick={() => {
-                const last = windows[windows.length - 1];
-                setWindows([...windows, { date: last?.date ?? kstDatePlus(0), start: "19:00", end: "22:00" }]);
-              }}
-            >
-              + 구간 추가
-            </button>
-            <button disabled={busy} onClick={saveWindows}>가용시간 저장</button>
-          </div>
+            <div className="row" style={{ justifyContent: "flex-end", marginTop: 20 }}>
+              <button className="primary" onClick={() => setStep(3)}>다음 · 계획 확인</button>
+            </div>
+          </section>
         </div>
-      </section>
+      )}
 
-      <section className="card step">
-        <div className="step-num">4</div>
-        <div className="step-body">
-          <h2>계획 생성 <span className="muted small">F04</span></h2>
-          <p className="muted small">학습범위가 있고 아직 계획이 없는 과목 전체로 블록을 만들고 가용시간에 배치합니다. (지금은 가짜 AI의 고정 예시)</p>
-          <button className="primary lg" disabled={busy || courses.length === 0} onClick={createPlan}>계획 생성하고 스케줄 보기 →</button>
-        </div>
-      </section>
+      {step === 3 && <PlanResult schedule={schedule} courses={courses} busy={busy} onCreate={createPlan} />}
     </div>
+  );
+}
+
+/* 한 주 시간표 (시안 01): 열 = 요일, 세로 = 0~24시. 칸을 누르거나 끌어서 칠함 */
+function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void }) {
+  const [paint, setPaint] = useState<boolean | null>(null);
+  useEffect(() => {
+    const stop = () => setPaint(null);
+    window.addEventListener("pointerup", stop);
+    return () => window.removeEventListener("pointerup", stop);
+  }, []);
+  const setCell = (d: number, h: number, v: boolean) => {
+    if (week[d]![h] === v) return;
+    onChange(week.map((day, i) => (i === d ? day.map((x, j) => (j === h ? v : x)) : day)));
+  };
+  const down = (d: number, h: number) => (e: PointerEvent) => {
+    e.preventDefault();
+    (e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
+    const v = !week[d]![h];
+    setPaint(v);
+    setCell(d, h, v);
+  };
+  return (
+    <div className="week">
+      <div className="week-hours">
+        {[0, 3, 6, 9, 12, 15, 18, 21, 24].map((h) => <span key={h} className="num" style={{ top: `${(h / 24) * 100}%` }}>{h}</span>)}
+      </div>
+      {DAYS.map((name, d) => (
+        <div key={name} className="week-col">
+          <span className={`week-day${d > 4 ? " weekend" : ""}`}>{name}</span>
+          <div className="week-track">
+            {[3, 6, 9, 12, 15, 18, 21].map((h) => <i key={h} className={`week-guide${h % 6 === 0 ? " major" : ""}`} style={{ top: `${(h / 24) * 100}%` }} />)}
+            {runsOf(week[d]!).map(([a, b]) => (
+              <span key={a} className="week-run" style={{ top: `calc(${(a / 24) * 100}% + 2px)`, height: `calc(${((b - a) / 24) * 100}% - 4px)` }} />
+            ))}
+            {week[d]!.map((_, h) => (
+              <button
+                key={h}
+                className="week-cell"
+                aria-label={`${name}요일 ${h}시`}
+                aria-pressed={week[d]![h]}
+                onPointerDown={down(d, h)}
+                onPointerEnter={() => paint !== null && setCell(d, h, paint)}
+              />
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* 계획 확인 (시안 03): 날마다 놓인 돌 */
+function PlanResult({ schedule, courses, busy, onCreate }: { schedule: ScheduleView | null; courses: Course[]; busy: boolean; onCreate: () => void }) {
+  if (!schedule) return <p className="muted">불러오는 중…</p>;
+  if (schedule.blocks.length === 0)
+    return (
+      <div className="empty">
+        <strong>돌을 만들 준비가 됐어요</strong>
+        <p>학습 범위가 있고 아직 계획이 없는 과목으로 블록을 만들고, 한 주 시간표의 빈 시간에 놓아요.</p>
+        <p className="small">지금은 가짜 AI의 고정 예시로 만들어요.</p>
+        <button className="primary lg" disabled={busy || courses.length === 0} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
+      </div>
+    );
+  const byDay = new Map<string, ScheduleView["blocks"]>();
+  for (const b of schedule.blocks) byDay.set(kstDateKey(b.start), [...(byDay.get(kstDateKey(b.start)) ?? []), b]);
+  // 시험일까지 보이도록 과목 시험일도 범위에 넣음
+  const keys = [...byDay.keys(), ...courses.map((c) => c.exam_date)].sort();
+  const span = Math.min(daysBetween(keys[0]!, keys.at(-1)!), 20);
+  const days = Array.from({ length: span + 1 }, (_, i) => new Date(Date.parse(`${keys[0]}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10));
+  const tasks = new Map(schedule.blocks.map((b) => [b.task_id, b.task]));
+  const count = (a: string) => [...tasks.values()].filter((t) => t.activity === a).length;
+  const minutes = schedule.blocks.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
+  return (
+    <section>
+      <div className="row spread" style={{ alignItems: "flex-start" }}>
+        <div>
+          <h1 className="hero-title">돌 {schedule.blocks.length}개를 준비했어요</h1>
+          <p className="lead">아직은 모두 빈 돌이에요. 공부한 만큼 빗금으로 채워져요. AI가 블록을 나누고, 스케줄러가 빈 시간에 놓았어요.</p>
+        </div>
+        {schedule.holds.length > 0 && (
+          <Link href="/tasks" className="warn-text small"><i className="storm-dot" />보류 후보 {schedule.holds.length}개 · 시간 안에 못 넣었어요</Link>
+        )}
+      </div>
+      <div className="columns tall">
+        {days.map((d) => (
+          <div key={d} className="col">
+            {courses.filter((c) => c.exam_date === d).map((c) => <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험</span></span>)}
+            <span className="col-stones">
+              {(byDay.get(d) ?? []).map((b) => (
+                <Stone key={b.block_id} seed={b.block_id} size={20} fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} />
+              ))}
+            </span>
+            <span className="col-date num">{formatDayKey(d)}</span>
+            <span className="col-wd">{formatWeekday(`${d}T12:00:00+09:00`)}</span>
+          </div>
+        ))}
+      </div>
+      <div className="hair-line" />
+      <div className="row spread">
+        <div className="stats-row">
+          <div><span className="label">학습</span><strong className="num">{count("LEARN")}</strong></div>
+          <div><span className="label">인출</span><strong className="num">{count("RECALL")}</strong></div>
+          <div><span className="label">복습</span><strong className="num">{count("REVIEW")}</strong></div>
+          <div><span className="label">배치</span><strong className="num">{formatMinutes(minutes)}</strong></div>
+        </div>
+        <Link href="/schedule" className="btn primary lg">이 계획으로 시작</Link>
+      </div>
+    </section>
   );
 }
