@@ -26,6 +26,15 @@ export const INITIAL_TASK_POLICY = Object.freeze({
 export const POLICY_KIND_ACTIVITY = Object.freeze({ LEARN: "LEARN", EXAM: "RECALL", REVIEW: "REVIEW" } as const);
 export type PolicyKind = keyof typeof POLICY_KIND_ACTIVITY;
 
+/**
+ * 학습 강도별 중단원당 기본 복습 횟수 (#109·#114). 학습·기출문제풀이는 강도와 관계없이 같다.
+ * 구현 가정(LLM 파트 결정, #109 팀 확정 전): 핵심 위주 1 · 기본 1 · 반복 강화 2. 3회는 사용자 요청으로만.
+ * TODO(LLM 파트): #155가 병합되면 같은 값의 `StudyIntensity`(types.ts)를 가져와 쓴다.
+ */
+export const INTENSITY_REVIEW_COUNT = Object.freeze({ FOCUSED: 1, STANDARD: 1, REINFORCED: 2 } as const);
+export const PolicyIntensity = z.enum(["FOCUSED", "STANDARD", "REINFORCED"]);
+export type PolicyIntensity = z.infer<typeof PolicyIntensity>;
+
 // 30분은 목표이며, 작은 범위를 억지로 늘리지 않는다. 60분 초과는 재분할이 필요하다.
 // 10분 단위가 아닌 값은 조용히 올리거나 내리지 않고 거부한다. 문항·학습 부분이 10분 단위면 묶음 합계도 10분 단위다.
 const Minutes = z.number().int().positive().max(INITIAL_TASK_POLICY.maxMinutes)
@@ -40,9 +49,10 @@ export const InitialTaskPreferences = z.object({
     review_count: z.number().int().min(1).max(INITIAL_TASK_POLICY.maxReviewCount).optional(),
     learning_parts: z.array(LearningPart).min(1).optional(),
   }).strict()).default([]),
-  // 구현 가정: 등록된 문제 자료는 기본적으로 모두 기출문제풀이에 쓴다(명세 §4: 기보유 기출·연습문제).
-  // 자료 이름으로 기출 여부를 추측하지 않고, 사용자가 뺀다고 한 자료만 제외한다.
-  excluded_problem_set_ids: z.array(Id).default([]),
+  // 기출로 지정한 문제 자료만 기출문제풀이 과업이 된다. 자료 이름('기출')으로 추측하지 않는다.
+  // 지정하지 않은 자료는 단원 연습문제로 보고, 관련 중단원의 1차 복습 지침에 활용한다.
+  // TODO(LLM 파트): 공통 계약에 자료 종류가 없어 현재는 요청 해석 결과로만 받는다. 저장 방식은 #91·#108에서 합의.
+  exam_set_ids: z.array(Id).default([]),
   question_minutes: z.array(z.object({ question_id: Id, estimated_minutes: Minutes }).strict()).default([]),
 }).strict();
 export type InitialTaskPreferences = z.output<typeof InitialTaskPreferences>;
@@ -58,7 +68,7 @@ export type PolicyGroup =
   | { task_id: string; kind: "EXAM"; problem_set_id: string };
 
 export interface PolicyDiagnostic {
-  code: "NO_EXAM" | "EMPTY_PROBLEM_SET" | "EXCLUDED_PROBLEM_SET" | "UNITS_WITHOUT_QUESTIONS";
+  code: "NO_EXAM" | "EMPTY_PROBLEM_SET" | "UNITS_WITHOUT_QUESTIONS" | "PRACTICE_IN_REVIEW";
   scope_id: string;
   message: string;
   question_ids?: string[];
@@ -72,11 +82,14 @@ export interface InitialTaskPreview {
   diagnostics: PolicyDiagnostic[];
   user_request: string;
   preferences: InitialTaskPreferences;
+  intensity: PolicyIntensity;
 }
 
 export interface InitialTaskPreviewRequest {
   user_request?: string;
   preferences?: InitialTaskPreferencesInput;
+  /** 생략하면 STANDARD. 단원별 review_count 설정이 있으면 그 단원은 설정을 따른다. */
+  intensity?: PolicyIntensity;
 }
 
 export interface InitialTaskPreviewOptions {
@@ -113,14 +126,14 @@ function validateContext(raw: PlanContext): PlanContext {
 function validatePreferences(ctx: PlanContext, raw: unknown): InitialTaskPreferences {
   const prefs = parse(InitialTaskPreferences, raw, "과업 구성 의견");
   unique(prefs.units.map((u) => u.unit_id), "단원 설정");
-  unique(prefs.excluded_problem_set_ids, "제외할 문제 자료");
+  unique(prefs.exam_set_ids, "기출 자료 지정");
   unique(prefs.question_minutes.map((q) => q.question_id), "문항 예상시간");
   const requireIds = (requested: string[], known: string[], name: string) => {
     const ids = new Set(known);
     if (requested.some((id) => !ids.has(id))) throw new AgentInputError(`${name}에 존재하지 않는 참조가 있습니다`);
   };
   requireIds(prefs.units.map((u) => u.unit_id), ctx.units.map((u) => u.unit_id), "단원 설정");
-  requireIds(prefs.excluded_problem_set_ids, ctx.problemSets.map((p) => p.problem_set_id), "제외할 문제 자료");
+  requireIds(prefs.exam_set_ids, ctx.problemSets.map((p) => p.problem_set_id), "기출 자료 지정");
   requireIds(prefs.question_minutes.map((q) => q.question_id), ctx.questions.map((q) => q.question_id), "문항 예상시간");
   return prefs;
 }
@@ -161,6 +174,7 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
       const request = parse(z.object({
         user_request: z.string().trim().default(""),
         preferences: InitialTaskPreferences.optional(),
+        intensity: PolicyIntensity.default("STANDARD"),
       }).strict(), input, "최초 계획 요청");
       if (request.user_request && request.preferences !== undefined) {
         throw new AgentInputError("자연어 요청과 직접 구성 의견 중 하나만 전달하세요 (우선순위 미정)");
@@ -181,8 +195,9 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
       // 구현 가정(mock 기준 추정): 학습 60분, 문항당 20분, 복습 30분. 내용 기반 추정은 추후 연결.
       const questionMinutes = (q: QuestionItem) => minuteOverrides.get(q.question_id) ?? 20;
       const setMap = new Map(ctx.problemSets.map((p) => [p.problem_set_id, p]));
-      const excluded = new Set(prefs.excluded_problem_set_ids);
+      const examSetIds = new Set(prefs.exam_set_ids);
       const questionText = (qs: QuestionItem[]) => qs.map((q) => `${q.label}번`).join(", ");
+      const reviewCountOf = (unitId: string) => unitPrefs.get(unitId)?.review_count ?? INTENSITY_REVIEW_COUNT[request.intensity];
 
       const add = (courseId: string, kind: PolicyKind, tier: Task["tier"],
         scopes: Task["items"][number]["scope_ref"][], prerequisites: string[], instruction: string,
@@ -218,13 +233,10 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
 
         // ② 기출문제풀이: 자료마다 따로 묶는다. 서로 다른 자료의 문항을 한 과업에 섞지 않는다.
         const courseSets = ctx.problemSets.filter((p) => p.course_id === course.course_id);
+        const practiceSets = courseSets.filter((p) => !examSetIds.has(p.problem_set_id));
         const usedQuestions: QuestionItem[] = [];
-        for (const set of courseSets) {
+        for (const set of courseSets.filter((p) => examSetIds.has(p.problem_set_id))) {
           const qs = ctx.questions.filter((q) => q.problem_set_id === set.problem_set_id);
-          if (excluded.has(set.problem_set_id)) {
-            diagnostics.push({ code: "EXCLUDED_PROBLEM_SET", scope_id: set.problem_set_id, message: `${set.label}: 요청에 따라 기출문제풀이에서 제외했습니다. 완료 처리가 아닙니다.`, question_ids: qs.map((q) => q.question_id) });
-            continue;
-          }
           if (!qs.length) {
             diagnostics.push({ code: "EMPTY_PROBLEM_SET", scope_id: set.problem_set_id, message: `${set.label}: 등록된 문항이 없어 풀이 과업을 만들지 않았습니다.` });
             continue;
@@ -240,26 +252,38 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
           });
         }
         if (!usedQuestions.length) {
-          diagnostics.push({ code: "NO_EXAM", scope_id: course.course_id, message: `${course.name}: 풀 수 있는 기출 자료가 없어 전체 학습 뒤 바로 복습으로 넘어갑니다.` });
+          diagnostics.push({ code: "NO_EXAM", scope_id: course.course_id, message: `${course.name}: 기출로 지정된 자료가 없어 전체 학습 뒤 바로 복습으로 넘어갑니다.` });
         } else {
           const covered = new Set(usedQuestions.flatMap((q) => q.unit_ids));
           const uncovered = units.filter((u) => !covered.has(u.unit_id));
           if (uncovered.length) diagnostics.push({ code: "UNITS_WITHOUT_QUESTIONS", scope_id: course.course_id, message: `${course.name}: 다음 중단원은 기출 문항이 없어 학습·복습으로만 다룹니다 — ${uncovered.map((u) => u.name).join(", ")}`, unit_ids: uncovered.map((u) => u.unit_id) });
         }
 
+        // 연습문제: 문항이 관련된 모든 중단원의 1차 복습 지침에 넣는다. 과업 범위(items)에는 넣지 않는다.
+        // 구현 가정: 1차 복습에만 붙인다. 문항 예상시간은 복습 30분에 더하지 않는다(#132에서 시간 근거 논의).
+        const practiceByUnit = new Map<string, string[]>();
+        for (const set of practiceSets) {
+          const qs = ctx.questions.filter((q) => q.problem_set_id === set.problem_set_id);
+          for (const unit of units) {
+            const related = qs.filter((q) => q.unit_ids.includes(unit.unit_id));
+            if (related.length) practiceByUnit.set(unit.unit_id, [...(practiceByUnit.get(unit.unit_id) ?? []), `${set.label} ${questionText(related)}`]);
+          }
+          if (qs.length) diagnostics.push({ code: "PRACTICE_IN_REVIEW", scope_id: set.problem_set_id, message: `${set.label}: 기출로 지정되지 않아 단원 연습문제로 보고 관련 중단원의 1차 복습 지침에 넣었습니다. 풀이 과업을 따로 만들지 않았습니다.`, question_ids: qs.map((q) => q.question_id) });
+        }
+
         // ③ 복습: 중단원별. 차수 순서(1차 전체 → 2차 전체)로 만든다.
-        // TODO(스케줄러 파트): '기출 완료 후 복습'은 현재 공통 계약으로 강제할 수 없다. 지금은 복습을 EXTRA로 만들어
-        // 스케줄러의 CORE 우선 정렬에 기대며, 전체 학습 완료 조건만 required_unit_ids로 보장한다.
+        // '전체 학습 후'는 required_unit_ids로, '기출 후'는 스케줄러(#139)가 RECALL 1회차 뒤에 배치해 보장한다.
         // 시험일까지 남은 시간에 따른 실제 배치·보류는 스케줄러가 결정한다.
         const series = new Map(units.map((u) => [u.unit_id, newId("series")]));
-        const rounds = Math.max(...units.map((u) => unitPrefs.get(u.unit_id)?.review_count ?? INITIAL_TASK_POLICY.reviewCount));
+        const rounds = Math.max(...units.map((u) => reviewCountOf(u.unit_id)));
         for (let round = 1; round <= rounds; round++) {
           for (const unit of units) {
-            if (round > (unitPrefs.get(unit.unit_id)?.review_count ?? INITIAL_TASK_POLICY.reviewCount)) continue;
+            if (round > reviewCountOf(unit.unit_id)) continue;
+            const practice = round === 1 ? practiceByUnit.get(unit.unit_id) : undefined;
             const t = add(course.course_id, "REVIEW", "EXTRA", [{ kind: "UNIT", id: unit.unit_id }], allUnitIds,
-              `${unit.name} — 핵심 개념 요약·재학습 (${round}차 복습)`, 30,
+              `${unit.name} — 핵심 개념 요약·재학습 (${round}차 복습)${practice ? ` · 연습문제: ${practice.join(" / ")}` : ""}`, 30,
               round === 1 ? `${usedQuestions.length ? "전체 학습과 기출문제풀이" : "전체 학습"} 뒤 남은 시간에 하는 기본 복습입니다. 가용시간에 따라 보류될 수 있습니다.`
-                : "구성 의견에서 요청한 추가 복습입니다.",
+                : unitPrefs.get(unit.unit_id)?.review_count ? "구성 의견에서 요청한 추가 복습입니다." : "선택한 학습 강도(반복 강화)에 따른 추가 복습입니다.",
               round, series.get(unit.unit_id)!, lastLearn.get(unit.unit_id)!);
             groups.push({ task_id: t.task_id, kind: "REVIEW", unit_id: unit.unit_id });
           }
@@ -268,7 +292,7 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
 
       // 공통 스키마·참조·중복·새 과업 상태·과업별 보조값 일대일 검증을 재사용한다.
       const plan = checkTasks("buildInitialTasks", ctx, [], { tasks, meta });
-      return { plan, groups, diagnostics, user_request: request.user_request, preferences: prefs };
+      return { plan, groups, diagnostics, user_request: request.user_request, preferences: prefs, intensity: request.intensity };
     },
   };
 }

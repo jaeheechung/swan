@@ -23,14 +23,17 @@ async function main() {
     if (!result.diagnostics.length) console.log("- 없음");
     result.diagnostics.forEach((d) => console.log(`- ${d.message}${d.question_ids ? ` (${d.question_ids.join(", ")})` : ""}`));
   };
-  print("예시 1. 기본 구성: 전체 학습 → 기출문제풀이 → 복습 1회", await planner.preview(ctx));
-  print("예시 2. 구성 의견 적용: 첫 단원 학습 분할, 첫 단원 복습 3회", await planner.preview(ctx, {
-    preferences: { units: [{ unit_id: "u1", review_count: 3, learning_parts: [
+  print("예시 1. 기본 구성: 중간고사 기출을 기출로 지정 → 전체 학습 → 기출문제풀이 → 복습 1회", await planner.preview(ctx, {
+    preferences: { exam_set_ids: ["midterm"] },
+  }));
+  print("예시 2. 학습 강도 '반복 강화' + 첫 단원 학습 분할: 중단원별 복습 2회", await planner.preview(ctx, {
+    intensity: "REINFORCED",
+    preferences: { exam_set_ids: ["midterm"], units: [{ unit_id: "u1", learning_parts: [
       { instruction_text: "비정보 탐색 — 탐색 방식과 용어 학습", estimated_minutes: 30 },
       { instruction_text: "비정보 탐색 — 예제를 따라가며 탐색 순서 비교", estimated_minutes: 30 },
     ] }] },
   }));
-  print("예시 3. 기출 자료가 없을 때: 전체 학습 → 복습", await planner.preview({ ...ctx, problemSets: [], questions: [] }));
+  print("예시 3. 기출로 지정한 자료가 없을 때: 전체 학습 → 복습 (문제 자료는 연습문제로 복습 지침에 활용)", await planner.preview(ctx));
   console.log("\n이 결과는 정책 미리보기입니다. 실제 앱 저장·배치 및 자연어 해석은 연결하지 않았습니다.");
 }
 

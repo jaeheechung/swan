@@ -29,6 +29,9 @@ const phaseSequence = (r: InitialTaskPreview, courseId?: string) => {
   return seq;
 };
 
+/** 가상 자료의 문제 자료를 기출로 지정하는 구성 의견 */
+const EXAM = { exam_set_ids: ["midterm"] };
+
 function withSecondCourse(ctx: PlanContext): PlanContext {
   ctx.courses.push({ course_id: "math", name: "선형대수", exam_date: "2026-12-12", priority_level: "NORMAL" });
   ctx.chapters.push({ chapter_id: "m-ch", course_id: "math", name: "행렬" });
@@ -42,7 +45,7 @@ function withSecondCourse(ctx: PlanContext): PlanContext {
 describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습", () => {
   it("모든 중단원 학습 뒤 기출을 풀고, 이후 중단원별 복습 1회를 둔다", async () => {
     const ctx = policyFixture();
-    const result = await createInitialTaskPreviewer().preview(ctx);
+    const result = await createInitialTaskPreviewer().preview(ctx, { preferences: EXAM });
     expect(phaseSequence(result)).toEqual(["LEARN", "EXAM", "REVIEW"]);
     expect(scopesOf(result, "LEARN")).toEqual(["u1", "u2", "u3"]);
     expect(scopesOf(result, "EXAM")).toEqual(["q1", "q2", "q3", "q4", "q5"]);
@@ -56,7 +59,7 @@ describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습
   });
 
   it("학습 종류는 세 가지뿐이며 기존 공통 활동 값에 대응한다 (단원별 인출 과업 없음)", async () => {
-    const result = await createInitialTaskPreviewer().preview(policyFixture());
+    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: EXAM });
     expect(new Set(result.groups.map((g) => g.kind))).toEqual(new Set(["LEARN", "EXAM", "REVIEW"]));
     const activity = (kind: string) => new Set(tasksOf(result, kind).map((t) => t.activity));
     expect(activity("LEARN")).toEqual(new Set(["LEARN"]));
@@ -68,7 +71,7 @@ describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습
   });
 
   it("기출과 복습은 과목의 모든 중단원(문제 없는 단원 포함)을 선행조건으로 가진다", async () => {
-    const result = await createInitialTaskPreviewer().preview(policyFixture());
+    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: EXAM });
     for (const t of [...tasksOf(result, "EXAM"), ...tasksOf(result, "REVIEW")]) {
       expect(t.required_unit_ids).toEqual(["u1", "u2", "u3"]);
     }
@@ -92,7 +95,7 @@ describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습
       { question_id: "f1", problem_set_id: "final", label: "1", unit_ids: ["u3"] },
       { question_id: "f2", problem_set_id: "final", label: "2", unit_ids: ["u2", "u3"] },
     );
-    const result = await createInitialTaskPreviewer().preview(ctx);
+    const result = await createInitialTaskPreviewer().preview(ctx, { preferences: { exam_set_ids: ["midterm", "final"] } });
     expect(scopesOf(result, "EXAM", "midterm")).toEqual(["q1", "q2", "q3", "q4", "q5"]);
     expect(scopesOf(result, "EXAM", "final")).toEqual(["f1", "f2"]);
     const setOf = new Map(ctx.questions.map((q) => [q.question_id, q.problem_set_id]));
@@ -102,7 +105,7 @@ describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습
   });
 
   it("한 자료가 60분을 넘으면 문항 순서를 지키며 나누고, 총 문항·시간을 보존한다", async () => {
-    const result = await createInitialTaskPreviewer().preview(policyFixture());
+    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: EXAM });
     expect(minutesOf(result, "EXAM")).toEqual([60, 40]);
     const ids = new Set(groupsOf(result, "EXAM").map((g) => g.task_id));
     expect(result.plan.meta.filter((m) => ids.has(m.task_id)).map((m) => m.instruction_text)).toEqual([
@@ -114,32 +117,53 @@ describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습
   it("4문항 자료는 60+20이 아니라 40+40분으로 나눈다", async () => {
     const ctx = policyFixture();
     ctx.questions = ctx.questions.slice(0, 4);
-    const result = await createInitialTaskPreviewer().preview(ctx);
+    const result = await createInitialTaskPreviewer().preview(ctx, { preferences: EXAM });
     expect(minutesOf(result, "EXAM")).toEqual([40, 40]);
   });
 
   it("짧은 기출 과업은 30분으로 부풀리지 않는다", async () => {
     const ctx = policyFixture();
     ctx.questions = ctx.questions.slice(0, 1);
-    const result = await createInitialTaskPreviewer().preview(ctx, { preferences: { question_minutes: [{ question_id: "q1", estimated_minutes: 10 }] } });
+    const result = await createInitialTaskPreviewer().preview(ctx, { preferences: { ...EXAM, question_minutes: [{ question_id: "q1", estimated_minutes: 10 }] } });
     expect(minutesOf(result, "EXAM")).toEqual([10]);
   });
 
-  it("사용자가 뺀 문제 자료는 풀이에 넣지 않고, 완료 처리 없이 안내한다", async () => {
-    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { excluded_problem_set_ids: ["midterm"] } });
+  it("기출로 지정하지 않은 자료는 이름에 '기출'이 있어도 풀이 과업을 만들지 않고 연습문제로 1차 복습 지침에 넣는다", async () => {
+    const result = await createInitialTaskPreviewer().preview(policyFixture());
     expect(tasksOf(result, "EXAM")).toEqual([]);
     expect(phaseSequence(result)).toEqual(["LEARN", "REVIEW"]);
+    const instruction = (unitId: string) => result.plan.meta.find((m) => m.task_id === tasksOf(result, "REVIEW", unitId)[0]!.task_id)!.instruction_text;
+    // 여러 단원에 걸친 5번은 관련된 두 단원 모두의 복습 지침에 들어간다.
+    expect(instruction("u1")).toContain("연습문제: 가상 2025 중간고사 기출 1번, 2번, 3번, 5번");
+    expect(instruction("u2")).toContain("연습문제: 가상 2025 중간고사 기출 4번, 5번");
+    expect(instruction("u3")).not.toContain("연습문제");
+    // 복습 과업의 범위는 중단원 하나뿐이다(#91). 문항을 범위에 넣지 않는다.
+    expect(tasksOf(result, "REVIEW").every((t) => t.items.length === 1 && t.items[0]!.scope_ref.kind === "UNIT")).toBe(true);
     expect(result.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: "EXCLUDED_PROBLEM_SET", scope_id: "midterm", question_ids: ["q1", "q2", "q3", "q4", "q5"] }),
+      expect.objectContaining({ code: "PRACTICE_IN_REVIEW", scope_id: "midterm", question_ids: ["q1", "q2", "q3", "q4", "q5"] }),
       expect.objectContaining({ code: "NO_EXAM", scope_id: "ai" }),
     ]));
+  });
+
+  it("기출과 연습문제가 함께 있으면 기출만 풀이 과업이 되고 연습문제는 복습 지침에 들어간다", async () => {
+    const ctx = policyFixture();
+    ctx.problemSets.push({ problem_set_id: "practice", course_id: "ai", label: "교재 연습문제", question_range_raw: "1-2" });
+    ctx.questions.push(
+      { question_id: "p1", problem_set_id: "practice", label: "1", unit_ids: ["u3"] },
+      { question_id: "p2", problem_set_id: "practice", label: "2", unit_ids: ["u3"] },
+    );
+    const result = await createInitialTaskPreviewer().preview(ctx, { preferences: EXAM });
+    expect(scopesOf(result, "EXAM")).toEqual(["q1", "q2", "q3", "q4", "q5"]);
+    const review = tasksOf(result, "REVIEW", "u3")[0]!;
+    expect(result.plan.meta.find((m) => m.task_id === review.task_id)!.instruction_text).toContain("연습문제: 교재 연습문제 1번, 2번");
+    expect(result.plan.meta.find((m) => m.task_id === tasksOf(result, "REVIEW", "u1")[0]!.task_id)!.instruction_text).not.toContain("연습문제");
   });
 
   it("문항 없는 자료는 빈 과업을 만들지 않고 안내하며, 입력 자료를 수정하지 않는다", async () => {
     const ctx = policyFixture();
     ctx.problemSets.push({ problem_set_id: "empty", course_id: "ai", label: "빈 기출", question_range_raw: "확인 필요" });
     const before = structuredClone(ctx);
-    const result = await createInitialTaskPreviewer().preview(ctx);
+    const result = await createInitialTaskPreviewer().preview(ctx, { preferences: { exam_set_ids: ["midterm", "empty"] } });
     expect(ctx).toEqual(before);
     expect(result.diagnostics).toContainEqual(expect.objectContaining({ code: "EMPTY_PROBLEM_SET", scope_id: "empty" }));
     expect(tasksOf(result, "EXAM", "empty")).toEqual([]);
@@ -147,7 +171,7 @@ describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습
 
   it("여러 과목은 과목마다 따로 3단계를 구성하고, 선행조건이 다른 과목 단원을 섞지 않는다", async () => {
     const ctx = withSecondCourse(policyFixture());
-    const result = await createInitialTaskPreviewer().preview(ctx);
+    const result = await createInitialTaskPreviewer().preview(ctx, { preferences: EXAM });
     expect(phaseSequence(result, "ai")).toEqual(["LEARN", "EXAM", "REVIEW"]);
     expect(phaseSequence(result, "math")).toEqual(["LEARN", "REVIEW"]);
     for (const t of result.plan.tasks.filter((x) => x.course_id === "math")) {
@@ -186,12 +210,43 @@ describe("복습 횟수와 학습 분할", () => {
     await expect(createInitialTaskPreviewer().preview(policyFixture(), { preferences: { units: [{ unit_id: "u1", review_count }] } })).rejects.toBeInstanceOf(AgentInputError);
   });
 
+  it("학습 강도는 복습 횟수만 바꾼다: 핵심 위주 1 · 기본 1 · 반복 강화 2 (#109·#114)", async () => {
+    const planner = createInitialTaskPreviewer();
+    const run = (intensity?: "FOCUSED" | "STANDARD" | "REINFORCED") => planner.preview(policyFixture(), { preferences: EXAM, intensity });
+    const [omitted, focused, standard, reinforced] = await Promise.all([run(), run("FOCUSED"), run("STANDARD"), run("REINFORCED")]);
+    expect(omitted.intensity).toBe("STANDARD");
+    for (const r of [omitted, focused, standard]) expect(tasksOf(r, "REVIEW").map((t) => t.round_no)).toEqual([1, 1, 1]);
+    expect(tasksOf(reinforced, "REVIEW").map((t) => `${t.items[0]!.scope_ref.id}:${t.round_no}`)).toEqual(["u1:1", "u2:1", "u3:1", "u1:2", "u2:2", "u3:2"]);
+    // 학습·기출문제풀이는 강도와 관계없이 같다.
+    for (const kind of ["LEARN", "EXAM"]) expect(scopesOf(reinforced, kind)).toEqual(scopesOf(focused, kind));
+    const second = tasksOf(reinforced, "REVIEW").find((t) => t.round_no === 2)!;
+    expect(reinforced.plan.meta.find((m) => m.task_id === second.task_id)!.rationale).toContain("반복 강화");
+  });
+
+  it("단원별 복습 횟수 요청은 학습 강도보다 우선한다", async () => {
+    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { units: [{ unit_id: "u1", review_count: 3 }, { unit_id: "u2", review_count: 1 }] }, intensity: "REINFORCED" });
+    expect(tasksOf(result, "REVIEW", "u1")).toHaveLength(3);
+    expect(tasksOf(result, "REVIEW", "u2")).toHaveLength(1);
+    expect(tasksOf(result, "REVIEW", "u3")).toHaveLength(2);
+  });
+
+  it("허용하지 않은 학습 강도는 거부한다", async () => {
+    await expect(createInitialTaskPreviewer().preview(policyFixture(), { intensity: "MAX" as never })).rejects.toBeInstanceOf(AgentInputError);
+  });
+
+  it("연습문제는 1차 복습에만 붙고 2차 복습에는 반복하지 않는다", async () => {
+    const result = await createInitialTaskPreviewer().preview(policyFixture(), { intensity: "REINFORCED" });
+    const text = (round: number) => result.plan.meta.find((m) => m.task_id === tasksOf(result, "REVIEW", "u1").find((t) => t.round_no === round)!.task_id)!.instruction_text;
+    expect(text(1)).toContain("연습문제");
+    expect(text(2)).not.toContain("연습문제");
+  });
+
   it("단원별 문항 수 설정은 더 이상 받지 않는다", async () => {
     await expect(createInitialTaskPreviewer().preview(policyFixture(), { preferences: { units: [{ unit_id: "u1", question_count: 2 }] } } as never)).rejects.toBeInstanceOf(AgentInputError);
   });
 
   it("분할 학습은 지침과 시간을 보존하고, 기출은 모든 분할 학습 뒤에 온다", async () => {
-    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { units: [{ unit_id: "u1", learning_parts: [
+    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { ...EXAM, units: [{ unit_id: "u1", learning_parts: [
       { instruction_text: "비정보 탐색의 개념 정리", estimated_minutes: 30 },
       { instruction_text: "비정보 탐색의 예제 풀이", estimated_minutes: 40 },
     ] }] } });
@@ -210,7 +265,7 @@ describe("복습 횟수와 학습 분할", () => {
   });
 
   it("10분 단위 문항 시간으로 묶은 기출 과업도 10분 단위를 지킨다", async () => {
-    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { question_minutes: [
+    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { ...EXAM, question_minutes: [
       { question_id: "q1", estimated_minutes: 10 }, { question_id: "q2", estimated_minutes: 30 }, { question_id: "q3", estimated_minutes: 40 },
     ] } });
     expect(minutesOf(result, "EXAM")).toEqual([40, 40, 40]);
@@ -228,7 +283,7 @@ describe("입력·참조 검증과 자연어 해석 연결점", () => {
   it("존재하지 않는 단원·자료·문항 설정을 거부한다", async () => {
     const planner = createInitialTaskPreviewer();
     await expect(planner.preview(policyFixture(), { preferences: { units: [{ unit_id: "missing" }] } })).rejects.toThrow("존재하지 않는 참조");
-    await expect(planner.preview(policyFixture(), { preferences: { excluded_problem_set_ids: ["missing"] } })).rejects.toThrow("존재하지 않는 참조");
+    await expect(planner.preview(policyFixture(), { preferences: { exam_set_ids: ["missing"] } })).rejects.toThrow("존재하지 않는 참조");
     await expect(planner.preview(policyFixture(), { preferences: { question_minutes: [{ question_id: "missing", estimated_minutes: 20 }] } })).rejects.toThrow("존재하지 않는 참조");
   });
 
@@ -251,7 +306,7 @@ describe("입력·참조 검증과 자연어 해석 연결점", () => {
   it("중복 설정과 범위 없는 과목을 거부한다", async () => {
     const planner = createInitialTaskPreviewer();
     await expect(planner.preview(policyFixture(), { preferences: { units: [{ unit_id: "u1" }, { unit_id: "u1" }] } })).rejects.toThrow("중복");
-    await expect(planner.preview(policyFixture(), { preferences: { excluded_problem_set_ids: ["midterm", "midterm"] } })).rejects.toThrow("중복");
+    await expect(planner.preview(policyFixture(), { preferences: { exam_set_ids: ["midterm", "midterm"] } })).rejects.toThrow("중복");
     const ctx = policyFixture();
     ctx.units = []; ctx.questions = [];
     await expect(planner.preview(ctx)).rejects.toThrow("학습범위");
