@@ -165,3 +165,19 @@ it("2차 체크가 있어도 다른 과목의 유일한 1차 자리를 빼앗지
   const plan = schedule({ ...data, reviewNeededUnitIds: ["lowa"] });
   expect(plan.blocks.map(b => b.task_id).sort()).toEqual(["higha1", "lowa1"]);
 });
+
+it("완료시각만 넘어온 1차도 과목 확보에 포함해 체크한 2차가 추가 1차와 경쟁할 수 있다", () => {
+  const data = twoRoundInput(10);
+  const history = data.tasks.find(t => t.task_id === "higha1")!;
+  const normal = data.tasks.filter(t => t.task_id === "lowa1" || t.task_id === "lowb2");
+  const plan = schedule({ ...data, tasks: [{ ...history, remaining_percent: 0 }, ...normal],
+    completedTaskEnds: { lowb1: "2026-11-30T00:00:00Z" }, reviewNeededUnitIds: ["lowb"] });
+  expect(plan.blocks.map(b => b.task_id)).toEqual(["lowb2"]);
+});
+
+it("목표일·과목 중요도까지 같은 1차 한 자리도 표시된 중단원을 보류에서 올린다", () => {
+  const data = twoRoundInput(10);
+  const tasks = data.tasks.filter(t => t.course_id === "high" && t.round_no === 1);
+  const plan = schedule({ ...data, tasks, reviewNeededUnitIds: ["highb"] });
+  expect(plan.blocks.map(b => b.task_id)).toEqual(["highb1"]);
+});

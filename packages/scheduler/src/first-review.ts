@@ -53,10 +53,17 @@ export function reserveReviewRounds(input: ScheduleInput, allocate: SchedulePass
   const fixed = [...done, ...required.filter(t => t.activity === "REVIEW")];
   const minutes = (t: Task) => 10 * Math.ceil((input.estimatedMinutes[t.task_id] ?? 60) / 10);
 
+  const inputIds = new Set(input.tasks.map(t => t.task_id));
+  const earlierCourses = new Set(input.tasks.filter(t => t.activity === "REVIEW" && t.round_no === 2 &&
+    t.review_anchor_task_id && !inputIds.has(t.review_anchor_task_id) &&
+    Number.isFinite(Date.parse(input.completedTaskEnds?.[t.review_anchor_task_id] ?? ""))).map(t => t.course_id));
+
   function breadth(selected: Task[]) {
-    const count = (round: number, level?: Course["priority_level"], checked = false) =>
-      new Set(selected.filter(t => t.round_no === round && (!checked || marked(t)) &&
-        (!level || courses.get(t.course_id)?.priority_level === level)).map(t => t.course_id)).size;
+    const count = (round: number, level?: Course["priority_level"], checked = false) => {
+      const covered = new Set(round === 1 ? earlierCourses : []);
+      for (const task of selected) if (task.round_no === round && (!checked || marked(task))) covered.add(task.course_id);
+      return level ? [...covered].filter(id => courses.get(id)?.priority_level === level).length : covered.size;
+    };
     return [count(1), count(1, "HIGH"), count(1, "NORMAL"), count(2), count(2, undefined, true),
       count(2, "HIGH"), count(2, "NORMAL")];
   }
@@ -74,7 +81,8 @@ export function reserveReviewRounds(input: ScheduleInput, allocate: SchedulePass
       }
     }
     return [...breadth([...done, ...placed]), placed.filter(t => t.round_no === 2 && marked(t)).length,
-      ...levels.map(level => placed.filter(t => courses.get(t.course_id)!.priority_level === level).length), knownTargets, -error];
+      ...levels.map(level => placed.filter(t => courses.get(t.course_id)!.priority_level === level).length),
+      knownTargets, -error, placed.filter(t => t.round_no === 1 && marked(t)).length];
   }
 
   let best = space(base);
