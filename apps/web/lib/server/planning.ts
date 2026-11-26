@@ -1,24 +1,56 @@
 /**
  * 계획·재계획·조회 서비스 (백엔드)
  *
- * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03)과 최초 블록 구성(F04)에서만 부릅니다.
+ * - LLM(에이전트)은 외부 AI 텍스트 해석(F02·F03)·최초 블록 구성(F04)·추가 블록 요청(F09)에서만 부릅니다.
+ *   같은 과목+종류의 자료를 다시 내면 교체(#83, submitExternalSource) — 교체·판정은 코드.
+ *   추가 요청(#82, requestExtraBlocks)은 새 블록 구성만 LLM, 상한·재전송 판정·재배정은 코드.
+ * - 하루 정리(#88, submitDailyReview): 지난 배정마다 명시적 수행률을 recordProgress로 적용 + 재계획 한 번 (LLM 없음).
  * - 재배정·보류 후보·시간 배치는 @swan/scheduler(코드), 수행률은 repo.submitProgress(applyProgress)만 씁니다.
  * - 저장소와 에이전트를 인자로 받아 테스트에서 테스트 DB·결정적 ID를 쓸 수 있게 합니다.
+ * - 동시성(#84): 여러 단계를 읽고 쓰는 서비스는 repo.runExclusive 안에서 넘겨받은 r만 씁니다.
+ *   잠금 안에서 재계획은 replanLocked(r). LLM 호출은 잠금 밖(결과는 잠금 안에서 최신 상태로 다시 확인한 뒤 저장).
+ *   구현 가정: 같은 사용자의 동시 요청은 병합하지 않고 직렬화 (§11 "중복 호출 병합" 미정) — 재계획은 코드라
+ *   결정적이어서 순서대로 다시 해도 결과가 같음.
  */
-import type { PlanContext, SwanAgent } from "@swan/agent";
-import type { Course, PlanData } from "@swan/contracts";
+import { AgentInputError, AgentOutputError, type PlanContext, type SwanAgent } from "@swan/agent";
+import type { Chapter, Course, PlanData, ProblemSet, QuestionItem, StudyUnit, Task } from "@swan/contracts";
 import {
+  assertSourceReplaceable,
+  type AvailabilityWindow,
   ConflictError,
+  type CourseUpdate,
   type ExternalSourceKind,
+  assertSameExtraRequest,
+  ExtraRequestInput,
+  type ExtraRequestRecord,
+  type LockedRepository,
+  LockTimeoutError,
   NotFoundError,
+  PlanValidationError,
   type ProgressRecord,
   type ProgressSubmission,
   type Repository,
+  type ResumeNoteUpdate,
+  type ReviewInput,
+  type ReviewStatus,
   computeActiveSeconds,
+  hasReplacementTargets,
+  type SourceRemovedCounts,
+  splitForReplacement,
+  type WindowInput,
 } from "@swan/db";
 import { schedule } from "@swan/scheduler";
 import { completedUnitIds, remainingEstimate, subtractIntervals } from "@/lib/shared/plan-math";
-import { buildOverview, buildScheduleView, type ScheduleView, scopeLabels } from "./views";
+import {
+  type AddedTask,
+  buildOverview,
+  buildScheduleView,
+  describeAddedTasks,
+  reviewStatusOf,
+  type ScheduleView,
+  scopeLabels,
+  summarizeTasks,
+} from "./views";
 
 const contextOf = (plan: PlanData): PlanContext => ({
   courses: plan.courses,
@@ -27,6 +59,22 @@ const contextOf = (plan: PlanData): PlanContext => ({
   problemSets: plan.problemSets,
   questions: plan.questions,
 });
+
+/** 지정한 과목의 3·4번 데이터만 남긴 에이전트 맥락 (최초 계획·추가 요청 공용) */
+function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
+  const ids = new Set(courses.map((c) => c.course_id));
+  const chapters = plan.chapters.filter((c) => ids.has(c.course_id));
+  const chapterIds = new Set(chapters.map((c) => c.chapter_id));
+  const problemSets = plan.problemSets.filter((p) => ids.has(p.course_id));
+  const setIds = new Set(problemSets.map((p) => p.problem_set_id));
+  return {
+    courses,
+    chapters,
+    units: plan.units.filter((u) => chapterIds.has(u.chapter_id)),
+    problemSets,
+    questions: plan.questions.filter((q) => setIds.has(q.problem_set_id)),
+  };
+}
 
 // ───────────────────────── 재계획 (코드) ─────────────────────────
 
@@ -38,18 +86,25 @@ const contextOf = (plan: PlanData): PlanContext => ({
  * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
  *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
  *
- * TODO(백엔드 파트): 동시에 여러 재계획이 들어오면 합치지 않고 마지막 저장이 이깁니다 (§11 중복 호출 병합 미정).
+ * - 같은 사용자의 재계획·쓰기는 소유자 잠금으로 직렬화 (#84): 읽기~계산~저장이 한 트랜잭션이라
+ *   동시에 와도 배정은 한 벌만 남음
+ *
  * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음 (보호 대상은 db의 listLockedBlocks가 정함)
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
  */
 export async function replan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+  return repo.runExclusive(ownerId, (r) => replanLocked(r, ownerId, now));
+}
+
+/** 이미 소유자 잠금을 잡은 흐름(runExclusive 안)에서 쓰는 재계획. 다른 쓰기와 같은 트랜잭션으로 묶을 때 사용 */
+export async function replanLocked(r: LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
   const nowIso = now.toISOString();
   const [plan, meta, availability, locked] = await Promise.all([
-    repo.loadPlanData(ownerId),
-    repo.listTaskMeta(ownerId),
-    repo.listAvailability(ownerId),
-    repo.listLockedBlocks(ownerId, nowIso),
+    r.loadPlanData(ownerId),
+    r.listTaskMeta(ownerId),
+    r.listAvailability(ownerId),
+    r.listLockedBlocks(ownerId, nowIso),
   ]);
 
   const lockedTaskIds = new Set(locked.map((b) => b.task_id));
@@ -71,41 +126,147 @@ export async function replan(repo: Repository, ownerId: string, now: Date = new 
     windows: subtractIntervals(availability, locked),
   });
 
-  const saved = await repo.replaceSchedule(ownerId, { now: nowIso, blocks: result.blocks, holds: result.unplaced });
-  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks: saved.blocks, holds: saved.holds });
+  const saved = await r.replaceSchedule(ownerId, { now: nowIso, blocks: result.blocks, holds: result.unplaced });
+  // 같은 트랜잭션이라 방금 쓴 수행률 기록(하루 정리 등)도 보임. 지워진 앞으로의 배정에 붙었던 연결은 SET NULL로 빠짐
+  const marks = await r.listReviewMarks(ownerId);
+  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks });
 }
 
-export async function getScheduleView(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  const [plan, meta, availability, blocks, holds] = await Promise.all([
+/** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */
+export async function getScheduleView(repo: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+  const [plan, meta, availability, blocks, holds, marks] = await Promise.all([
     repo.loadPlanData(ownerId),
     repo.listTaskMeta(ownerId),
     repo.listAvailability(ownerId),
     repo.listScheduleBlocks(ownerId),
     repo.listHoldCandidates(ownerId),
+    repo.listReviewMarks(ownerId),
   ]);
-  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds });
+  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds, marks });
+}
+
+// ───────────────────────── F01 과목 수정·삭제 ─────────────────────────
+
+/** 과목 수정·삭제 응답: 화면이 다시 조회하지 않고 갱신하도록 일정도 함께 돌려줌 */
+export interface CourseChangeResult {
+  course: Course;
+  replanned: boolean;
+  schedule: ScheduleView;
+}
+
+/**
+ * 과목 수정 → 필요하면 재계획 (§4.5 재계획 트리거).
+ * 구현 가정(§11 재계획 트리거 세부): 시험일·중요도 값이 실제로 바뀌었고 그 과목에 블록이 있을 때만 재계획.
+ *  - 시험일은 배정 기한(§8.3.2, 스케줄러는 시험일 0시 UTC 전까지만 배치), 중요도는 배치 순서라 바뀌면 남은 계획을 다시 계산
+ *  - 이름은 스케줄러 입력이 아니어서 재계획하지 않음 → 배정 ID 그대로 (§4.5 "메모만 수정"과 같은 원칙)
+ *  - 같은 값으로 다시 보내거나 블록이 없는 과목이면 재계획하지 않음 (재계획은 앞으로의 배정 ID를 모두 바꿈)
+ * 구현 가정: 수정과 재계획은 한 잠금 트랜잭션(#84) — 재계획이 실패하면 수정도 롤백되어 그대로 다시 요청하면 됨.
+ */
+export async function updateCourseAndReplan(
+  repo: Repository,
+  ownerId: string,
+  courseId: string,
+  patch: CourseUpdate,
+  now: Date = new Date(),
+): Promise<CourseChangeResult> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const { before, course } = await r.updateCourse(ownerId, courseId, patch);
+    const affectsPlan = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
+    const replanned = affectsPlan && (await r.courseHasTasks(ownerId, courseId));
+    const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
+    return { course, replanned, schedule };
+  });
+}
+
+/**
+ * 과목 삭제. 구현 가정(이슈 #80 제안): 블록·실행 기록이 없는 과목만 지움 (repo.deleteCourse, 아니면 409).
+ * 지울 수 있는 과목에는 블록이 없어 배정·보류 후보도 없으므로 재계획하지 않음 — 재계획하면 다른 과목의
+ * 앞으로의 배정 ID만 바뀜. 응답 형식은 수정과 맞추고 replanned는 항상 false.
+ * 학습범위가 없는 과목을 지우면 최초 계획(POST /api/plan)의 "학습범위가 없는 과목" 409가 풀림 (#77 보류 항목).
+ */
+export async function deleteCourse(repo: Repository, ownerId: string, courseId: string, now: Date = new Date()): Promise<CourseChangeResult> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const course = await r.deleteCourse(ownerId, courseId);
+    return { course, replanned: false, schedule: await getScheduleView(r, ownerId, now) };
+  });
 }
 
 // ───────────────────────── F02·F03 외부 AI 텍스트 ─────────────────────────
 
-/** 원문을 보관하고, 에이전트(검증 래퍼)로 3·4번 스키마로 해석해 저장합니다. */
+export const PROBLEM_LIST_REMOVED_WARNING = "이전 문제 목록은 옛 단원에 연결돼 있어 함께 지웠습니다. 문제 목록을 다시 제출하세요";
+export const EMPTY_RESULT_KEPT_WARNING = "해석 결과가 비어 있어 기존 자료를 그대로 두었습니다";
+
+export interface SourceSubmitResult {
+  source_id: string;
+  kind: ExternalSourceKind;
+  /** 실라버스·짭라버스 */
+  chapters?: Chapter[];
+  units?: StudyUnit[];
+  /** 문제 목록 */
+  problemSets?: ProblemSet[];
+  questions?: QuestionItem[];
+  warnings: string[];
+  /** 교체로 지운 그 과목의 이전 해석 결과 수 (처음 제출이면 모두 0) */
+  removed: SourceRemovedCounts;
+}
+
+/**
+ * 원문을 보관하고, 에이전트(검증 래퍼)로 3·4번 스키마로 해석해 저장합니다 (F02·F03).
+ *
+ * 같은 과목+종류(실라버스·짭라버스는 한 단위 / 문제 목록)를 다시 내면 더하지 않고 교체합니다 (#83):
+ *  - 실라버스 계열: 그 과목의 챕터·단원과, 옛 단원에 묶인 문제 자료·문항까지 지우고 새 결과 저장 (경고로 알림)
+ *  - 문제 목록: 그 과목의 문제 자료·문항만 교체 (단원은 그대로)
+ *  - 지울 것이 있는데 그 과목에 실행 기록·블록이 있으면 409(COURSE_HAS_RECORDS → COURSE_HAS_BLOCKS 순, #80과 같은 판정).
+ *    지울 것이 없으면(처음 제출, 계획 후 문제 목록 첫 제출) 지금처럼 더함
+ *  - 원문은 지우지 않음. 저장 시점은 지금과 같음(잠금 밖 사전 확인 뒤·LLM 전, 잠금 없음) — LLM 실패·잠금 안 409여도 남음
+ *
+ * 동시성(#84, buildInitialPlan과 같은 재확인 패턴): ① 과목·교체 가능 여부를 잠금 밖에서 빠르게 확인(LLM 비용 전에 실패)
+ * ② LLM은 잠금 밖 ③ repo.replaceCourseSource가 소유자 잠금 안에서 404·409·validatePlanData를 최신 상태로 다시 확인하고 교체.
+ * 구현 가정: 같은 과목 동시 재제출은 병합하지 않고 직렬화 — 나중에 커밋한 결과가 이김.
+ * 지울 수 있는 과목엔 블록이 없으므로 재계획하지 않음.
+ */
 export async function submitExternalSource(
   repo: Repository,
   agent: SwanAgent,
   ownerId: string,
   input: { course_id: string; kind: ExternalSourceKind; text: string },
-) {
+): Promise<SourceSubmitResult> {
   const course = await repo.getCourse(ownerId, input.course_id);
+  const plan = await repo.loadPlanData(ownerId);
+  const { removed, kept } = splitForReplacement(plan, course.course_id, input.kind);
+  if (hasReplacementTargets(removed)) assertSourceReplaceable(await repo.courseActivity(ownerId, course.course_id));
+
   const source_id = await repo.saveExternalSource(ownerId, course.course_id, input.kind, input.text);
-  const ctx = contextOf(await repo.loadPlanData(ownerId));
+  // 에이전트에는 교체될 행을 뺀 맥락을 넘김 — 검증 래퍼의 (ctx + 결과) 검증과 mock의 display_order 이어 붙이기가
+  // 지워질 옛 단원·문항을 기준으로 하지 않게 함. 다른 과목 데이터는 참조 맥락으로 그대로.
+  const ctx = contextOf(kept);
+
   if (input.kind === "RECALL_PROBLEM_LIST") {
     const out = await agent.parseProblemList(course, input.text, ctx);
-    await repo.savePlanAdditions(ownerId, { problemSets: out.problemSets, questions: out.questions });
-    return { source_id, kind: input.kind, problemSets: out.problemSets, questions: out.questions, warnings: out.warnings };
+    const res = await repo.replaceCourseSource(ownerId, course.course_id, { kind: input.kind, problemSets: out.problemSets, questions: out.questions });
+    return {
+      source_id,
+      kind: input.kind,
+      problemSets: out.problemSets,
+      questions: out.questions,
+      warnings: [...out.warnings, ...(res.kept_existing ? [EMPTY_RESULT_KEPT_WARNING] : [])],
+      removed: res.removed,
+    };
   }
   const out = await agent.parseSyllabus(course, input.kind, input.text, ctx);
-  await repo.savePlanAdditions(ownerId, { chapters: out.chapters, units: out.units });
-  return { source_id, kind: input.kind, chapters: out.chapters, units: out.units, warnings: out.warnings };
+  const res = await repo.replaceCourseSource(ownerId, course.course_id, { kind: input.kind, chapters: out.chapters, units: out.units });
+  return {
+    source_id,
+    kind: input.kind,
+    chapters: out.chapters,
+    units: out.units,
+    warnings: [
+      ...out.warnings,
+      ...(res.removed.problem_sets > 0 ? [PROBLEM_LIST_REMOVED_WARNING] : []),
+      ...(res.kept_existing ? [EMPTY_RESULT_KEPT_WARNING] : []),
+    ],
+    removed: res.removed,
+  };
 }
 
 // ───────────────────────── F04 최초 계획 ─────────────────────────
@@ -114,6 +275,11 @@ export async function submitExternalSource(
  * 최초 블록 구성(LLM) → 저장 → 재계획(코드).
  * 구현 가정: 최초 계획은 과목당 한 번 — 이미 블록이 있는 과목은 대상이 아님 (추가 학습은 F09 경로).
  * course_ids가 없으면 블록이 아직 없는 모든 과목이 대상.
+ *
+ * 동시성(#71): ① 대상 확인과 ② LLM 호출은 잠금 밖(빠른 실패, LLM이 다른 요청을 막지 않게).
+ * ③ 잠금 안에서 최신 계획을 다시 읽어 대상 과목이 그사이 사라졌거나(404) 계획이 생겼으면(409) 저장하지 않고,
+ * 아니면 저장과 재계획을 한 트랜잭션으로 → 동시에 두 번 와도 블록은 한 벌, 재계획이 실패하면 블록도 저장되지 않음.
+ * 구현 가정: request_id가 없어 재전송을 구분할 수 없으므로 실패 후 다시 요청하면 LLM을 다시 부름.
  */
 export async function buildInitialPlan(
   repo: Repository,
@@ -123,8 +289,33 @@ export async function buildInitialPlan(
   now: Date = new Date(),
 ): Promise<ScheduleView> {
   const plan = await repo.loadPlanData(ownerId);
-  const planned = new Set(plan.tasks.map((t) => t.course_id));
+  const targets = pickInitialTargets(plan, courseIds);
 
+  // 에이전트에는 대상 과목의 데이터만 넘깁니다
+  const ids = new Set(targets.map((c) => c.course_id));
+  const ctx = contextForCourses(plan, targets);
+
+  const courseOfChapter = new Map(ctx.chapters.map((c) => [c.chapter_id, c.course_id]));
+  const scoped = new Set(ctx.units.map((u) => courseOfChapter.get(u.chapter_id)));
+  const noScope = targets.filter((c) => !scoped.has(c.course_id));
+  if (noScope.length > 0) {
+    throw new ConflictError(`학습범위가 없는 과목이 있습니다: ${noScope.map((c) => c.name).join(", ")}. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요`);
+  }
+
+  const out = await agent.buildInitialTasks(ctx);
+
+  return repo.runExclusive(ownerId, async (r) => {
+    // LLM을 기다리는 사이 같은 과목의 최초 계획이 먼저 저장됐을 수 있으므로 최신 상태로 다시 확인
+    pickInitialTargets(await r.loadPlanData(ownerId), [...ids]);
+    // 학습범위가 그사이 바뀌어 옛 단원을 가리키면 savePlanAdditions의 validatePlanData가 거부(422)
+    await r.savePlanAdditions(ownerId, { tasks: out.tasks, taskMeta: out.meta });
+    return replanLocked(r, ownerId, now);
+  });
+}
+
+/** 최초 계획 대상 과목: 지정한 과목은 존재(404)·계획 없음(409)을 확인, 없으면 계획 없는 모든 과목 */
+function pickInitialTargets(plan: PlanData, courseIds: string[] | undefined): Course[] {
+  const planned = new Set(plan.tasks.map((t) => t.course_id));
   let targets: Course[];
   if (courseIds && courseIds.length > 0) {
     targets = [...new Set(courseIds)].map((id) => {
@@ -137,38 +328,251 @@ export async function buildInitialPlan(
     targets = plan.courses.filter((c) => !planned.has(c.course_id));
   }
   if (targets.length === 0) throw new ConflictError("계획을 새로 만들 과목이 없습니다 (과목을 먼저 등록하거나, 이미 계획이 있습니다)");
+  return targets;
+}
 
-  // 에이전트에는 대상 과목의 데이터만 넘깁니다
-  const ids = new Set(targets.map((c) => c.course_id));
-  const chapters = plan.chapters.filter((c) => ids.has(c.course_id));
-  const chapterIds = new Set(chapters.map((c) => c.chapter_id));
-  const units = plan.units.filter((u) => chapterIds.has(u.chapter_id));
-  const problemSets = plan.problemSets.filter((p) => ids.has(p.course_id));
-  const setIds = new Set(problemSets.map((p) => p.problem_set_id));
-  const questions = plan.questions.filter((q) => setIds.has(q.problem_set_id));
+// ───────────────────────── F09 추가 블록 요청 ─────────────────────────
 
-  const courseOfChapter = new Map(chapters.map((c) => [c.chapter_id, c.course_id]));
-  const scoped = new Set(units.map((u) => courseOfChapter.get(u.chapter_id)));
-  const noScope = targets.filter((c) => !scoped.has(c.course_id));
-  if (noScope.length > 0) {
-    throw new ConflictError(`학습범위가 없는 과목이 있습니다: ${noScope.map((c) => c.name).join(", ")}. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요`);
+/** 구현 가정(§11 추가 요청 통제, 이슈 #82 제안): 한 요청으로 만드는 새 블록 최대 10개. 텍스트 상한은 db의 EXTRA_TEXT_MAX(2,000자) */
+export const EXTRA_MAX_NEW_TASKS = 10;
+/** 구현 가정(이슈 #82 제안): 에이전트가 새 블록을 하나도 만들지 않으면 200 + 이 문구 */
+export const EXTRA_EMPTY_MESSAGE = "추가할 블록이 없습니다";
+
+/** 에이전트 출력이 추가 요청 상한을 넘음 → 422 EXTRA_LIMIT, 아무것도 저장하지 않음 */
+export class ExtraRequestLimitError extends Error {
+  constructor(
+    public readonly count: number,
+    public readonly max: number = EXTRA_MAX_NEW_TASKS,
+  ) {
+    super(`한 번의 추가 요청으로 만들 수 있는 블록은 최대 ${max}개입니다 (에이전트 출력 ${count}개). 요청을 나눠 보내세요`);
+  }
+}
+
+export interface ExtraRequestResult {
+  request_id: string;
+  /** 같은 request_id 재전송이면 true (에이전트 재호출·저장·재계획 없음) */
+  duplicate: boolean;
+  /** 빈 결과면 EXTRA_EMPTY_MESSAGE, 아니면 null */
+  message: string | null;
+  /** 이번 요청으로 만든 블록과 지금 상태(배정·보류 후보) — 생성 순서 그대로 */
+  added: AddedTask[];
+  schedule: ScheduleView;
+}
+
+/** 실패 기록용 진단 코드 (응답 형식은 toErrorResponse가 따로 정함) */
+function extraErrorCode(e: unknown): string {
+  if (e instanceof AgentOutputError) return "AGENT_OUTPUT";
+  if (e instanceof AgentInputError) return "AGENT_INPUT";
+  if (e instanceof ExtraRequestLimitError) return "EXTRA_LIMIT";
+  if (e instanceof PlanValidationError) return "PLAN_VALIDATION";
+  if (e instanceof LockTimeoutError) return "LOCK_TIMEOUT";
+  if (e instanceof NotFoundError) return "NOT_FOUND";
+  if (e instanceof ConflictError) return "CONFLICT";
+  return "INTERNAL";
+}
+
+/** 저장된 요청 기록 + 현재 일정으로 응답을 만듦 (조회만, 재계획 없음). 잠금 안이면 r로 부름 */
+async function extraResponse(
+  repo: Repository | LockedRepository,
+  ownerId: string,
+  record: Pick<ExtraRequestRecord, "request_id" | "task_ids">,
+  duplicate: boolean,
+  now: Date,
+  view?: ScheduleView,
+): Promise<ExtraRequestResult> {
+  const [plan, meta, schedule] = await Promise.all([
+    repo.loadPlanData(ownerId),
+    repo.listTaskMeta(ownerId),
+    view ? Promise.resolve(view) : getScheduleView(repo, ownerId, now),
+  ]);
+  return {
+    request_id: record.request_id,
+    duplicate,
+    message: record.task_ids.length === 0 ? EXTRA_EMPTY_MESSAGE : null,
+    added: describeAddedTasks(record.task_ids, schedule, summarizeTasks(plan, meta)),
+    schedule,
+  };
+}
+
+/**
+ * 추가 대상 과목: 지정하면 존재(404)·최초 계획 있음(409)을 확인, 없으면 최초 계획이 있는 모든 과목(하나도 없으면 409).
+ * 구현 가정: 최초 계획(Task)이 있는 과목만 — 계획 전에 추가 블록이 생기면 그 과목의 최초 계획(F04, 과목당 한 번)이 409로 막힘.
+ */
+function pickExtraTargets(plan: PlanData, courseId: string | null): Course[] {
+  const planned = new Set(plan.tasks.map((t) => t.course_id));
+  if (courseId) {
+    const c = plan.courses.find((x) => x.course_id === courseId);
+    if (!c) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+    if (!planned.has(courseId)) throw new ConflictError(`과목(${c.name})에는 아직 최초 계획이 없습니다. 최초 계획을 먼저 만드세요`);
+    return [c];
+  }
+  const targets = plan.courses.filter((c) => planned.has(c.course_id));
+  if (targets.length === 0) throw new ConflictError("최초 계획이 있는 과목이 없습니다. 최초 계획을 먼저 만드세요");
+  return targets;
+}
+
+/**
+ * 추가 블록 요청 (F09, #82): 새 블록 구성(LLM) → 저장 → 재계획(코드, §4.5 트리거 "새 블록 추가").
+ * 기존 블록의 잔여율·메모·실행 기록은 바꾸지 않음(삽입만 하는 savePlanAdditions, 래퍼의 NOT_FRESH가 새 블록 잔여 100·메모 null 강제).
+ * 새 블록도 같은 시간 제약(60분·10% 여유·지난 시간 제외)으로 스케줄러가 배치하고, 자리가 없으면 보류 후보(정상 응답, §9-9).
+ *
+ * 같은 request_id(사용자별) 재전송은 extra_request 기록으로 판정 — 에이전트를 다시 부르지 않음:
+ *  완료(빈 결과 포함) → 처음 만든 task_ids + 현재 일정(duplicate) / 처리 중 → 409 REQUEST_IN_PROGRESS /
+ *  실패 → 다시 시도(attempt + 1) / 내용이 다름 → 409 REQUEST_ID_REUSED
+ *
+ * 동시성(#84): ①~③ 확인과 ⑤ LLM은 잠금 밖. ⑦ 잠금 안에서 기록이 아직 내 시도(PENDING·attempt)인지 다시 확인하고,
+ * 블록 저장(최신 계획 기준 validatePlanData 재확인) + 완료 표시 + 재계획을 한 트랜잭션으로 — 하나라도 실패하면 모두 롤백.
+ * 구현 가정: 같은 사용자의 다른 request_id 동시 요청은 병합하지 않고 잠금 순서대로, 늦은 쪽이 검증에 걸리면(같은 차수 등) 422.
+ * 실패하면 아무것도 저장하지 않았으므로 같은 request_id로 다시 보내면 최신 계획으로 다시 만듦.
+ */
+export async function requestExtraBlocks(
+  repo: Repository,
+  agent: SwanAgent,
+  ownerId: string,
+  body: ExtraRequestInput,
+  now: Date = new Date(),
+): Promise<ExtraRequestResult> {
+  // ① 입력 검증 (라우트 밖에서 불려도)
+  const input = ExtraRequestInput.parse(body);
+
+  // ② 빠른 재사용: 완료된 요청이면 에이전트·잠금 없이 결과 반환 (PENDING·FAILED는 ④가 판정)
+  const prev = await repo.getExtraRequest(ownerId, input.request_id);
+  if (prev) {
+    assertSameExtraRequest(prev, input);
+    if (prev.status === "COMPLETED") return extraResponse(repo, ownerId, prev, true, now);
   }
 
-  const out = await agent.buildInitialTasks({ courses: targets, chapters, units, problemSets, questions });
-  await repo.savePlanAdditions(ownerId, { tasks: out.tasks, taskMeta: out.meta });
-  return replan(repo, ownerId, now);
+  // ③ 사전 확인 (LLM 비용 전에 실패, 기록을 만들지 않음)
+  const plan = await repo.loadPlanData(ownerId);
+  const targets = pickExtraTargets(plan, input.course_id);
+  const targetIds = new Set(targets.map((c) => c.course_id));
+
+  // ④ 접수 (같은 사용자의 접수는 잠금으로 직렬화)
+  const claim = await repo.claimExtraRequest(ownerId, input, now.toISOString());
+  if (claim.state === "COMPLETED") return extraResponse(repo, ownerId, claim.record, true, now);
+  const { attempt } = claim;
+
+  // 이후 실패는 모두 실패 표시(best-effort) 후 다시 던짐 — catch는 runExclusive 콜백 밖이어야 함
+  // (콜백 안에서는 바깥 repo를 쓸 수 없고, 롤백될 트랜잭션에 쓴 FAILED는 남지 않음)
+  try {
+    // ⑤ LLM (잠금 밖): 대상 과목의 맥락과 기존 블록만
+    const ctx = contextForCourses(plan, targets);
+    const existing = plan.tasks.filter((t) => targetIds.has(t.course_id));
+    const out = await agent.buildExtraTasks(ctx, existing, input.text);
+
+    // ⑥ 코드 상한·소속 검사 (저장 전)
+    if (out.tasks.length > EXTRA_MAX_NEW_TASKS) throw new ExtraRequestLimitError(out.tasks.length);
+    if (input.course_id) {
+      // 안전장치: 좁힌 맥락 때문에 보통은 래퍼의 validatePlanData(MISSING_REF)가 먼저 거름
+      const wrong = out.tasks.filter((t) => t.course_id !== input.course_id);
+      if (wrong.length > 0) {
+        throw new AgentOutputError(
+          "buildExtraTasks",
+          wrong.map((t) => ({ code: "WRONG_COURSE" as const, id: t.task_id, message: `요청한 과목이 아닌 과목(${t.course_id})의 블록입니다` })),
+        );
+      }
+    }
+
+    // ⑦ 잠금 안: 최신 상태로 다시 확인 → 저장 + 완료 표시 + 재계획 (한 트랜잭션)
+    return await repo.runExclusive(ownerId, async (r) => {
+      const row = await r.getExtraRequest(ownerId, input.request_id);
+      // LLM을 기다리는 사이 데모 초기화로 기록이 지워짐 → 저장하지 않음
+      if (!row) throw new ConflictError("추가 요청 기록이 지워졌습니다 (데모 초기화 등). 새 요청으로 다시 보내세요");
+      // 임대 만료로 이어받은 다른 시도가 먼저 끝냄 → 이번 결과는 버리고 그 결과를 돌려줌
+      if (row.status === "COMPLETED") return extraResponse(r, ownerId, row, true, now);
+      if (row.status !== "PENDING" || row.attempt !== attempt) {
+        throw new ConflictError("다른 시도가 이 추가 요청을 이어받았습니다. 같은 요청 ID로 다시 보내면 결과를 받습니다");
+      }
+
+      if (out.tasks.length === 0) {
+        // 새 블록 없음 = 재계획 트리거 아님 → 배정 ID 그대로
+        const done = await r.completeExtraRequest(ownerId, input.request_id, attempt, [], now.toISOString());
+        return extraResponse(r, ownerId, done, false, now);
+      }
+      // 최신 계획 기준 validatePlanData 재확인 — 그사이 같은 차수가 생겼으면 PlanValidationError(422)
+      await r.savePlanAdditions(ownerId, { tasks: out.tasks, taskMeta: out.meta });
+      const done = await r.completeExtraRequest(ownerId, input.request_id, attempt, out.tasks.map((t) => t.task_id), now.toISOString());
+      const view = await replanLocked(r, ownerId, now);
+      return extraResponse(r, ownerId, done, false, now, view);
+    });
+  } catch (e) {
+    await repo.failExtraRequest(ownerId, input.request_id, attempt, extraErrorCode(e)).catch(() => {});
+    throw e;
+  }
 }
 
 // ───────────────────────── F07 수행률 ─────────────────────────
 
 /**
- * 수행률 응답 적용(코드, applyProgress) → 새로 적용됐으면 재계획 (§4.5 트리거 "태스크 종료").
- * 같은 request_id 재전송은 한 번만 적용하고(duplicate: true) 재계획도 다시 하지 않습니다.
+ * 수행률 응답 적용(코드, applyProgress) → 재계획 (§4.5 트리거 "태스크 종료").
+ * 같은 request_id 재전송은 한 번만 적용하고(duplicate: true) 잔여율·기록은 그대로지만, 재계획은 다시 합니다 —
+ * 앞 요청이 수행률만 저장하고 재계획에서 실패했을 수 있음(#74). 재계획은 코드라 다시 해도 결과가 같음.
+ * 구현 가정: 수행률 확정과 재계획은 별도 트랜잭션 — 재계획이 실패해도 사용자의 명시적 수행 응답은 잃지 않음.
+ * 두 단계 모두 소유자 잠금 안(submitProgress가 스스로 잠금)이라, 재전송은 항상 앞 요청이 끝난 뒤 수행률이 반영된 상태에서 재계획.
  */
 export async function submitProgressAndReplan(repo: Repository, ownerId: string, submission: ProgressSubmission, now: Date = new Date()) {
   const result = await repo.submitProgress(ownerId, submission);
-  const scheduleView = result.duplicate ? await getScheduleView(repo, ownerId, now) : await replan(repo, ownerId, now);
+  const scheduleView = await replan(repo, ownerId, now);
   return { ...result, schedule: scheduleView };
+}
+
+// ───────────────────────── F07·§4.7 하루 정리 (#88) ─────────────────────────
+
+export interface ReviewResponse {
+  request_id: string;
+  /** 같은 request_id·같은 내용 재전송이면 true (적용·재계획 없음, schedule은 현재 조회) */
+  duplicate: boolean;
+  /** 요청 순서. review_status는 이 기록으로 본 그 배정의 상태 (0% → CONFIRMED_ZERO, 양수 → RECORDED) */
+  items: { block_id: string; task_id: string; review_status: ReviewStatus; record: ProgressRecord }[];
+  schedule: ScheduleView;
+}
+
+/**
+ * 하루 정리: 지난 배정 여러 건의 명시적 수행률(안 했으면 0%)을 한 번에 적용(코드, recordProgress) → 재계획 한 번(§4.5 "전날 미처리 과업 정리").
+ * 0% 항목의 블록은 잔여율 그대로(완료 아님) 앞으로의 가용시간에 다시 배치되고(지난 구간 재사용 없음 — 스케줄러가 now로 자름),
+ * 자리가 없으면 보류 후보(보류 ≠ 삭제).
+ * 구현 가정: 미응답 자동 0%·다음 날 잠금·알림 강제는 하지 않음 (§11 하루 정리 UX 미정) — 응답하지 않은 지난 배정은 UNRECORDED로 남음.
+ * 구현 가정: 저장 + 재계획을 한 잠금 트랜잭션(#84) — 재계획이 실패하면 정리도 롤백되어 같은 request_id로 다시 보내면 처음부터 적용.
+ * 단건 수행률(submitProgressAndReplan, #74)은 별도 트랜잭션이지만, 여기서는 여러 항목 + 재계획 한 번을 원자적으로 묶고
+ * 재전송(duplicate)은 앞 요청이 재계획까지 커밋했으므로 재계획 없이 현재 일정만 돌려줌.
+ */
+export async function submitDailyReview(repo: Repository, ownerId: string, input: ReviewInput, now: Date = new Date()): Promise<ReviewResponse> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const res = await r.submitReview(ownerId, input, now.toISOString());
+    const schedule = res.duplicate ? await getScheduleView(r, ownerId, now) : await replanLocked(r, ownerId, now);
+    return {
+      request_id: res.request_id,
+      duplicate: res.duplicate,
+      items: res.items.map((i) => ({ ...i, review_status: reviewStatusOf([i.record.progress_percent]) })),
+      schedule,
+    };
+  });
+}
+
+// ───────────────────────── 가용시간 ─────────────────────────
+
+/**
+ * 가용시간 교체 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
+ * 구현 가정: 저장과 재계획을 한 트랜잭션으로 — 재계획이 실패하면 가용시간도 바뀌지 않아 그대로 다시 요청하면 됨.
+ */
+export async function saveAvailabilityAndReplan(
+  repo: Repository,
+  ownerId: string,
+  windows: WindowInput[],
+  now: Date = new Date(),
+): Promise<{ windows: AvailabilityWindow[]; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const saved = await r.replaceAvailability(ownerId, windows);
+    return { windows: saved, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/**
+ * 메모만 수정 — 수행률 기록·잔여율·배정·보류 후보·재계획 모두 그대로 (§4.5, §10.2 "메모만 수정").
+ * 실행 중 세션과 무관하게 수정 가능. 한 행 갱신이라 의도적으로 runExclusive 밖(#84) — 메모 저장이 재계획 대기열 뒤에서 409를 받지 않게.
+ */
+export async function updateTaskNote(repo: Repository, ownerId: string, taskId: string, input: ResumeNoteUpdate): Promise<{ task: Task }> {
+  return { task: await repo.updateResumeNote(ownerId, taskId, input.note) };
 }
 
 // ───────────────────────── S04 과업 상세 ─────────────────────────

@@ -1,5 +1,5 @@
 // F01 과목 등록·조회: GET /api/courses, POST /api/courses {name, exam_date: YYYY-MM-DD, priority_level?}
-// TODO(백엔드 파트): 과목 수정·삭제 API 없음 (시험일·중요도 변경은 재계획 트리거가 되어야 함)
+// 수정·삭제는 /api/courses/:courseId (PATCH·DELETE)
 import { CourseInput } from "@swan/contracts";
 import { handler, readJson } from "@/lib/server/http";
 import { currentUserId, getRepo } from "@/lib/server/repo";

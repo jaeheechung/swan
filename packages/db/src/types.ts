@@ -5,13 +5,29 @@
  * 배정·실행 세션·수행률 기록 등입니다. 팀 확정 전이므로 packages/contracts에 넣지 않습니다.
  * 저장소 계층은 DB 결과를 이 zod 스키마로 검증한 뒤 돌려줍니다.
  */
-import { Id, RemainingPercent } from "@swan/contracts";
+import { Course, Id, PriorityLevel, RemainingPercent } from "@swan/contracts";
 import { z } from "zod";
 
 const IsoDateTime = z.iso.datetime({ offset: true });
 
 export const ExternalSourceKind = z.enum(["SYLLABUS", "PSEUDO_SYLLABUS", "RECALL_PROBLEM_LIST"]);
 export type ExternalSourceKind = z.infer<typeof ExternalSourceKind>;
+
+/**
+ * 과목 수정 입력 (F01, PATCH /api/courses/:courseId). 보낸 필드만 바꿈.
+ * CourseInput.partial()은 쓰지 않음 — zod 4에서 priority_level 기본값(NORMAL)이 partial 뒤에도 채워져,
+ * 이름만 바꿔도 HIGH 과목이 NORMAL로 초기화되고 중요도가 "바뀐" 것으로 보여 재계획까지 돔.
+ * 이름·시험일 검증은 공통 Course 스키마 조각을 그대로 재사용 (#76 날짜 검증 수정이 자동 반영됨).
+ * 구현 가정: 빈 객체·알 수 없는 키(course_id·owner_id 등)·null 값은 거부(400).
+ */
+export const CourseUpdate = z
+  .strictObject({
+    name: Course.shape.name.optional(),
+    exam_date: Course.shape.exam_date.optional(),
+    priority_level: PriorityLevel.optional(),
+  })
+  .refine((o) => Object.values(o).some((v) => v !== undefined), "바꿀 항목(name·exam_date·priority_level)을 하나 이상 보내세요");
+export type CourseUpdate = z.infer<typeof CourseUpdate>;
 
 /** 구현 가정: 7번 Task에 없는 계획용 보조값 */
 export const TaskPlanMeta = z.object({
@@ -74,11 +90,25 @@ export const ProgressSubmission = z.object({
   request_id: z.string().min(8).max(100),
   task_id: Id,
   session_id: Id.nullable().default(null),
+  /**
+   * 이 응답이 어느 시각별 배정에 대한 것인지 (선택, #88). 타이머 없이 낸 수행률도 배정에 연결해 하루 정리에서
+   * 같은 배정을 다시 적용하지 않게 함. 세션에 배정이 있으면 그 값과 같아야 함(다르면 409). 생략하면 세션의 배정을 씀
+   */
+  block_id: Id.nullable().default(null),
   /** 현재 잔여분 기준 0~100 정수 (1%p 단위) */
   progress_percent: z.number().int().min(0).max(100),
   note: z.string().max(2000).nullable().default(null),
 });
 export type ProgressSubmission = z.input<typeof ProgressSubmission>;
+
+/**
+ * 메모만 수정 요청 (§10.2 "메모만 수정", PATCH /api/tasks/:taskId/note).
+ * 구현 가정: 상한은 ProgressSubmission.note와 같은 2,000자(trim 전 원문 기준), 빈 값·공백만이면 null로 지움.
+ * 구현 가정: note 키는 필수 — 빈 본문({})으로 기존 메모가 실수로 지워지지 않게 (§8 "메모를 쓰지 않았다고 자동 삭제하지 않음").
+ * 구현 가정: 다른 키(progress_percent 등)가 섞이면 거부 — 수행률이 반영됐다고 오해하지 않도록.
+ */
+export const ResumeNoteUpdate = z.strictObject({ note: z.string().max(2000).nullable() });
+export type ResumeNoteUpdate = z.infer<typeof ResumeNoteUpdate>;
 
 /** 구현 가정: 수행률 응답 기록 (Data §11·§12 참고안) */
 export const ProgressRecord = z.object({
@@ -86,6 +116,8 @@ export const ProgressRecord = z.object({
   request_id: z.string(),
   task_id: Id,
   session_id: Id.nullable(),
+  /** 이 응답이 가리키는 시각별 배정 (#88). 배정이 지워졌거나 task 단위 응답이면 null */
+  block_id: Id.nullable(),
   progress_percent: z.number().int().min(0).max(100),
   remaining_before: RemainingPercent,
   remaining_after: RemainingPercent,
@@ -93,3 +125,83 @@ export const ProgressRecord = z.object({
   created_at: IsoDateTime,
 });
 export type ProgressRecord = z.infer<typeof ProgressRecord>;
+
+// ───────────────────────── 추가 블록 요청 (F09, #82) ─────────────────────────
+
+/** 구현 가정(§11 추가 요청 통제, 이슈 #82 제안): 요청 텍스트 상한 2,000자 (trim 후, 메모 상한과 같음) */
+export const EXTRA_TEXT_MAX = 2000;
+
+/**
+ * 추가 블록 요청 (사용자 입력, POST /api/extra-requests).
+ * 구현 가정: request_id는 사용자마다 따로(같은 사용자 안에서만 유일), 형식은 ProgressSubmission과 같은 8~100자.
+ * course_id를 생략·null로 보내면 최초 계획이 있는 과목 전체가 맥락. 다른 키는 거부(400).
+ */
+export const ExtraRequestInput = z.strictObject({
+  request_id: z.string().min(8).max(100),
+  text: z.string().trim().min(1, "추가 요청 내용이 비어 있습니다").max(EXTRA_TEXT_MAX),
+  course_id: z
+    .string()
+    .min(1)
+    .max(200)
+    .nullish()
+    .transform((v) => v ?? null),
+});
+export type ExtraRequestInput = z.input<typeof ExtraRequestInput>;
+export type ParsedExtraRequest = z.output<typeof ExtraRequestInput>;
+
+export const ExtraRequestStatus = z.enum(["PENDING", "COMPLETED", "FAILED"]);
+export type ExtraRequestStatus = z.infer<typeof ExtraRequestStatus>;
+
+/** 구현 가정: 추가 블록 요청 기록 (§8.8 "추가 블록 요청" 참고안) */
+export const ExtraRequestRecord = z.object({
+  request_id: z.string(),
+  text: z.string(),
+  course_id: Id.nullable(),
+  status: ExtraRequestStatus,
+  attempt: z.number().int().positive(),
+  /** 이번 요청으로 만든 Task ID (순서 보존). COMPLETED일 때만 의미 */
+  task_ids: z.array(Id),
+  error_code: z.string().nullable(),
+  claimed_at: IsoDateTime,
+  completed_at: IsoDateTime.nullable(),
+  created_at: IsoDateTime,
+});
+export type ExtraRequestRecord = z.infer<typeof ExtraRequestRecord>;
+
+// ───────────────────────── 하루 정리 (F07·§4.7, #88) ─────────────────────────
+
+/**
+ * 지난 배정(end ≤ now)의 기록 상태. 그 배정에 연결된(progress_record.block_id) 수행률 기록으로만 판정.
+ *  - RECORDED: 수행률이 0보다 큰 기록이 하나라도 있음
+ *  - CONFIRMED_ZERO: 기록이 있고 모두 0% — 사용자가 명시적으로 "안 했음"을 확인 (잔여율 유지, 완료 아님)
+ *  - UNRECORDED: 연결된 기록 없음 = 결과 미확인 (확인된 미수행 아님, §4.7). 구현 가정: 자동 0%·잠금·알림 없음
+ */
+export const ReviewStatus = z.enum(["RECORDED", "CONFIRMED_ZERO", "UNRECORDED"]);
+export type ReviewStatus = z.infer<typeof ReviewStatus>;
+
+/** 구현 가정(#88): 한 번의 하루 정리로 보낼 수 있는 배정 수 상한 (하루 배정 수보다 충분히 큼, 과도한 트랜잭션 방지) */
+export const REVIEW_ITEMS_MAX = 50;
+
+export const ReviewItem = z.strictObject({
+  block_id: Id,
+  /** 그 배정에서 한 이번 수행률 — 현재 잔여분 기준 0~100 정수. 안 했으면 0 (잔여율 유지) */
+  progress_percent: z.number().int().min(0).max(100),
+  /** 비거나 생략하면 기존 메모 유지 (recordProgress 규칙) */
+  note: z.string().max(2000).nullish().transform((v) => v ?? null),
+});
+
+/**
+ * 하루 정리 요청 (POST /api/review). 지난 배정마다 명시적으로 이번 수행률을 응답(했으면 n%, 안 했으면 0%).
+ * 구현 가정: request_id는 사용자별(같은 사용자 안에서만 유일, #82와 같은 원칙), 8~100자. 다른 키는 거부(400).
+ */
+export const ReviewInput = z
+  .strictObject({
+    request_id: z.string().min(8).max(100),
+    items: z.array(ReviewItem).min(1, "정리할 배정을 하나 이상 보내세요").max(REVIEW_ITEMS_MAX),
+  })
+  .refine((v) => new Set(v.items.map((i) => i.block_id)).size === v.items.length, {
+    message: "같은 배정(block_id)이 두 번 들어 있습니다",
+    path: ["items"],
+  });
+export type ReviewInput = z.input<typeof ReviewInput>;
+export type ParsedReviewInput = z.output<typeof ReviewInput>;

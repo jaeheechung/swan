@@ -2,7 +2,7 @@
 // 구현 가정: Google Calendar 연동 대신 수동 입력 (§11 캘린더 연동 세부 미정). TODO(백엔드 파트): 캘린더 연동 시 교체
 import { z } from "zod";
 import { handler, readJson } from "@/lib/server/http";
-import { replan } from "@/lib/server/planning";
+import { saveAvailabilityAndReplan } from "@/lib/server/planning";
 import { currentUserId, getRepo } from "@/lib/server/repo";
 
 // 요청마다 DB를 읽으므로 정적 생성하지 않음 (next build가 DB에 접속하지 않도록)
@@ -25,11 +25,9 @@ export const GET = handler(async () => {
   return Response.json({ windows: await getRepo().listAvailability(userId) });
 });
 
-/** 가용시간 변경은 재계획 트리거 (§4.5 "캘린더 일정 변경") */
+/** 가용시간 변경은 재계획 트리거 (§4.5 "캘린더 일정 변경"). 저장과 재계획은 한 트랜잭션 (#84) */
 export const PUT = handler(async (req) => {
   const { windows } = await readJson(req, Body);
   const userId = await currentUserId();
-  const repo = getRepo();
-  const saved = await repo.replaceAvailability(userId, windows);
-  return Response.json({ windows: saved, schedule: await replan(repo, userId) });
+  return Response.json(await saveAvailabilityAndReplan(getRepo(), userId, windows));
 });
