@@ -5,7 +5,6 @@
  * TODO(LLM 파트): 실제 구현으로 교체
  *   - parseSyllabus / parseProblemList: 외부 AI 아웃풋 텍스트를 실제로 해석 (F02·F03)
  *   - buildInitialTasks: 활동·차수·반복 횟수·수행 지침을 LLM이 구성 (F04)
- *   - buildExtraTasks: 사용자 요청을 해석해 새 블록 구성 (F09)
  *   ID는 LLM 출력이 아니라 코드(newId)로 부여하세요.
  */
 import { randomUUID } from "node:crypto";
@@ -154,21 +153,5 @@ export function createMockAgent(opts: MockAgentOptions = {}): SwanAgent {
       return { tasks, meta: metas } satisfies BuildTasksResult;
     },
 
-    async buildExtraTasks(ctx, existing, userRequest) {
-      // 고정 예시: 첫 과목의 첫 단원을 한 차수 더 인출 연습 (요청 내용은 지침에만 남김)
-      const course = ctx.courses[0];
-      const unit = course ? unitsOfCourse(ctx, course.course_id)[0] : undefined;
-      if (!course || !unit) return { tasks: [], meta: [] };
-      const sameSeries = existing.filter(
-        (t) => t.activity === "RECALL" && t.items.length === 1 && t.items[0]!.scope_ref.kind === "UNIT" && t.items[0]!.scope_ref.id === unit.unit_id,
-      );
-      const series_id = sameSeries[0]?.series_id ?? newId("series");
-      const round_no = Math.max(0, ...sameSeries.map((t) => t.round_no)) + 1;
-      const t = makeTask(course, "RECALL", "EXTRA", [{ kind: "UNIT", id: unit.unit_id }], { series_id, round_no, required_unit_ids: [unit.unit_id] });
-      return {
-        tasks: [t],
-        meta: [meta(t, 30, `${unit.name} 추가 인출 연습 (요청: ${userRequest.trim().slice(0, 100)})`, "사용자 추가 요청")],
-      };
-    },
   };
 }

@@ -67,17 +67,6 @@ describe("mock 에이전트 (고정 예시, 명세 §8 형태)", () => {
     expect(meta.map((m) => m.task_id).sort()).toEqual(tasks.map((t) => t.task_id).sort());
     expect(meta.find((m) => m.task_id === recall.task_id)?.instruction_text).toBe("2025년 기출 3·4·5번 풀이");
   });
-
-  it("추가 블록 요청: 기존 블록은 그대로, 같은 묶음이면 다음 차수", async () => {
-    const agent = createSwanAgent();
-    const ctx = await fullContext(agent);
-    const initial = (await agent.buildInitialTasks(ctx)).tasks;
-    const first = await agent.buildExtraTasks(ctx, initial, "바이노미얼 모델을 한 번 더 연습하고 싶어");
-    expect(first.tasks).toHaveLength(1);
-    expect(first.tasks[0]).toMatchObject({ activity: "RECALL", tier: "EXTRA", round_no: 1 });
-    const second = await agent.buildExtraTasks(ctx, [...initial, ...first.tasks], "한 번 더");
-    expect(second.tasks[0]).toMatchObject({ series_id: first.tasks[0]!.series_id, round_no: 2 });
-  });
 });
 
 describe("앱 에이전트(createSwanAgent)의 최초 과업은 규칙 기반 정책 (#110)", () => {
@@ -126,7 +115,7 @@ describe("앱 에이전트(createSwanAgent)의 최초 과업은 규칙 기반 �
       .rejects.toBeInstanceOf(AgentInputError);
   });
 
-  it("해석과 추가 요청은 아직 mock이다", async () => {
+  it("해석은 아직 mock이다", async () => {
     const agent = createSwanAgent();
     const syl = await agent.parseSyllabus(fe, "SYLLABUS", "아무 텍스트", empty());
     expect(syl.warnings.some((w) => w.startsWith("[mock]"))).toBe(true);
@@ -193,17 +182,17 @@ describe("출력 검증 (zod + validatePlanData) — 실패하면 에러", () =>
     expect((err as AgentOutputError).issues.map((i) => i.code)).toContain("MISSING_REF");
   });
 
-  it("기존 블록과 (series_id, round_no)가 겹치는 추가 블록은 거부", async () => {
+  it("(series_id, round_no)가 겹치는 블록은 거부", async () => {
     const ctx = await fullContext();
     const inner = createMockAgent();
-    const initial = (await inner.buildInitialTasks(ctx)).tasks;
     const agent = tampered({
-      async buildExtraTasks(c, existing, req) {
-        const r = await inner.buildExtraTasks(c, existing, req);
-        return { ...r, tasks: r.tasks.map((t) => ({ ...t, series_id: initial[0]!.series_id, round_no: 1 })) };
+      async buildInitialTasks(c) {
+        const r = await inner.buildInitialTasks(c);
+        const [first, second, ...rest] = r.tasks;
+        return { ...r, tasks: [first!, { ...second!, series_id: first!.series_id, round_no: first!.round_no }, ...rest] };
       },
     });
-    const err = await agent.buildExtraTasks(ctx, initial, "더").catch((e) => e);
+    const err = await agent.buildInitialTasks(ctx).catch((e) => e);
     expect((err as AgentOutputError).issues.map((i) => i.code)).toContain("DUPLICATE_SERIES_ROUND");
   });
 

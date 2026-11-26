@@ -43,7 +43,7 @@ export interface AgentIssue {
 
 export class AgentOutputError extends Error {
   constructor(
-    public readonly step: "parseSyllabus" | "readSyllabus" | "parseProblemList" | "buildInitialTasks" | "buildExtraTasks",
+    public readonly step: "parseSyllabus" | "readSyllabus" | "parseProblemList" | "buildInitialTasks",
     public readonly issues: AgentIssue[],
   ) {
     super(`에이전트 출력 검증 실패(${step}): ${issues.map((i) => i.message).join(" / ")}`);
@@ -189,11 +189,6 @@ export function withValidation(inner: SwanAgent): SwanAgent {
       return checkTasks("buildInitialTasks", ctx, [], await inner.buildInitialTasks(ctx, {
         intensity: parsed.data, ...(workloads.data?.length ? { unit_workloads: workloads.data } : {}),
       }));
-    },
-
-    async buildExtraTasks(ctx, existing, userRequest) {
-      if (!userRequest.trim()) throw new AgentInputError("추가 요청 내용이 비어 있습니다");
-      return checkTasks("buildExtraTasks", ctx, existing, await inner.buildExtraTasks(ctx, existing, userRequest));
     },
   };
 }

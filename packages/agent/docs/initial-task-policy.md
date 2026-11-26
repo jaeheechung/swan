@@ -2,7 +2,7 @@
 
 관련 이슈: #110 (부분 구현), #108, #109·#114 (학습 강도), #105, #91, #90.
 
-`createInitialTaskPreviewer().preview(context, request)`는 API·DB 없이 학습 자료에서 과업 초안을 만든다. 앱의 `createSwanAgent()`는 최초 과업(`buildInitialTasks`)을 이 정책으로 만든다(`rule-based.ts`). 해석(F02·F03)과 추가 요청(F09)은 아직 mock이다. 실제 LLM 연결 전이므로 #110 전체 완료를 의미하지 않는다.
+`createInitialTaskPreviewer().preview(context, request)`는 API·DB 없이 학습 자료에서 과업 초안을 만든다. 앱의 `createSwanAgent()`는 최초 과업(`buildInitialTasks`)을 이 정책으로 만든다(`rule-based.ts`). 해석(F02·F03)은 `LLM_PROVIDER=gemini`면 Gemini, 아니면 mock이다. 사용자 추가 요청(F09)은 결정 #172로 제거했다. 실제 LLM 연결 전이므로 #110 전체 완료를 의미하지 않는다.
 
 **앱에서의 현재 한계:** 기출 지정(`exam_set_ids`)을 저장할 곳이 없어(#91) 앱에서는 모든 문제 자료가 단원 연습문제로 처리된다. 기출문제풀이 과업은 생기지 않고, 문제는 1차 복습 지침에만 들어간다. 최초 생성 전 요청 입력(#105)도 없어 학습 분할 없이 만든다. 학습 강도는 앱 요청(`POST /api/plan {intensity}`, #155)을 그대로 따르고, 보내지 않으면 `STANDARD`다.
 
