@@ -1,15 +1,29 @@
 "use client";
-// S03 전체 과업 (최소 UI). 날짜와 별개로 과목 → 활동 → 블록. 부분 수행과 보류 후보는 동시에 표시될 수 있음 (§4.6)
-// TODO(프론트 파트): 디자인, 보류 내역 상세·후보 영향 표시(F10·F11)
+// S03 전체 과업 — 디자인: docs/design/stone (07 전체 과업)
+// 날짜와 별개로 과목(열) → 활동 → 블록(돌). 오른쪽 열은 보류(지우지 않고 옆에 놓아 둔 돌).
+// 부분 수행과 보류 후보는 동시에 표시될 수 있음 (§4.6). 보류 ≠ 삭제
+// TODO(프론트 파트): 보류 후보 영향 표시(F10·F11)
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
-import { ACTIVITY_LABEL, courseColor, formatDate, formatDurationWords, formatPercent, formatTime, HOLD_REASON_LABEL, PRIORITY_LABEL, TIER_LABEL } from "@/lib/client/format";
+import { ACTIVITY_LABEL, formatDate, formatDday, formatPercent, formatTime, HOLD_REASON_LABEL, kstDateKey, TIER_LABEL } from "@/lib/client/format";
 import type { getOverview } from "@/lib/server/planning";
+import { Stone } from "../stone";
+import { useCourseColor } from "../course-colors";
 
 type OverviewData = Awaited<ReturnType<typeof getOverview>>;
+type OverviewTask = OverviewData["courses"][number]["activities"][number]["tasks"][number];
+
+const LEGEND: { label: string; fill: number; memo?: boolean; hold?: boolean }[] = [
+  { label: "완료", fill: 1 },
+  { label: "일부", fill: 0.5 },
+  { label: "남음", fill: 0 },
+  { label: "메모 있음", fill: 0, memo: true },
+  { label: "보류", fill: 0, hold: true },
+];
 
 export default function Overview() {
+  const courseColor = useCourseColor();
   const [data, setData] = useState<OverviewData | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -20,77 +34,106 @@ export default function Overview() {
   if (error) return <div className="page"><p className="notice error">{error}</p></div>;
   if (!data) return <div className="page"><p className="muted">불러오는 중…</p></div>;
 
+  const todayKey = kstDateKey(data.now);
+  const holds = data.courses.flatMap((c) => c.activities.flatMap((a) => a.tasks.filter((t) => t.hold).map((t) => ({ course: c, task: t }))));
+
   return (
     <div className="page">
-      <header className="page-head">
-        <div>
-          <div className="eyebrow">S03</div>
-          <h1>전체 과업</h1>
-          <p className="sub">날짜와 별개로 과목 → 활동 → 블록 순으로 봅니다. 한 블록이 부분 수행이면서 보류 후보일 수 있어, 상태별 개수의 합은 블록 수보다 클 수 있습니다.</p>
-        </div>
-      </header>
+      <div className="legend">
+        {LEGEND.map((l) => (
+          <span key={l.label} className="legend-item">
+            <Stone seed={`legend-${l.label}`} size={14} fill={l.fill} memo={l.memo} hold={l.hold} />
+            {l.label}
+          </span>
+        ))}
+      </div>
+
       {data.courses.length === 0 && (
-        <div className="card empty">
-          <strong>과목이 없습니다</strong>
-          <p><Link href="/plan/new">계획 만들기</Link>에서 시작하세요.</p>
+        <div className="empty">
+          <strong>과목이 없어요</strong>
+          <p><Link href="/plan/new">계획</Link>에서 시작하세요.</p>
         </div>
       )}
-      {data.courses.map((c) => {
-        const all = c.activities.flatMap((a) => a.tasks);
-        const avg = all.length ? all.reduce((sum, t) => sum + t.completion_percent, 0) / all.length : 0;
-        return (
-          <section key={c.course_id} className="card" style={{ borderTop: `4px solid ${courseColor(c.course_id)}` }}>
-            <div className="card-head">
-              <div className="course-head">
-                <span className="dot" style={{ background: courseColor(c.course_id) }} />
-                <h2>{c.name}</h2>
-              </div>
-              <span className="muted small">시험 {c.exam_date} · 중요도 {PRIORITY_LABEL[c.priority_level]}</span>
-            </div>
-            <div className="row spread small"><span className="muted">평균 완료율</span><strong>{formatPercent(Math.round(avg * 100) / 100)}</strong></div>
-            <div className="bar good" style={{ marginTop: 4 }}><span style={{ width: `${avg}%` }} /></div>
-            <div className="counts">
-              <span className="badge">블록 {c.counts.tasks}</span>
-              <span className="badge done">완료 {c.counts.completed}</span>
-              <span className="badge partial">부분 수행 {c.counts.partially_done}</span>
-              <span className="badge hold">보류 후보 {c.counts.on_hold}</span>
-            </div>
-            {c.activities
-              .filter((a) => a.tasks.length > 0)
-              .map((a) => (
-                <div key={a.activity}>
-                  <h3><span className={`badge act-${a.activity}`}>{ACTIVITY_LABEL[a.activity]}</span></h3>
-                  <ul className="plain">
-                    {a.tasks.map((t) => (
-                      <li key={t.task_id} className="task-row">
-                        <div>
-                          <div className="row">
-                            <Link href={`/run/${t.task_id}`} className="title">{t.instruction_text ?? t.scope_labels.join(", ")}</Link>
-                            <span className="badge">{t.round_no}차</span>
-                            <span className="badge">{TIER_LABEL[t.tier]}</span>
-                            {t.is_completed && <span className="badge done">완료</span>}
-                            {t.is_partially_done && <span className="badge partial">부분 수행</span>}
-                            {t.hold && <span className="badge hold">보류 후보: {HOLD_REASON_LABEL[t.hold.reason]}</span>}
-                          </div>
-                          <div className="muted small">
-                            범위 {t.scope_labels.join(", ")} · 실제 학습 {formatDurationWords(t.active_seconds)}
-                            {t.next_block_start && <> · 다음 배정 {formatDate(t.next_block_start)} {formatTime(t.next_block_start)}</>}
-                            {t.future_block_count > 1 && <> 외 {t.future_block_count - 1}개</>}
-                          </div>
-                          {t.resume_note && <div className="small">📌 {t.resume_note}</div>}
-                        </div>
-                        <div>
-                          <div className="row spread small"><span className="muted">완료</span><strong>{formatPercent(t.completion_percent)}</strong></div>
-                          <div className={`bar${t.is_completed ? " good" : ""}`}><span style={{ width: `${t.completion_percent}%` }} /></div>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
+
+      <div className="tasks-grid" style={{ gridTemplateColumns: `repeat(${Math.max(1, data.courses.length)}, minmax(0, 1fr)) 300px` }}>
+        {data.courses.map((c) => {
+          const all = c.activities.flatMap((a) => a.tasks);
+          const avgRemain = all.length ? all.reduce((sum, t) => sum + (100 - t.completion_percent), 0) / all.length : 0;
+          return (
+            <section key={c.course_id} className="course-col">
+              <div className="course-top">
+                <div>
+                  <h2 className="course-name"><span className="dot big" style={{ background: courseColor(c.course_id) }} />{c.name}</h2>
+                  <span className="label">{c.exam_date.slice(5).replace("-", "월 ")}일 시험 · {formatDday(todayKey, c.exam_date)}</span>
                 </div>
-              ))}
-          </section>
-        );
-      })}
+                <div className="right">
+                  <strong className="course-pct num">{formatPercent(Math.round(avgRemain))}</strong>
+                  <span className="label">남은 분량</span>
+                </div>
+              </div>
+              {c.activities
+                .filter((a) => a.tasks.length > 0)
+                .map((a) => (
+                  <div key={a.activity} className="act-group">
+                    <div className="act-head">{ACTIVITY_LABEL[a.activity]}</div>
+                    <ul className="task-list">
+                      {a.tasks.map((t) => <TaskRow key={t.task_id} t={t} color={courseColor(c.course_id)} />)}
+                    </ul>
+                  </div>
+                ))}
+              <div className="hair-line" />
+              <span className="label num">
+                블록 {c.counts.tasks} · 완료 {c.counts.completed} · 일부 {c.counts.partially_done} · 보류 {c.counts.on_hold}
+              </span>
+            </section>
+          );
+        })}
+
+        <aside className="hold-col">
+          <div className="course-top">
+            <div>
+              <h2 className="course-name">보류</h2>
+              <span className="label">지우지 않고 옆에 놓아 둔 돌</span>
+            </div>
+            <strong className="course-pct num">{holds.length}</strong>
+          </div>
+          <ul className="hold-list">
+            {holds.map(({ course, task }) => (
+              <li key={task.task_id}>
+                <Stone seed={task.task_id} size={22} fill={task.completion_percent / 100} color={courseColor(course.course_id)} hold />
+                <div>
+                  <Link href={`/run/${task.task_id}`} className="task-title">{task.instruction_text ?? task.scope_labels.join(", ")}</Link>
+                  <span className="label">{course.name} · {ACTIVITY_LABEL[task.activity]} {task.round_no}차</span>
+                  <p className="small">{task.hold ? HOLD_REASON_LABEL[task.hold.reason] : ""}</p>
+                </div>
+              </li>
+            ))}
+            {holds.length === 0 && <li className="muted small">보류한 돌이 없어요</li>}
+          </ul>
+          <p className="label">시간이 생기면 다시 계획에 놓여요.<br />보류해도 메모와 기록은 그대로예요.</p>
+        </aside>
+      </div>
     </div>
+  );
+}
+
+function TaskRow({ t, color }: { t: OverviewTask; color: string }) {
+  const state = t.is_completed ? "완료" : `잔여 ${formatPercent(100 - t.completion_percent)}`;
+  return (
+    <li className={`task-item${t.is_completed ? " done" : ""}`}>
+      <Stone seed={t.task_id} size={18} fill={t.completion_percent / 100} color={color} hold={!!t.hold} memo={!!t.resume_note} />
+      <div className="task-main">
+        <Link href={`/run/${t.task_id}`} className="task-title">
+          {t.instruction_text ?? t.scope_labels.join(", ")}
+          {t.round_no > 1 && ` · ${t.round_no}차`}
+        </Link>
+        {t.resume_note && <span className="task-memo">{t.resume_note}</span>}
+        <span className="label">
+          {t.tier === "EXTRA" && `${TIER_LABEL[t.tier]} · `}
+          {t.next_block_start ? `다음 ${formatDate(t.next_block_start)} ${formatTime(t.next_block_start)}` : t.is_completed ? "" : "배정 없음"}
+        </span>
+      </div>
+      <span className="task-state num">{state}</span>
+    </li>
   );
 }

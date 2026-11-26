@@ -1,25 +1,58 @@
 "use client";
+// 위쪽 머리글 (시안 공통): 왼쪽 오늘 날짜·시각과 과목별 시험 D-day, 오른쪽 화면 탭
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useEffect, useState } from "react";
+import { useCourseColors } from "./course-colors";
+import { formatDateLong, formatDday, formatTime, kstDateKey } from "@/lib/client/format";
 
 const NAV = [
-  { href: "/plan/new", label: "계획 만들기", code: "S01" },
-  { href: "/schedule", label: "스케줄", code: "S02" },
-  { href: "/tasks", label: "전체 과업", code: "S03" },
+  { href: "/plan/new", label: "계획" },
+  { href: "/schedule", label: "스케줄" },
+  { href: "/tasks", label: "전체 과업" },
 ];
 
 export default function SideNav() {
   const pathname = usePathname();
+  const [now, setNow] = useState<Date | null>(null);
+  const { courses, color: courseColor } = useCourseColors();
+
+  useEffect(() => {
+    setNow(new Date());
+    const t = setInterval(() => setNow(new Date()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
   // S04(/run)는 스케줄에서 들어가므로 스케줄을 활성으로 표시
   const current = pathname.startsWith("/run") ? "/schedule" : pathname;
+  const todayKey = now ? kstDateKey(now.toISOString()) : null;
+
   return (
-    <nav style={{ display: "contents" }}>
-      {NAV.map((n) => (
-        <Link key={n.href} href={n.href} className={`nav-link${current.startsWith(n.href) ? " active" : ""}`}>
-          {n.label}
-          <span className="nav-code">{n.code}</span>
+    <header className="topbar">
+      <div className="topbar-date">
+        <Link href="/" className="today">
+          {now ? formatDateLong(now) : "SWAN"}
+          {now && <span className="clock num">{formatTime(now.toISOString())}</span>}
         </Link>
-      ))}
-    </nav>
+        {todayKey && courses.length > 0 && (
+          <div className="ddays">
+            {courses.map((c, i) => (
+              <span key={c.course_id} className="dday">
+                {i > 0 && <span className="sep">·</span>}
+                <span className="dot" style={{ background: courseColor(c.course_id) }} />
+                {c.name} {formatDday(todayKey, c.exam_date)}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+      <nav className="topnav" aria-label="주요 화면">
+        {NAV.map((n) => (
+          <Link key={n.href} href={n.href} className={`nav-link${current.startsWith(n.href) ? " active" : ""}`}>
+            {n.label}
+          </Link>
+        ))}
+      </nav>
+    </header>
   );
 }

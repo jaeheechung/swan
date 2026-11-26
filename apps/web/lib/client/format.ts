@@ -12,9 +12,13 @@ export const TIER_LABEL = { CORE: "핵심", EXTRA: "추가" } as const;
 export const PRIORITY_LABEL = { HIGH: "높음", NORMAL: "보통", LOW: "낮음" } as const;
 export const HOLD_REASON_LABEL = { NO_CAPACITY: "시간 부족", PREREQUISITE: "선행 학습 필요" } as const;
 
-const COURSE_COLORS = ["#3d5afe", "#e8590c", "#0ca678", "#ae3ec9", "#1c7ed6", "#f08c00", "#d6336c", "#2f9e44"];
+// 돌탑 선화 디자인의 과목 돌 색 (docs/design/stone). 짙은 갈색 선 위에서 보이는 파스텔만 씀
+export const COURSE_COLORS = ["#f5dde1", "#d3dfeb", "#dcdbae", "#cfc8da", "#c9e0dc", "#efd9c4"];
 
-/** 과목 구분용 색 (화면 표시 전용, 과목 ID로 고정) */
+/**
+ * 과목 구분용 색 (화면 표시 전용, 과목 ID로 고정)
+ * 화면에서는 app/course-colors.tsx가 과목 등록 순서대로 겹치지 않게 배정하고, 과목 목록을 아직 못 읽었을 때만 이 해시 값을 씀
+ */
 export function courseColor(courseId: string): string {
   let h = 0;
   for (const ch of courseId) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
@@ -56,4 +60,41 @@ export function formatDurationWords(seconds: number): string {
   if (h > 0) return `${h}시간 ${m}분`;
   if (m > 0) return s > 0 ? `${m}분 ${s}초` : `${m}분`;
   return `${s}초`;
+}
+
+const longDateFmt = new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, month: "long", day: "numeric", weekday: "long" });
+const shortDayFmt = new Intl.DateTimeFormat("ko-KR", { timeZone: TIME_ZONE, weekday: "short" });
+
+/** "11월 24일 화요일" */
+export const formatDateLong = (d: string | Date) => longDateFmt.format(new Date(d));
+/** "화" */
+export const formatWeekday = (d: string | Date) => shortDayFmt.format(new Date(d)).replace("요일", "");
+/** "11.24" (KST 날짜 키에서) */
+export const formatDayKey = (key: string) => `${Number(key.slice(5, 7))}.${Number(key.slice(8, 10))}`;
+
+/** KST 날짜 키(YYYY-MM-DD) 사이의 날 수 (b − a) */
+export const daysBetween = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+
+/** 시험 D-day 표시: "D-9", "D-day", 지났으면 "시험 끝" */
+export function formatDday(todayKey: string, examDate: string): string {
+  const n = daysBetween(todayKey, examDate);
+  return n > 0 ? `D-${n}` : n === 0 ? "D-day" : "시험 끝";
+}
+
+/** 두 ISO 시각 사이의 분 */
+export const minutesBetween = (start: string, end: string) => Math.round((new Date(end).getTime() - new Date(start).getTime()) / 60_000);
+
+/** "1시간 20분" / "50분" */
+export function formatMinutes(min: number): string {
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return [h ? `${h}시간` : "", m ? `${m}분` : ""].filter(Boolean).join(" ") || "0분";
+}
+
+/** 요청 ID. crypto.randomUUID는 https·localhost에서만 있으므로 LAN(http) 테스트용 대체값을 둠 */
+export function newRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return `req-${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
