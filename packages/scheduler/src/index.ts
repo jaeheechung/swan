@@ -16,15 +16,11 @@
  */
 import { reserveFirstReviews } from "./first-review";
 import type { Course, Task } from "@swan/contracts";
+import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
+export type { AvailabilityWindow, WeeklyAvailability } from "./dated-availability";
 
 export const MAX_BLOCK_MINUTES = 60;
 const ALLOCATION_MINUTES = 10;
-
-/** 가용 시간 구간 (Google Calendar 빈 시간 등에서 계산). ISO 8601 */
-export interface AvailabilityWindow {
-  start: string;
-  end: string;
-}
 
 /** 시각별 배정 (Data §9 참고안). 원본 Task와 구별되는 배정 단위 */
 export interface ScheduleBlock {
@@ -35,7 +31,7 @@ export interface ScheduleBlock {
   split_index: number;
 }
 
-export interface ScheduleInput {
+export interface ScheduleInput extends AvailabilityChanges {
   now: string;
   courses: Course[];
   tasks: Task[];
