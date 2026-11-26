@@ -15,6 +15,8 @@ export const INITIAL_TASK_POLICY = Object.freeze({
   maxReviewCount: 3,
   targetMinMinutes: 30,
   maxMinutes: 60,
+  // 구현 가정(#90): 최초 과업의 예상시간은 10분 단위. 재계획 때 잔여분 올림은 스케줄러 담당.
+  minuteStep: 10,
 });
 
 /**
@@ -25,7 +27,9 @@ export const POLICY_KIND_ACTIVITY = Object.freeze({ LEARN: "LEARN", EXAM: "RECAL
 export type PolicyKind = keyof typeof POLICY_KIND_ACTIVITY;
 
 // 30분은 목표이며, 작은 범위를 억지로 늘리지 않는다. 60분 초과는 재분할이 필요하다.
-const Minutes = z.number().int().positive().max(INITIAL_TASK_POLICY.maxMinutes);
+// 10분 단위가 아닌 값은 조용히 올리거나 내리지 않고 거부한다. 문항·학습 부분이 10분 단위면 묶음 합계도 10분 단위다.
+const Minutes = z.number().int().positive().max(INITIAL_TASK_POLICY.maxMinutes)
+  .multipleOf(INITIAL_TASK_POLICY.minuteStep, `예상시간은 ${INITIAL_TASK_POLICY.minuteStep}분 단위여야 합니다`);
 const LearningPart = z.object({ instruction_text: z.string().trim().min(1), estimated_minutes: Minutes }).strict();
 
 /** agent 내부의 정규화된 구성 의견. 공통 Task/StudyUnit 또는 API·DB 입력 계약이 아니다. */

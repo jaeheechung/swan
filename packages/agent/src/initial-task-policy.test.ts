@@ -52,6 +52,7 @@ describe("최초 과업 3단계 정책: 학습 → 기출문제풀이 → 복습
     expect(result.plan.tasks.every((t) => t.remaining_percent === 100 && t.resume_note === null)).toBe(true);
     expect(new Set(result.plan.meta.map((m) => m.task_id))).toEqual(new Set(result.plan.tasks.map((t) => t.task_id)));
     expect(result.plan.meta.every((m) => m.estimated_minutes > 0 && m.estimated_minutes <= 60)).toBe(true);
+    expect(result.plan.meta.every((m) => m.estimated_minutes % 10 === 0)).toBe(true);
   });
 
   it("학습 종류는 세 가지뿐이며 기존 공통 활동 값에 대응한다 (단원별 인출 과업 없음)", async () => {
@@ -200,6 +201,20 @@ describe("복습 횟수와 학습 분할", () => {
     ]);
     expect(phaseSequence(result)).toEqual(["LEARN", "EXAM", "REVIEW"]);
     expect(tasksOf(result, "REVIEW", "u1")[0]!.review_anchor_task_id).toBe(tasksOf(result, "LEARN", "u1").at(-1)!.task_id);
+  });
+
+  it.each([5, 15, 45])("10분 단위가 아닌 예상시간 %s분은 반올림하지 않고 거부한다 (#90)", async (minutes) => {
+    const planner = createInitialTaskPreviewer();
+    await expect(planner.preview(policyFixture(), { preferences: { question_minutes: [{ question_id: "q1", estimated_minutes: minutes }] } })).rejects.toThrow("10분 단위");
+    await expect(planner.preview(policyFixture(), { preferences: { units: [{ unit_id: "u1", learning_parts: [{ instruction_text: "개념", estimated_minutes: minutes }] }] } })).rejects.toThrow("10분 단위");
+  });
+
+  it("10분 단위 문항 시간으로 묶은 기출 과업도 10분 단위를 지킨다", async () => {
+    const result = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { question_minutes: [
+      { question_id: "q1", estimated_minutes: 10 }, { question_id: "q2", estimated_minutes: 30 }, { question_id: "q3", estimated_minutes: 40 },
+    ] } });
+    expect(minutesOf(result, "EXAM")).toEqual([40, 40, 40]);
+    expect(result.plan.meta.every((m) => m.estimated_minutes % 10 === 0)).toBe(true);
   });
 
   it("60분 넘는 단일 문항·학습 부분을 시간만 잘라내지 않고 거부한다", async () => {
