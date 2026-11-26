@@ -41,9 +41,9 @@ import {
   type TaskPlanMeta,
   type WindowInput,
 } from "@swan/db";
-import { type ScheduleInput, schedule } from "@swan/scheduler";
-import { completedUnitIds, remainingEstimate, subtractIntervals, unitCompletedAt } from "@/lib/shared/plan-math";
-import { expandWeeklyPattern, type PlanPeriod, resolvePlanPeriod, type WeeklySlot } from "@/lib/shared/weekly-availability";
+import { listAvailableWindows, type ScheduleInput, schedule } from "@swan/scheduler";
+import { completedTaskEnds, completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
+import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
   type AddedTask,
   buildOverview,
@@ -52,6 +52,7 @@ import {
   reviewStatusOf,
   type ScheduleView,
   scopeLabels,
+  type TimeRange,
   summarizeTasks,
 } from "./views";
 
@@ -86,7 +87,7 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  *
  * - 잔여율 > 0 인 같은 블록을 메모와 함께 다시 배치, 잔여율 0은 제외 (스케줄러가 거름)
  * - 이미 지난 시간은 가용시간이 아님 (스케줄러가 now로 자름)
- * - 완료 단원과 그 실제 학습 완료 시각(#96, unitCompletedAt)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
+ * - 완료 단원과 Task별 실제 완료 시각(#96, completedTaskEnds)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
  * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
  *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
  *
@@ -96,8 +97,6 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음 (보호 대상은 db의 listLockedBlocks가 정함)
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
- * TODO(스케줄러 파트): unitCompletedAt은 아직 배치에 쓰지 않음 (#96) — 복습 간격·최근성에 쓸지와 출처
- *   (구현 가정: 수행률 기록 생성 시각, 세션 종료 시각 아님)를 확정
  */
 export async function replan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
   return repo.runExclusive(ownerId, (r) => replanLocked(r, ownerId, now));
@@ -108,7 +107,8 @@ export interface ReplanInput {
   input: ScheduleInput;
   plan: PlanData;
   meta: TaskPlanMeta[];
-  availability: AvailabilityWindow[];
+  /** 화면용 공부 가능 구간 (날짜 구간 + 펼친 요일 패턴) */
+  availability: TimeRange[];
 }
 
 /**
@@ -117,24 +117,27 @@ export interface ReplanInput {
  * 운영 경로는 항상 replanLocked를 거침(잠금 트랜잭션 하나에서 읽어 일관된 스냅샷). 일반 Repository를 넘기면 조회가
  * 따로따로(병렬) 실행돼 같은 스냅샷이 보장되지 않으므로 테스트·조회 확인용으로만 씀.
  *
- * - completedUnitIds·unitCompletedAt(#96)은 실행 중 배정을 빼기 전의 전체 plan.tasks로 계산
- * - unitCompletedAt: 단원 → 실제 학습 완료 시각 (잔여율을 처음 0으로 만든 수행률 기록의 생성 시각).
- *   계획상 종료 시각(배정 end_at)·now와 구분 — 0%·70% 응답·타이머만 끝낸 학습에는 생기지 않음
- * - windows = 가용시간 − 실행 중 배정 − 캘린더 바쁜 시간(#93, listCalendarBusy)
- * - 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료, 시각은 마지막 조각의 완료 시각. 추가 요청(F09)으로 만든 LEARN은
- *   보강이라 판단에서 뺌 (listSupplementalTaskIds, plan-math의 learnBasisByUnit)
+ * - completedUnitIds·completedTaskEnds(#96)는 실행 중 배정을 빼기 전의 전체 plan.tasks로 계산
+ * - completedTaskEnds: task_id → 실제 완료 시각 (설계 정리 D2). 잔여율을 처음 0으로 만든 기록 기준으로 종료 세션 →
+ *   연결 배정 종료 → 기록 시각 순 (listTaskCompletions). now와 구분 — 0%·70% 응답·타이머만 끝낸 과업에는 생기지 않음
+ * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료. 추가 요청(F09)으로 만든 LEARN은 보강이라
+ *   판단에서 뺌 (listSupplementalTaskIds, plan-math의 learnBasisByUnit)
+ * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로 넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
+ *   실행 중 Task는 inProgressTasks로 선행조건에 남김
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, availability, locked, completions, supplementalIds, calendarBusy] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, completions, supplementalIds, calendarBusy] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
+    r.listWeeklyAvailability(ownerId),
     r.listLockedBlocks(ownerId, nowIso),
     r.listTaskCompletions(ownerId),
     r.listSupplementalTaskIds(ownerId),
     r.listCalendarBusy(ownerId),
   ]);
+  const weeklyWindows = weekly.map(toSchedulerWeekly);
   const supplemental = new Set(supplementalIds);
 
   const lockedTaskIds = new Set(locked.map((b) => b.task_id));
@@ -150,13 +153,18 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
   const input: ScheduleInput = {
     now: nowIso,
     courses: plan.courses,
+    units: plan.units,
     tasks,
     estimatedMinutes,
+    completedTaskEnds: completedTaskEnds(plan.tasks, completions),
+    inProgressTasks: plan.tasks.filter((t) => lockedTaskIds.has(t.task_id)),
     completedUnitIds: completedUnitIds(plan.tasks, supplemental),
-    unitCompletedAt: unitCompletedAt(plan.tasks, completions, supplemental),
-    // 캘린더 일정(#93)과 실행 중 배정이 겹치는 부분은 공부 가능 구간이 아님
-    windows: subtractIntervals(availability, [...locked, ...calendarBusy]),
+    windows,
+    weeklyWindows,
+    // 실행 중 배정과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
+    busy: [...locked, ...calendarBusy],
   };
+  const availability = listAvailableWindows({ windows, weeklyWindows, courses: plan.courses }, nowIso);
   return { input, plan, meta, availability };
 }
 
@@ -173,15 +181,18 @@ export async function replanLocked(r: LockedRepository, ownerId: string, now: Da
 
 /** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */
 export async function getScheduleView(repo: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  const [plan, meta, availability, blocks, holds, marks] = await Promise.all([
+  const [plan, meta, windows, weekly, blocks, holds, marks] = await Promise.all([
     repo.loadPlanData(ownerId),
     repo.listTaskMeta(ownerId),
     repo.listAvailability(ownerId),
+    repo.listWeeklyAvailability(ownerId),
     repo.listScheduleBlocks(ownerId),
     repo.listHoldCandidates(ownerId),
     repo.listReviewMarks(ownerId),
   ]);
-  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds, marks });
+  const nowIso = now.toISOString();
+  const availability = listAvailableWindows({ windows, weeklyWindows: weekly.map(toSchedulerWeekly), courses: plan.courses }, nowIso);
+  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks, holds, marks });
 }
 
 // ───────────────────────── F01 과목 수정·삭제 ─────────────────────────
@@ -596,8 +607,10 @@ export async function submitDailyReview(repo: Repository, ownerId: string, input
 // ───────────────────────── 가용시간 ─────────────────────────
 
 /**
- * 가용시간 교체 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
+ * 가용시간(날짜 구간) 교체 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
  * 구현 가정: 저장과 재계획을 한 트랜잭션으로 — 재계획이 실패하면 가용시간도 바뀌지 않아 그대로 다시 요청하면 됨.
+ * 구현 가정(설계 정리 D1): 날짜 구간과 요일 패턴은 둘 중 하나만 쓰는 입력 방식 — 날짜 구간을 저장하면 요일 패턴을 비움
+ *   (PUT 한 번이 사용자의 가용시간 전체를 바꾸는 규칙 유지).
  */
 export async function saveAvailabilityAndReplan(
   repo: Repository,
@@ -607,36 +620,37 @@ export async function saveAvailabilityAndReplan(
 ): Promise<{ windows: AvailabilityWindow[]; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
     const saved = await r.replaceAvailability(ownerId, windows);
+    await r.replaceWeeklyAvailability(ownerId, []);
     return { windows: saved, schedule: await replanLocked(r, ownerId, now) };
   });
 }
 
 /**
- * 요일별 가용시간(주간 패턴) → 계획 기간의 실제 날짜 구간으로 펼쳐 교체 → 재계획 (F01 시간 조건, #92).
- * 기간은 잠금 안에서 최신 과목 목록으로 정함(오늘 KST ~ 가장 늦은 앞으로의 시험일 전날, 없으면 28일, 최대 120일).
- * 이미 끝난 구간은 저장하지 않고, 지난 시간에는 스케줄러가 새 배정을 만들지 않음(§9-11). weekly: []는 가용시간 비우기.
- * 구현 가정: 사용자의 가용시간을 모두 이 결과로 바꿈(날짜 구간 직접 입력과 섞지 않음). 저장+재계획 한 트랜잭션(#84).
- * 구현 가정: 상한 검사 없음 — 패턴 최대 28개 × 120일 안 같은 요일 최대 18번 = 504구간이 최대
- *   (500구간 상한은 날짜 구간 직접 입력 요청 본문의 상한이라 서버가 펼친 결과에는 쓰지 않음).
- * TODO(백엔드 파트): 패턴을 저장하지 않아 과목 추가·시험일 변경 뒤에는 기간이 옛 기준으로 남음 —
- *   패턴을 저장하고 과목 생성·수정 때 다시 펼치기 (지금은 화면이 패턴을 다시 보내야 함)
+ * 요일별 가용시간(주간 패턴) 교체 → 재계획 (F01 시간 조건, #92, 설계 정리 D1).
+ * 패턴을 그대로 저장하고, 날짜로 펼치는 일은 재계획 때마다 스케줄러가 함(weeklyWindows: 어제 ~ 마지막 시험일).
+ * 그래서 과목 추가·시험일 변경 뒤에도 다음 재계획이 새 기간으로 펼침. 지난 시간은 스케줄러가 now로 자름(§9-11).
+ * weekly: []는 가용시간 비우기.
+ * 구현 가정: 날짜 구간 직접 입력과 섞지 않음 — 요일 패턴을 저장하면 날짜 구간을 비움 (saveAvailabilityAndReplan과 대칭).
+ * 구현 가정: 저장+재계획 한 트랜잭션(#84).
+ * 응답 windows는 화면용으로 펼친 결과(스케줄러 listAvailableWindows, 실행 중 배정·캘린더 일정은 빼지 않음).
  */
 export async function saveWeeklyAvailabilityAndReplan(
   repo: Repository,
   ownerId: string,
   slots: WeeklySlot[],
   now: Date = new Date(),
-): Promise<{ windows: AvailabilityWindow[]; schedule: ScheduleView; period: PlanPeriod }> {
+): Promise<{ weekly: WeeklySlot[]; windows: TimeRange[]; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
-    const period = resolvePlanPeriod(await r.listCourses(ownerId), now);
-    const saved = await r.replaceAvailability(ownerId, expandWeeklyPattern(slots, period, now));
-    return { windows: saved, schedule: await replanLocked(r, ownerId, now), period };
+    const saved = await r.replaceWeeklyAvailability(ownerId, slots.map(toStoredSlot));
+    await r.replaceAvailability(ownerId, []);
+    const schedule = await replanLocked(r, ownerId, now);
+    return { weekly: saved.map(fromStoredSlot), windows: schedule.windows, schedule };
   });
 }
 
 /**
  * 캘린더 바쁜 시간 교체 → 재계획 (#93, §4.5 트리거 "캘린더 일정 변경").
- * 연동한 캘린더를 다시 읽은 결과로 통째로 바꾸고(바뀐·취소된 일정 반영), 재계획 때 가용시간에서 뺌(loadReplanInput).
+ * 연동한 캘린더를 다시 읽은 결과로 통째로 바꾸고(바뀐·취소된 일정 반영), 재계획 때 스케줄러 입력 busy로 넘겨 가용시간에서 뺌(loadReplanInput, 설계 정리 D1).
  * 사용자가 입력한 가용시간(PUT /api/availability)은 그대로 — 둘은 따로 저장되고 재계획 때만 합쳐짐.
  * 구현 가정: 저장과 재계획을 한 잠금 트랜잭션(#84) — 재계획이 실패하면 바쁜 시간도 바뀌지 않음.
  * 구현 가정: 바쁜 시간이 같아도 재계획함 (가용시간 저장과 같은 규칙, 배정 ID는 바뀜).

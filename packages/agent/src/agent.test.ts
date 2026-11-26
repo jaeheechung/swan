@@ -84,6 +84,19 @@ describe("출력 검증 (zod + validatePlanData) — 실패하면 에러", () =>
   /** mock 결과를 일부 망가뜨리는 가짜 구현 */
   const tampered = (patch: Partial<SwanAgent>): SwanAgent => withValidation({ ...createMockAgent(), ...patch });
 
+  it("최초 과업의 예상시간을 저장 전에 10분 단위로 올린다", async () => {
+    const ctx = await fullContext();
+    const inner = createMockAgent();
+    const agent = tampered({
+      async buildInitialTasks(c) {
+        const result = await inner.buildInitialTasks(c);
+        return { ...result, meta: result.meta.map((m) => ({ ...m, estimated_minutes: 17 })) };
+      },
+    });
+    const result = await agent.buildInitialTasks(ctx);
+    expect(result.meta.map((m) => m.estimated_minutes)).toEqual(result.tasks.map(() => 20));
+  });
+
   it("빈 텍스트는 입력 에러", async () => {
     await expect(createSwanAgent().parseSyllabus(fe, "SYLLABUS", "   ", empty())).rejects.toThrow(AgentInputError);
   });

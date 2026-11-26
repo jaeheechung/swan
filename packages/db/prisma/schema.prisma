@@ -45,12 +45,13 @@ enum ScopeKind {
 
 // 구현 가정: 로그인 없이 임시 데모 사용자 한 명으로 구분 (Google 로그인 여부는 팀 결정 대기)
 model AppUser {
-  user_id        String               @id
+  user_id        String                   @id
   display_name   String
-  created_at     DateTime             @default(now()) @db.Timestamptz(3)
+  created_at     DateTime                 @default(now()) @db.Timestamptz(3)
   courses        Course[]
   windows        AvailabilityWindow[]
   calendar_busy  CalendarBusyInterval[]
+  weekly_slots   WeeklyAvailabilitySlot[]
   blocks         ScheduleBlock[]
   extra_requests ExtraRequest[]
 
@@ -275,6 +276,23 @@ model CalendarBusyInterval {
 
   @@index([user_id, start_at])
   @@map("calendar_busy_interval")
+}
+
+/// 구현 가정: 요일별 공부 가능 시간 패턴 (#92, 설계 정리 D1). 공통 스키마 아님.
+/// 날짜로 펼치는 일은 스케줄러가 재계획 때마다 함 (weeklyWindows) — 과목 추가·시험일 변경 뒤에도 기간이 맞음.
+/// 요일은 한국 시각 기준 0=일요일 ~ 6=토요일, 시각은 자정부터 분(종료 1440 = 그날 끝). 스케줄러 WeeklyAvailability와 같은 표현.
+/// CHECK 제약(요일·분 범위, 시작 < 종료)은 마이그레이션 20261126100000_weekly_availability에 수동 작성
+model WeeklyAvailabilitySlot {
+  slot_id      String @id
+  user_id      String
+  weekday      Int
+  start_minute Int
+  end_minute   Int
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id])
+  @@map("weekly_availability_slot")
 }
 
 /// 구현 가정: 시각별 배정 (Data §9 ScheduleBlock 참고안). 원본 Task와 구별되는 배정 단위

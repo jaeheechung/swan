@@ -15,6 +15,39 @@ const recall = Task.parse({
 });
 
 describe("baseline scheduler", () => {
+  const window = (start: string, end: string) => ({
+    start: `2026-12-01T${start}:00.000Z`, end: `2026-12-01T${end}:00.000Z`,
+  });
+  const allocate = (minutes: number, windows: ReturnType<typeof window>[]) => schedule({
+    now: "2026-12-01T00:00:00Z", courses: [course], tasks: [learn], completedUnitIds: [],
+    estimatedMinutes: { learn1: minutes }, windows,
+  });
+
+  it("60분 과업은 60분 창에 들어가고 시작 시각은 자유다", () => {
+    const slot = window("19:03", "20:03");
+    expect(allocate(60, [slot])).toEqual({
+      blocks: [{ task_id: learn.task_id, ...slot, split_index: 0 }], unplaced: [],
+    });
+  });
+
+  it("잔여 18분은 맞닿은 가용 구간에 19:03부터 20분 배정한다", () => {
+    const result = allocate(18, [window("19:08", "19:23"), window("19:03", "19:08")]);
+    expect(result.blocks).toEqual([{ task_id: learn.task_id, ...window("19:03", "19:23"), split_index: 0 }]);
+  });
+
+  it("공백을 건너 분할할 때 각 조각을 10분 단위로 배정한다", () => {
+    const result = allocate(69, [window("19:03", "20:08"), window("20:20", "20:31")]);
+    expect(result.blocks).toEqual([
+      { task_id: learn.task_id, ...window("19:03", "20:03"), split_index: 0 },
+      { task_id: learn.task_id, ...window("20:20", "20:30"), split_index: 1 },
+    ]);
+  });
+
+  it("10분 미만으로 흩어진 여유만 남으면 일부 조각도 확정하지 않는다", () => {
+    const result = allocate(18, [window("19:00", "19:15"), window("19:20", "19:29")]);
+    expect(result).toEqual({ blocks: [], unplaced: [{ task_id: learn.task_id, reason: "NO_CAPACITY" }] });
+  });
+
   it("계획 블록은 60분을 넘지 않고, 선행학습 후 인출이 배치된다", () => {
     const r = schedule({
       now: "2026-12-01T00:00:00Z",
@@ -46,20 +79,29 @@ describe("baseline scheduler", () => {
     });
     expect(r.unplaced).toEqual([{ task_id: "learn1", reason: "NO_CAPACITY" }]);
   });
+});
 
-  it("unitCompletedAt을 줘도 배치 결과는 같다 (#96, 아직 배치에 쓰지 않음)", () => {
-    const base = {
-      now: "2026-12-01T00:00:00Z",
-      courses: [course],
-      tasks: [recall, { ...learn, remaining_percent: 0 }],
-      estimatedMinutes: { recall1: 30 },
-      completedUnitIds: ["u1"],
-      windows: [{ start: "2026-12-01T09:00:00Z", end: "2026-12-01T13:00:00Z" }],
-    };
-    const without = schedule(base);
-    // now보다 늦은 완료 시각도 그대로 받는다 (서버 시계 기준)
-    const withTimes = schedule({ ...base, unitCompletedAt: { u1: "2026-12-02T00:00:00.000Z" } });
-    expect(withTimes).toEqual(without);
-    expect(without.blocks.map((b) => b.task_id)).toEqual(["recall1"]);
+describe("한국 시각 시험일 마감", () => {
+  const input = {
+    now: "2026-12-09T23:30:00+09:00", courses: [course], tasks: [learn],
+    estimatedMinutes: { learn1: 18 }, completedUnitIds: [],
+  };
+
+  // 잔여 18분의 배정 길이는 20분. 첫 10분을 배정하고 마지막 구간의 자정 경계를 검사한다.
+  const firstWindow = { start: "2026-12-09T23:30:00+09:00", end: "2026-12-09T23:40:00+09:00" };
+
+  it("전날 23:59를 포함한 마지막 10분을 시험일 00:00에 끝낼 수 있다", () => {
+    const result = schedule({ ...input, windows: [
+      firstWindow, { start: "2026-12-09T23:50:00+09:00", end: "2026-12-10T00:10:00+09:00" },
+    ] });
+    expect(result.unplaced).toEqual([]);
+    expect(result.blocks[1]).toMatchObject({ start: "2026-12-09T14:50:00.000Z", end: "2026-12-09T15:00:00.000Z" });
+  });
+
+  it.each(["2026-12-09T23:51", "2026-12-10T00:00", "2026-12-10T08:59"])("%s부터는 자정 전 10분이 남지 않아 과업 전체를 보류한다", (start) => {
+    const result = schedule({ ...input, windows: [
+      firstWindow, { start: `${start}:00+09:00`, end: "2026-12-10T09:10:00+09:00" },
+    ] });
+    expect(result).toEqual({ blocks: [], unplaced: [{ task_id: learn.task_id, reason: "NO_CAPACITY" }] });
   });
 });
