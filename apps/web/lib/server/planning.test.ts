@@ -2,7 +2,7 @@
  * 계획·재계획·수행률 서비스 테스트 — 테스트용 DB(TEST_DATABASE_URL), mock 에이전트(검증 래퍼 포함).
  * 명세 §10.2 사례를 이름에 그대로 씁니다. 마이그레이션은 packages/db의 global setup이 적용합니다.
  */
-import { createMockAgent, type SwanAgent, withValidation } from "@swan/agent";
+import { AgentOutputError, createMockAgent, type SwanAgent, withValidation } from "@swan/agent";
 import type { Course } from "@swan/contracts";
 import {
   ConflictError,
@@ -10,16 +10,20 @@ import {
   createPrismaClient,
   createRepository,
   NotFoundError,
+  PlanValidationError,
   type Repository,
   ResumeNoteUpdate,
+  SourceNotReplaceableError,
 } from "@swan/db";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
   buildInitialPlan,
   deleteCourse,
+  EMPTY_RESULT_KEPT_WARNING,
   getOverview,
   getScheduleView,
   getTaskDetail,
+  PROBLEM_LIST_REMOVED_WARNING,
   replan,
   saveAvailabilityAndReplan,
   submitExternalSource,
@@ -384,6 +388,243 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       ).rejects.toThrow("재계획 실패 주입");
       expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
       expect((await repo.listScheduleBlocks(OWNER)).map((b) => b.block_id).sort()).toEqual(ids(initial));
+    });
+  });
+
+  describe("자료 재제출 교체 (F02·F03, #83)", () => {
+    const submit = (courseId: string, kind: "SYLLABUS" | "PSEUDO_SYLLABUS" | "RECALL_PROBLEM_LIST", a: SwanAgent = agent) =>
+      submitExternalSource(repo, a, OWNER, { course_id: courseId, kind, text: `${kind} 텍스트 ...` });
+    const newCourse = () => repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18", priority_level: "NORMAL" });
+    const sources = (courseId: string) => db.externalSource.count({ where: { course_id: courseId } });
+    const scopeOf = async (courseId: string) => {
+      const p = await repo.loadPlanData(OWNER);
+      const chapters = p.chapters.filter((c) => c.course_id === courseId);
+      const chapterIds = new Set(chapters.map((c) => c.chapter_id));
+      const problemSets = p.problemSets.filter((x) => x.course_id === courseId);
+      const setIds = new Set(problemSets.map((x) => x.problem_set_id));
+      return { chapters, units: p.units.filter((u) => chapterIds.has(u.chapter_id)), problemSets, questions: p.questions.filter((q) => setIds.has(q.problem_set_id)) };
+    };
+    const unitIds = (us: { unit_id: string }[]) => us.map((u) => u.unit_id).sort();
+    /** 호출 횟수를 세는 에이전트 */
+    const counting = () => {
+      const calls = { parseSyllabus: 0, parseProblemList: 0 };
+      const a: SwanAgent = {
+        ...agent,
+        parseSyllabus: (...args) => (calls.parseSyllabus++, agent.parseSyllabus(...args)),
+        parseProblemList: (...args) => (calls.parseProblemList++, agent.parseProblemList(...args)),
+      };
+      return { agent: a, calls };
+    };
+    /** 해석 단계(LLM)에서 멈춰 있는 에이전트: entered는 해석에 들어왔을 때, release로 계속 */
+    const gated = (step: "parseSyllabus" | "parseProblemList") => {
+      let release!: () => void;
+      let entered!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const enteredP = new Promise<void>((r) => (entered = r));
+      const a: SwanAgent = {
+        ...agent,
+        [step]: async (...args: unknown[]) => {
+          entered();
+          await gate;
+          return (agent[step] as (...x: unknown[]) => Promise<unknown>)(...args);
+        },
+      };
+      return { agent: a, entered: enteredP, release };
+    };
+
+    it("같은 과목에 실라버스를 두 번 내도 단원이 한 벌만 남고 원문은 2건 남는다", async () => {
+      const c2 = await newCourse();
+      const first = await submit(c2.course_id, "SYLLABUS");
+      expect(first.removed).toEqual({ chapters: 0, units: 0, problem_sets: 0, questions: 0 });
+      const second = await submit(c2.course_id, "SYLLABUS");
+      expect(second.removed).toEqual({ chapters: first.chapters!.length, units: first.units!.length, problem_sets: 0, questions: 0 });
+      // 에이전트 맥락에서 옛 단원을 빼므로 순서가 이어 붙지 않고 1부터
+      expect(second.units![0]!.display_order).toBe(1);
+      const scope = await scopeOf(c2.course_id);
+      expect(unitIds(scope.units)).toEqual(unitIds(second.units!));
+      expect(scope.chapters.map((c) => c.chapter_id).sort()).toEqual(second.chapters!.map((c) => c.chapter_id).sort());
+      expect(await sources(c2.course_id)).toBe(2);
+      // 다른 과목(금융공학)은 그대로
+      expect((await scopeOf(course.course_id)).units.length).toBeGreaterThan(0);
+    });
+
+    it("블록이 있는 과목에 다시 내면 409(COURSE_HAS_BLOCKS)이고 기존 데이터는 그대로다, 에이전트는 호출되지 않는다", async () => {
+      const before = await repo.loadPlanData(OWNER);
+      const srcBefore = await sources(course.course_id);
+      const spy = counting();
+      for (const kind of ["SYLLABUS", "PSEUDO_SYLLABUS", "RECALL_PROBLEM_LIST"] as const) {
+        const err = await submit(course.course_id, kind, spy.agent).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(SourceNotReplaceableError);
+        expect((err as SourceNotReplaceableError).code).toBe("COURSE_HAS_BLOCKS");
+      }
+      expect(spy.calls).toEqual({ parseSyllabus: 0, parseProblemList: 0 });
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+      expect(await sources(course.course_id)).toBe(srcBefore);
+      expect((await repo.listScheduleBlocks(OWNER)).map((b) => b.block_id).sort()).toEqual(initial.blocks.map((b) => b.block_id).sort());
+    });
+
+    it("실행 기록이 있는 과목에 다시 내면 409(COURSE_HAS_RECORDS)", async () => {
+      await repo.submitProgress(OWNER, { request_id: "req-src-rec-1", task_id: initial.blocks[0]!.task_id, progress_percent: 10 });
+      const err = await submit(course.course_id, "SYLLABUS").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SourceNotReplaceableError);
+      expect((err as SourceNotReplaceableError).code).toBe("COURSE_HAS_RECORDS");
+    });
+
+    it("블록이 있는 과목에 문제 목록을 처음 내면 기존처럼 더해진다", async () => {
+      const c2 = await newCourse();
+      await submit(c2.course_id, "SYLLABUS");
+      await buildInitialPlan(repo, agent, OWNER, [c2.course_id], at("00:00"));
+      const r = await submit(c2.course_id, "RECALL_PROBLEM_LIST");
+      expect(r.removed).toEqual({ chapters: 0, units: 0, problem_sets: 0, questions: 0 });
+      expect((await scopeOf(c2.course_id)).questions).toHaveLength(r.questions!.length);
+      expect(r.questions!.length).toBeGreaterThan(0);
+    });
+
+    it("에이전트 출력 검증 실패 시 이전 데이터가 그대로다, 원문은 남는다", async () => {
+      const c2 = await newCourse();
+      await submit(c2.course_id, "SYLLABUS");
+      const before = await repo.loadPlanData(OWNER);
+      const mock = createMockAgent();
+      const broken = withValidation({
+        ...mock,
+        async parseSyllabus(...args) {
+          const out = await mock.parseSyllabus(...args);
+          return { ...out, units: out.units.map((u, i) => (i === 0 ? { ...u, chapter_id: "chapter_없음" } : u)) };
+        },
+      });
+      await expect(submit(c2.course_id, "SYLLABUS", broken)).rejects.toBeInstanceOf(AgentOutputError);
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+      // 원문은 LLM 전에 저장 (기존 동작)
+      expect(await sources(c2.course_id)).toBe(2);
+    });
+
+    it("저장 직전 검증 실패 시 이전 데이터가 그대로다 (롤백)", async () => {
+      const c2 = await newCourse();
+      await submit(c2.course_id, "SYLLABUS");
+      await submit(c2.course_id, "RECALL_PROBLEM_LIST");
+      const before = await repo.loadPlanData(OWNER);
+      // 검증 래퍼를 거치지 않는 에이전트가 다른 과목(금융공학)의 챕터를 냄
+      const mock = createMockAgent();
+      const raw: SwanAgent = {
+        ...mock,
+        async parseSyllabus(_course, kind, text, ctx) {
+          return mock.parseSyllabus(course, kind, text, ctx);
+        },
+      };
+      const err = await submit(c2.course_id, "SYLLABUS", raw).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PlanValidationError);
+      expect((err as PlanValidationError).issues.some((i) => i.code === "CROSS_COURSE_REF")).toBe(true);
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("실라버스를 다시 내면 문제 목록도 지워지고 경고로 알린다, 문제 목록을 다시 내면 새 단원에 연결된다", async () => {
+      const c2 = await newCourse();
+      await submit(c2.course_id, "SYLLABUS");
+      const p1 = await submit(c2.course_id, "RECALL_PROBLEM_LIST");
+      const s2 = await submit(c2.course_id, "PSEUDO_SYLLABUS");
+      expect(s2.removed.problem_sets).toBe(1);
+      expect(s2.removed.questions).toBe(p1.questions!.length);
+      expect(s2.warnings).toContain(PROBLEM_LIST_REMOVED_WARNING);
+      expect((await scopeOf(c2.course_id)).problemSets).toEqual([]);
+
+      const p2 = await submit(c2.course_id, "RECALL_PROBLEM_LIST");
+      expect(p2.removed).toEqual({ chapters: 0, units: 0, problem_sets: 0, questions: 0 });
+      const newUnits = new Set(s2.units!.map((u) => u.unit_id));
+      for (const q of (await scopeOf(c2.course_id)).questions) for (const u of q.unit_ids) expect(newUnits.has(u)).toBe(true);
+      // 문제 목록 재제출은 문제 목록만 교체 (경고 없음, 단원 그대로)
+      const p3 = await submit(c2.course_id, "RECALL_PROBLEM_LIST");
+      expect(p3.removed).toMatchObject({ chapters: 0, units: 0, problem_sets: 1 });
+      expect(p3.warnings).not.toContain(PROBLEM_LIST_REMOVED_WARNING);
+      expect(unitIds((await scopeOf(c2.course_id)).units)).toEqual(unitIds(s2.units!));
+    });
+
+    it("챕터만 내는 에이전트(단원 0개) → 응답과 DB가 일치한다 (첫 제출, 교체 대상이 있는 경우)", async () => {
+      const mock = createMockAgent();
+      const chaptersOnly = withValidation({
+        ...mock,
+        async parseSyllabus(...args) {
+          const out = await mock.parseSyllabus(...args);
+          return { ...out, units: [] };
+        },
+      });
+      const sameAsDb = async (courseId: string, r: Awaited<ReturnType<typeof submit>>) => {
+        const scope = await scopeOf(courseId);
+        expect(scope.chapters.map((c) => c.chapter_id).sort()).toEqual(r.chapters!.map((c) => c.chapter_id).sort());
+        expect(unitIds(scope.units)).toEqual(unitIds(r.units!));
+      };
+
+      // 첫 제출: 지울 것이 없음 → 단원 없는 챕터가 그대로 저장, 빈 결과 경고 없음
+      const c2 = await newCourse();
+      const first = await submit(c2.course_id, "SYLLABUS", chaptersOnly);
+      expect(first.chapters!.length).toBeGreaterThan(0);
+      expect(first.units).toEqual([]);
+      expect(first.removed).toEqual({ chapters: 0, units: 0, problem_sets: 0, questions: 0 });
+      expect(first.warnings).not.toContain(EMPTY_RESULT_KEPT_WARNING);
+      await sameAsDb(c2.course_id, first);
+
+      // 교체 대상이 있음: 기존 실라버스+문제 목록을 챕터만으로 교체
+      const c3 = await repo.createCourse(OWNER, { name: "확률론", exam_date: "2026-12-18", priority_level: "NORMAL" });
+      const s1 = await submit(c3.course_id, "SYLLABUS");
+      const p1 = await submit(c3.course_id, "RECALL_PROBLEM_LIST");
+      const r = await submit(c3.course_id, "SYLLABUS", chaptersOnly);
+      expect(r.removed).toEqual({ chapters: s1.chapters!.length, units: s1.units!.length, problem_sets: 1, questions: p1.questions!.length });
+      expect(r.warnings).toContain(PROBLEM_LIST_REMOVED_WARNING);
+      expect(r.warnings).not.toContain(EMPTY_RESULT_KEPT_WARNING);
+      await sameAsDb(c3.course_id, r);
+      expect((await scopeOf(c3.course_id)).problemSets).toEqual([]);
+    });
+
+    it("LLM 해석 중 최초 계획이 먼저 저장되면 409이고 단원은 그대로다 (#84 재확인)", async () => {
+      const c2 = await newCourse();
+      await submit(c2.course_id, "SYLLABUS");
+      const before = await scopeOf(c2.course_id);
+      const g = gated("parseSyllabus");
+      const pending = submit(c2.course_id, "SYLLABUS", g.agent).catch((e: unknown) => e);
+      await g.entered;
+      await buildInitialPlan(repo, agent, OWNER, [c2.course_id], at("00:00"));
+      g.release();
+      const err = await pending;
+      expect(err).toBeInstanceOf(SourceNotReplaceableError);
+      expect((err as SourceNotReplaceableError).code).toBe("COURSE_HAS_BLOCKS");
+      expect(await scopeOf(c2.course_id)).toEqual(before);
+      // 사전 확인은 통과했으므로 원문은 남음 (기존 동작)
+      expect(await sources(c2.course_id)).toBe(2);
+    });
+
+    it("같은 과목 실라버스 제출이 동시에 2번 와도 둘 다 성공하고 단원은 한 벌이다", async () => {
+      const c2 = await newCourse();
+      let arrived = 0;
+      let open!: () => void;
+      const allArrived = new Promise<void>((r) => (open = r));
+      const barrier: SwanAgent = {
+        ...agent,
+        async parseSyllabus(...args) {
+          if (++arrived === 2) open();
+          await allArrived;
+          return agent.parseSyllabus(...args);
+        },
+      };
+      const results = await Promise.all([submit(c2.course_id, "SYLLABUS", barrier), submit(c2.course_id, "SYLLABUS", barrier)]);
+      const final = unitIds((await scopeOf(c2.course_id)).units);
+      expect(results.some((r) => JSON.stringify(unitIds(r.units!)) === JSON.stringify(final))).toBe(true);
+      expect(final).toHaveLength(results[0]!.units!.length);
+      // 한쪽은 더하기, 다른 쪽은 앞 결과를 교체
+      expect(results.map((r) => r.removed.units).sort((a, b) => a - b)).toEqual([0, results[0]!.units!.length]);
+      expect(await sources(c2.course_id)).toBe(2);
+    });
+
+    it("문제 목록 해석 중 실라버스가 교체되면 문제 목록은 422(PLAN_VALIDATION)로 저장되지 않는다", async () => {
+      const c2 = await newCourse();
+      await submit(c2.course_id, "SYLLABUS");
+      const g = gated("parseProblemList");
+      const pending = submit(c2.course_id, "RECALL_PROBLEM_LIST", g.agent).catch((e: unknown) => e);
+      await g.entered;
+      const s2 = await submit(c2.course_id, "SYLLABUS");
+      g.release();
+      expect(await pending).toBeInstanceOf(PlanValidationError);
+      const scope = await scopeOf(c2.course_id);
+      expect(scope.questions).toEqual([]);
+      expect(unitIds(scope.units)).toEqual(unitIds(s2.units!));
     });
   });
 

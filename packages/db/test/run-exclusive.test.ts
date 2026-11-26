@@ -15,6 +15,7 @@ import {
   type PlanAdditions,
   PlanValidationError,
   RepositoryError,
+  SourceNotReplaceableError,
 } from "../src/repository";
 import { createTestDb, deferred, testDbUrl, truncateAll, waitForLockWaiters } from "./helpers";
 
@@ -230,6 +231,64 @@ describe.skipIf(!testDbUrl)("runExclusive — 사용자 단위 직렬화 (테스
       await expect(repo.getCourse(OWNER, course.course_id)).rejects.toBeInstanceOf(NotFoundError);
       expect(await db.task.count()).toBe(0);
     }
+  });
+
+  const newSyllabus = () => ({
+    kind: "SYLLABUS" as const,
+    chapters: [{ chapter_id: "ch2", course_id: course.course_id, name: "Ch.4 리스크 관리" }],
+    units: [{ unit_id: "u2", chapter_id: "ch2", name: "VaR", display_order: 1 }],
+  });
+
+  it("자료 교체(replaceCourseSource)는 단독 호출 때도 소유자 잠금을 잡는다 (#83)", async () => {
+    const held = holdLock();
+    await held.entered;
+    let finished = false;
+    const write = repo.replaceCourseSource(OWNER, course.course_id, newSyllabus()).then((v) => {
+      finished = true;
+      return v;
+    });
+    await waitForLockWaiters(db, 1);
+    expect(finished).toBe(false);
+    expect((await repo.loadPlanData(OWNER)).units).toEqual([]);
+    held.release();
+    await held.done;
+    expect((await write).plan.units.map((u) => u.unit_id)).toEqual(["u2"]);
+  });
+
+  it("블록 저장과 자료 교체가 동시에 와도 고아 참조가 없다 (#83)", async () => {
+    // 학습범위만 먼저 저장 (블록 없음 → 지금은 교체 가능한 상태)
+    const { tasks, taskMeta, ...scope } = plan();
+    await repo.savePlanAdditions(OWNER, scope);
+    const held = holdLock();
+    await held.entered;
+    const save = repo.savePlanAdditions(OWNER, { tasks, taskMeta });
+    await waitForLockWaiters(db, 1);
+    const replace = repo.replaceCourseSource(OWNER, course.course_id, newSyllabus());
+    await waitForLockWaiters(db, 2);
+    held.release();
+    await held.done;
+    const [s, r] = await Promise.allSettled([save, replace]);
+
+    // 순서에 기대지 않고 불변식만: 정확히 하나만 성공
+    expect([s.status, r.status].sort()).toEqual(["fulfilled", "rejected"]);
+    const plan2 = await repo.loadPlanData(OWNER);
+    if (s.status === "fulfilled") {
+      // 블록 저장이 먼저 → 교체는 COURSE_HAS_BLOCKS, 옛 단원·블록 그대로
+      expect(r.status === "rejected" && r.reason).toBeInstanceOf(SourceNotReplaceableError);
+      expect((r as PromiseRejectedResult).reason.code).toBe("COURSE_HAS_BLOCKS");
+      expect(plan2.units.map((u) => u.unit_id)).toEqual(["u1"]);
+      expect(plan2.tasks.map((t) => t.task_id)).toEqual(["t1"]);
+    } else {
+      // 교체가 먼저 → 블록 저장은 옛 단원 참조로 거부(validatePlanData), 블록 없음
+      expect(s.reason).toBeInstanceOf(PlanValidationError);
+      expect(plan2.units.map((u) => u.unit_id)).toEqual(["u2"]);
+      expect(await db.task.count()).toBe(0);
+    }
+    // 어느 쪽이든 블록 범위(TaskItem.scope_id, FK 없음)가 모두 존재하는 단원·문항을 가리킴
+    const items = await db.taskItem.findMany();
+    const unitIds = new Set((await db.studyUnit.findMany()).map((u) => u.unit_id));
+    const questionIds = new Set((await db.questionItem.findMany()).map((q) => q.question_id));
+    for (const i of items) expect(i.scope_kind === "UNIT" ? unitIds.has(i.scope_id) : questionIds.has(i.scope_id)).toBe(true);
   });
 
   it("원문 저장의 과목 확인 뒤 과목 삭제가 커밋되면 FK 위반을 500이 아닌 NotFoundError로 알린다 (#80)", async () => {

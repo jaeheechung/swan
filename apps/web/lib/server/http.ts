@@ -5,7 +5,14 @@
  */
 import { AgentInputError, AgentOutputError } from "@swan/agent";
 import { InvalidProgressError } from "@swan/contracts";
-import { ConflictError, CourseNotDeletableError, InvalidTimerTransitionError, NotFoundError, PlanValidationError } from "@swan/db";
+import {
+  ConflictError,
+  CourseNotDeletableError,
+  InvalidTimerTransitionError,
+  NotFoundError,
+  PlanValidationError,
+  SourceNotReplaceableError,
+} from "@swan/db";
 import { z } from "zod";
 
 export class BadRequestError extends Error {}
@@ -36,7 +43,7 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof InvalidProgressError) return fail(400, "INVALID_PROGRESS", e.message);
   if (e instanceof NotFoundError) return fail(404, "NOT_FOUND", e.message);
   // ConflictError보다 먼저: 잠금 대기 초과(CONFLICT, 다시 시도)와 영구 거부를 화면이 구분하도록 code를 따로 씀
-  if (e instanceof CourseNotDeletableError) return fail(409, e.code, e.message);
+  if (e instanceof CourseNotDeletableError || e instanceof SourceNotReplaceableError) return fail(409, e.code, e.message);
   if (e instanceof ConflictError) return fail(409, "CONFLICT", e.message);
   if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
   if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);

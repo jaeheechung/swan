@@ -4,7 +4,15 @@
 import { applyProgress, type Course, type Task } from "@swan/contracts";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { Prisma } from "../src/generated/prisma/client";
-import { ConflictError, CourseNotDeletableError, createRepository, NotFoundError, PlanValidationError, type PlanAdditions } from "../src/repository";
+import {
+  ConflictError,
+  CourseNotDeletableError,
+  createRepository,
+  NotFoundError,
+  PlanValidationError,
+  type PlanAdditions,
+  SourceNotReplaceableError,
+} from "../src/repository";
 import { CourseUpdate } from "../src/types";
 import { InvalidTimerTransitionError } from "../src/timer";
 import { createTestDb, testDbUrl, truncateAll } from "./helpers";
@@ -492,6 +500,228 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     it("saveExternalSource: 지워진 과목이면 NotFoundError", async () => {
       await repo.deleteCourse(OWNER, course.course_id);
       await expect(repo.saveExternalSource(OWNER, course.course_id, "SYLLABUS", "Ch.3")).rejects.toThrow(NotFoundError);
+    });
+  });
+
+  describe("자료 재제출 교체 (F02·F03, #83)", () => {
+    const syllabus = (tag: string, n = 2, courseId = course.course_id, kind: "SYLLABUS" | "PSEUDO_SYLLABUS" = "SYLLABUS") => ({
+      kind,
+      chapters: [{ chapter_id: `ch-${tag}`, course_id: courseId, name: `챕터 ${tag}` }],
+      units: Array.from({ length: n }, (_, i) => ({ unit_id: `u-${tag}-${i + 1}`, chapter_id: `ch-${tag}`, name: `단원 ${tag}-${i + 1}`, display_order: i + 1 })),
+    });
+    const problems = (tag: string, unitIds: string[], courseId = course.course_id) => ({
+      kind: "RECALL_PROBLEM_LIST" as const,
+      problemSets: [{ problem_set_id: `ps-${tag}`, course_id: courseId, label: `기출 ${tag}`, question_range_raw: "1-2" }],
+      questions: ["1", "2"].map((n) => ({ question_id: `q-${tag}-${n}`, problem_set_id: `ps-${tag}`, label: n, unit_ids: unitIds })),
+    });
+    const ids = async () => {
+      const p = await repo.loadPlanData(OWNER);
+      return {
+        chapters: p.chapters.map((c) => c.chapter_id),
+        units: p.units.map((u) => u.unit_id),
+        problemSets: p.problemSets.map((x) => x.problem_set_id),
+        questions: p.questions.map((q) => q.question_id).sort(),
+      };
+    };
+    const replaceError = async (input: Parameters<typeof repo.replaceCourseSource>[2]) => {
+      const err = await repo.replaceCourseSource(OWNER, course.course_id, input).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SourceNotReplaceableError);
+      expect(err).toBeInstanceOf(ConflictError);
+      return err as SourceNotReplaceableError;
+    };
+    /** 학습범위 + LEARN 블록 하나 (문제 자료 없음) */
+    const scopeWithBlock = (): PlanAdditions => ({
+      chapters: plan().chapters,
+      units: plan().units,
+      tasks: [task("t-learn")],
+      taskMeta: [{ task_id: "t-learn", estimated_minutes: 60, instruction_text: "학습" }],
+    });
+
+    it("실라버스를 두 번 내면 단원은 마지막 한 벌만 남는다", async () => {
+      const first = await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a", 3));
+      expect(first.removed).toEqual({ chapters: 0, units: 0, problem_sets: 0, questions: 0 });
+      expect(first.kept_existing).toBe(false);
+      const second = await repo.replaceCourseSource(OWNER, course.course_id, syllabus("b", 2));
+      expect(second.removed).toEqual({ chapters: 1, units: 3, problem_sets: 0, questions: 0 });
+      expect(await ids()).toEqual({ chapters: ["ch-b"], units: ["u-b-1", "u-b-2"], problemSets: [], questions: [] });
+      expect(second.plan).toEqual(await repo.loadPlanData(OWNER));
+      // 같은 ID로 다시 내도 지운 뒤 넣으므로 기본 키 충돌 없이 교체
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("b", 2));
+      expect((await ids()).units).toEqual(["u-b-1", "u-b-2"]);
+    });
+
+    it("짭라버스(PSEUDO_SYLLABUS)로 내도 실라버스와 같은 교체 단위다", async () => {
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      const r = await repo.replaceCourseSource(OWNER, course.course_id, syllabus("p", 1, course.course_id, "PSEUDO_SYLLABUS"));
+      expect(r.removed).toMatchObject({ chapters: 1, units: 2 });
+      expect(await ids()).toMatchObject({ chapters: ["ch-p"], units: ["u-p-1"] });
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("s"));
+      expect((await ids()).chapters).toEqual(["ch-s"]);
+    });
+
+    it("문제 목록을 다시 내면 문제 자료만 한 벌로 바뀌고 단원은 그대로다", async () => {
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("a", ["u-a-1"]));
+      const r = await repo.replaceCourseSource(OWNER, course.course_id, problems("b", ["u-a-2", "u-a-1"]));
+      expect(r.removed).toEqual({ chapters: 0, units: 0, problem_sets: 1, questions: 2 });
+      expect(await ids()).toEqual({ chapters: ["ch-a"], units: ["u-a-1", "u-a-2"], problemSets: ["ps-b"], questions: ["q-b-1", "q-b-2"] });
+      expect(r.plan.questions.find((q) => q.question_id === "q-b-1")?.unit_ids).toEqual(["u-a-2", "u-a-1"]);
+      expect(await db.questionItemUnit.count()).toBe(4);
+    });
+
+    it("실라버스 교체 시 문제 목록도 함께 지워지고 removed에 지운 수가 담긴다", async () => {
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("a", ["u-a-1", "u-a-2"]));
+      const r = await repo.replaceCourseSource(OWNER, course.course_id, syllabus("b", 1));
+      expect(r.removed).toEqual({ chapters: 1, units: 2, problem_sets: 1, questions: 2 });
+      expect(await ids()).toEqual({ chapters: ["ch-b"], units: ["u-b-1"], problemSets: [], questions: [] });
+      expect(await db.questionItemUnit.count()).toBe(0);
+    });
+
+    it("블록만 있는 과목에 다시 내면 409(COURSE_HAS_BLOCKS)이고 단원·블록 수가 그대로다", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      const before = await repo.loadPlanData(OWNER);
+      const err = await replaceError(syllabus("b"));
+      expect(err.code).toBe("COURSE_HAS_BLOCKS");
+      expect(err.counts).toEqual({ sessions: 0, progress_records: 0, tasks: 3 });
+      expect((await replaceError(problems("b", ["u1"]))).code).toBe("COURSE_HAS_BLOCKS");
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("블록이 있어도 교체 대상이 없으면(문제 목록 첫 제출) 409 없이 더해진다", async () => {
+      await repo.savePlanAdditions(OWNER, scopeWithBlock());
+      const r = await repo.replaceCourseSource(OWNER, course.course_id, problems("a", ["u1"]));
+      expect(r.removed).toEqual({ chapters: 0, units: 0, problem_sets: 0, questions: 0 });
+      expect(await ids()).toMatchObject({ problemSets: ["ps-a"], units: ["u1", "u2"] });
+      expect(r.plan.tasks.map((t) => t.task_id)).toEqual(["t-learn"]);
+      // 이제 지울 것이 생겼으므로 다시 내면 409
+      expect((await replaceError(problems("b", ["u1"]))).code).toBe("COURSE_HAS_BLOCKS");
+      expect((await ids()).problemSets).toEqual(["ps-a"]);
+    });
+
+    it("실행 기록이 있는 과목에 다시 내면 409(COURSE_HAS_RECORDS) — 기록을 먼저 판정", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      await repo.submitProgress(OWNER, { request_id: "req-src-0001", task_id: "t-recall", session_id: null, progress_percent: 30 });
+      const before = await repo.loadPlanData(OWNER);
+      const err = await replaceError(syllabus("b"));
+      expect(err.code).toBe("COURSE_HAS_RECORDS");
+      expect(err.counts).toEqual({ sessions: 0, progress_records: 1, tasks: 3 });
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("교체 중 검증 실패(새 문항이 없는 단원을 가리킴·새 단원이 다른 챕터에 붙음) 시 이전 데이터가 그대로다 (롤백)", async () => {
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("a", ["u-a-1"]));
+      const before = await repo.loadPlanData(OWNER);
+      await expect(repo.replaceCourseSource(OWNER, course.course_id, problems("b", ["u-없음"]))).rejects.toThrow(PlanValidationError);
+      const bad = syllabus("b");
+      bad.units[0]!.chapter_id = "ch-a";
+      const err = await repo.replaceCourseSource(OWNER, course.course_id, bad).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PlanValidationError);
+      expect((err as PlanValidationError).issues.map((i) => i.id)).toContain("u-b-1");
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("다른 과목 소속 챕터·자료를 넣으면 PlanValidationError이고 아무것도 바뀌지 않는다", async () => {
+      const other = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18" });
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      const before = await repo.loadPlanData(OWNER);
+      const err = await repo.replaceCourseSource(OWNER, course.course_id, syllabus("b", 2, other.course_id)).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PlanValidationError);
+      expect((err as PlanValidationError).issues).toContainEqual(expect.objectContaining({ code: "CROSS_COURSE_REF", id: "ch-b" }));
+      await expect(repo.replaceCourseSource(OWNER, course.course_id, problems("b", ["u-a-1"], other.course_id))).rejects.toThrow(PlanValidationError);
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("다른 사용자의 과목이면 NotFoundError, 아무것도 바뀌지 않음", async () => {
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      const before = await repo.loadPlanData(OWNER);
+      await expect(repo.replaceCourseSource(OTHER, course.course_id, syllabus("b"))).rejects.toThrow(NotFoundError);
+      await expect(repo.replaceCourseSource(OWNER, "course_없음", syllabus("b"))).rejects.toThrow(NotFoundError);
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("교체해도 다른 과목의 챕터·단원·문항·블록은 그대로다", async () => {
+      const other = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18" });
+      await repo.replaceCourseSource(OWNER, other.course_id, syllabus("la", 2, other.course_id));
+      await repo.replaceCourseSource(OWNER, other.course_id, problems("la", ["u-la-1"], other.course_id));
+      await repo.savePlanAdditions(OWNER, {
+        tasks: [{ ...task("t-la"), course_id: other.course_id, items: [{ item_id: "i-la", task_id: "t-la", scope_ref: { kind: "QUESTION", id: "q-la-1" }, order: 0 }] }],
+        taskMeta: [{ task_id: "t-la", estimated_minutes: 60, instruction_text: "인출" }],
+      });
+      const otherRows = async () => {
+        const p = await repo.loadPlanData(OWNER);
+        return {
+          chapters: p.chapters.filter((c) => c.course_id === other.course_id),
+          units: p.units.filter((u) => u.unit_id.startsWith("u-la")),
+          problemSets: p.problemSets.filter((x) => x.course_id === other.course_id),
+          questions: p.questions.filter((q) => q.problem_set_id === "ps-la"),
+          tasks: p.tasks,
+        };
+      };
+      const before = await otherRows();
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("a", ["u-a-1"]));
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("b"));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("b", ["u-b-1"]));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("c", ["u-b-2"]));
+      expect(await otherRows()).toEqual(before);
+      expect(before.questions).toHaveLength(2);
+    });
+
+    it("해석 결과가 비면(입력 배열 모두 0개) 기존 단원을 지우지 않는다 (kept_existing)", async () => {
+      const fresh = await repo.replaceCourseSource(OWNER, course.course_id, { kind: "SYLLABUS", chapters: [], units: [] });
+      expect(fresh.kept_existing).toBe(false);
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("a", ["u-a-1"]));
+      const before = await repo.loadPlanData(OWNER);
+      const r = await repo.replaceCourseSource(OWNER, course.course_id, { kind: "SYLLABUS", chapters: [], units: [] });
+      expect(r).toMatchObject({ kept_existing: true, removed: { chapters: 0, units: 0, problem_sets: 0, questions: 0 } });
+      const r2 = await repo.replaceCourseSource(OWNER, course.course_id, { kind: "RECALL_PROBLEM_LIST", problemSets: [], questions: [] });
+      expect(r2.kept_existing).toBe(true);
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("챕터만 있고 단원이 0개인 결과·문제 자료만 있고 문항이 0개인 결과는 빈 결과가 아니라 그대로 저장(교체)된다", async () => {
+      // 첫 제출: 단원 없는 챕터도 저장 (이전 savePlanAdditions와 같음)
+      const first = await repo.replaceCourseSource(OWNER, course.course_id, { kind: "SYLLABUS", chapters: syllabus("x").chapters, units: [] });
+      expect(first).toMatchObject({ kept_existing: false, removed: { chapters: 0, units: 0, problem_sets: 0, questions: 0 } });
+      expect(await ids()).toMatchObject({ chapters: ["ch-x"], units: [] });
+
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("a", ["u-a-1"]));
+      // 교체 대상이 있을 때: 문제 자료만(문항 0개) → 문제 자료 교체, 단원 그대로
+      const ps = await repo.replaceCourseSource(OWNER, course.course_id, { kind: "RECALL_PROBLEM_LIST", problemSets: problems("b", []).problemSets, questions: [] });
+      expect(ps).toMatchObject({ kept_existing: false, removed: { chapters: 0, units: 0, problem_sets: 1, questions: 2 } });
+      expect(await ids()).toEqual({ chapters: ["ch-a"], units: ["u-a-1", "u-a-2"], problemSets: ["ps-b"], questions: [] });
+      // 챕터만(단원 0개) → 챕터·단원·문제 자료 교체
+      const ch = await repo.replaceCourseSource(OWNER, course.course_id, { kind: "SYLLABUS", chapters: syllabus("c").chapters, units: [] });
+      expect(ch).toMatchObject({ kept_existing: false, removed: { chapters: 1, units: 2, problem_sets: 1, questions: 0 } });
+      expect(await ids()).toEqual({ chapters: ["ch-c"], units: [], problemSets: [], questions: [] });
+    });
+
+    it("runExclusive 안에서 교체한 뒤 예외가 나면 삭제까지 모두 롤백된다", async () => {
+      await repo.replaceCourseSource(OWNER, course.course_id, syllabus("a"));
+      await repo.replaceCourseSource(OWNER, course.course_id, problems("a", ["u-a-1"]));
+      const before = await repo.loadPlanData(OWNER);
+      await expect(
+        repo.runExclusive(OWNER, async (r) => {
+          const res = await r.replaceCourseSource(OWNER, course.course_id, syllabus("b"));
+          expect(res.removed.problem_sets).toBe(1);
+          expect((await r.loadPlanData(OWNER)).units.map((u) => u.unit_id)).toEqual(["u-b-1", "u-b-2"]);
+          throw new Error("일부러 실패");
+        }),
+      ).rejects.toThrow("일부러 실패");
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("courseActivity: 다른 사용자 과목은 NotFoundError, 세션·기록·블록 수를 센다", async () => {
+      await expect(repo.courseActivity(OTHER, course.course_id)).rejects.toThrow(NotFoundError);
+      expect(await repo.courseActivity(OWNER, course.course_id)).toEqual({ sessions: 0, progress_records: 0, tasks: 0 });
+      await repo.savePlanAdditions(OWNER, plan());
+      await repo.startSession(OWNER, { task_id: "t-learn", at: "2026-12-01T09:00:00Z" });
+      await repo.submitProgress(OWNER, { request_id: "req-src-0002", task_id: "t-recall", session_id: null, progress_percent: 0 });
+      expect(await repo.courseActivity(OWNER, course.course_id)).toEqual({ sessions: 1, progress_records: 1, tasks: 3 });
     });
   });
 
