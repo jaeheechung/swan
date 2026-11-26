@@ -15,7 +15,7 @@
 | 메모 | 블록(`task_id`)에 귀속, 재배정·보류에도 유지. 잔여율을 바꾸지 않음 | `recordProgress` |
 | LLM 사용처 | F02·F03 해석, F04 최초 블록, F09 추가 블록 요청 **만** | `packages/agent` |
 | 코드 처리 | F07 수행률 / F09 기존 블록 재배정, F10 보류 후보, 배치 | `packages/contracts` / `packages/scheduler` |
-| 운영값 | 계획 블록 ≤ 60분, 최초 여유 10%, 지난 시간은 가용시간 아님 | `MAX_BLOCK_MINUTES`, `SLACK_RATIO` |
+| 운영값 | 계획 블록 ≤ 60분. 최초·재계획 모두 일괄 여유 및 블록별 10% 가산 없이 배정하고 지난 시간은 제외한다 | `packages/scheduler` · [결정 #89](https://github.com/jaeheechung/swan/issues/89) |
 | 재계획 트리거 | 태스크 종료, 캘린더 변경, 새 블록 추가, 전날 미처리 정리 ("하루 1회" 아님) | 백엔드 |
 | 시간 표현 | 날짜 + 시작·종료 시각 (Google Calendar 기반) | `ScheduleBlock` |
 | 폐기 | 와이어프레임 하이퍼링크 결과물 참고 금지 | — |
@@ -44,7 +44,7 @@
 | 공통 계약 `packages/contracts` | Data 2·3·4·7 zod 스키마, `validatePlanData`, `applyProgress`/`recordProgress` | ✅ |
 | DB `packages/db` | Prisma 스키마·마이그레이션·시드, 저장소 계층(저장 전 zod + `validatePlanData`, 같은 수행 응답 1회 적용), 타이머 계산 | ✅ |
 | 에이전트 `packages/agent` | `SwanAgent` **mock**(고정 예시 반환) + 출력 검증 래퍼 `withValidation` | 🟡 mock |
-| 스케줄러 `packages/scheduler` | 베이스라인 greedy: 지난 시간 제외, 60분 분할, 10% 여유, 선행학습, 보류 후보 반환 | 🟡 정책 미정 |
+| 스케줄러 `packages/scheduler` | 베이스라인 greedy: 지난 시간 제외, 60분 분할, 선행학습, 보류 후보 반환 | 🟡 10% 가산 폐지·배정 길이 변경은 [구현 PR #142](https://github.com/jaeheechung/swan/pull/142)에서 추적 |
 | API `apps/web/app/api` | 과목·외부 AI 텍스트·가용시간·계획 생성·스케줄·재계획·세션/타이머·수행률(→자동 재계획)·전체 과업 | ✅ |
 | 화면 `apps/web/app` | S01~S04 + 사이드바 임시 디자인 (로컬 확인용, 최종 디자인 아님) | 🟡 최종 디자인 전 |
 | 배포 | `vercel.json`(icn1), main 머지 시 스테이징 마이그레이션 워크플로 | 설정만 (계정 없음) |
@@ -114,7 +114,7 @@ packages/db (백엔드) — Prisma 스키마·마이그레이션·저장소 계�
 | 블록 보조값 | 에이전트가 블록과 함께 초기 예상시간·수행 지침(`TaskBlockMeta`)을 냄 | `agent/src/types.ts` |
 | mock 예상시간 | 학습 60분, 문항당 20분, 복습 30분 | `agent/src/mock.ts` |
 | 잔여 예상시간 (F08) | 초기 예상시간 × 잔여율 (선형 비례, 올림, 최소 1분) | `web/lib/shared/plan-math.ts` |
-| 스케줄러 | 정렬: 시험일 → 중요도(HIGH>NORMAL>LOW) → CORE 먼저 → 차수 → 학습·인출·복습, 시험일 0시(UTC) 전까지만 배정, 10% 여유는 블록마다 예상시간 × 1.1(올림)이며 재계획 때도 붙음, 예상시간 없으면 60분 | `scheduler/src/index.ts` |
+| 스케줄러 | 정렬: 시험일 → 중요도(HIGH>NORMAL>LOW) → CORE 먼저 → 차수 → 학습·인출·복습, 시험일 0시(UTC) 전까지만 배정, 예상시간 없으면 60분. 기존의 블록별 10% 가산은 #89에서 폐지 결정 | `scheduler/src/index.ts` |
 | 재계획 | 끝난 배정은 기록으로 남기고 앞으로의 배정만 교체, 일찍 끝낸 배정은 종료 시각을 줄여 남김, 실행 중 세션의 배정은 보호, 동시 재계획은 병합하지 않음 | `db/src/repository.ts`, `web/lib/server/planning.ts` |
 | 최초 계획 | 과목당 한 번 (이미 블록이 있는 과목은 제외, 학습범위 없는 과목은 거부) | `web/lib/server/planning.ts` |
 | 타이머 | 이벤트 시각은 서버 시각, 60분 확인은 안내만 하고 추가시간도 실제 학습시간에 포함, 새로고침 시 진행 중 세션만 이어받음 | `web/app/api/sessions`, `web/app/api/tasks/[taskId]/sessions`, `db/src/timer.ts`, `web/app/run/[taskId]` |
