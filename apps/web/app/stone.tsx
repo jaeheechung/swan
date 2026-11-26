@@ -2,6 +2,13 @@
 // 공부한 만큼 12시부터 시계 방향으로 빗금이 차고, 과목은 돌의 바탕색으로 구분합니다.
 import { type CSSProperties, type ReactNode, useId } from "react";
 
+/**
+ * 삼각함수 값을 소수 6자리로 맞춤. 서버(Node)와 브라우저의 Math.sin·cos가 마지막 자리에서 달라
+ * 서버에서 그린 SVG 좌표와 브라우저 좌표가 어긋나는(하이드레이션 불일치) 것을 막음
+ */
+const cos = (a: number) => Math.round(Math.cos(a) * 1e6) / 1e6;
+const sin = (a: number) => Math.round(Math.sin(a) * 1e6) / 1e6;
+
 export const INK = "#4a4038";
 const HATCH = "#70604f";
 const MOSS = "#d4dfb6";
@@ -33,7 +40,7 @@ export function pebblePath(cx: number, cy: number, rx: number, ry: number, seed:
   for (let i = 0; i < n; i++) {
     const a = off + (i / n) * Math.PI * 2;
     const k = 1 + (r() - 0.5) * 0.11;
-    p.push([cx + Math.cos(a) * rx * k, cy + Math.sin(a) * ry * k]);
+    p.push([cx + cos(a) * rx * k, cy + sin(a) * ry * k]);
   }
   const f = (v: number) => v.toFixed(1);
   let d = `M${f(p[0]![0])},${f(p[0]![1])}`;
@@ -49,7 +56,7 @@ function wedgePath(cx: number, cy: number, R: number, ratio: number): string {
   const a0 = -Math.PI / 2;
   const a1 = a0 + ratio * 2 * Math.PI;
   const large = ratio > 0.5 ? 1 : 0;
-  return `M${cx},${cy} L${cx + R * Math.cos(a0)},${cy + R * Math.sin(a0)} A${R},${R} 0 ${large} 1 ${cx + R * Math.cos(a1)},${cy + R * Math.sin(a1)} Z`;
+  return `M${cx},${cy} L${cx + R * cos(a0)},${cy + R * sin(a0)} A${R},${R} 0 ${large} 1 ${cx + R * cos(a1)},${cy + R * sin(a1)} Z`;
 }
 
 const safeId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -130,7 +137,7 @@ function StoneArt({ seed, fill, color, focus, memo, hold, unrecorded }: Omit<Sto
           {f < 1 && (
             <>
               <line x1={cx} y1={cy} x2={cx} y2={cy - r * 1.2} stroke={INK} strokeWidth={1.6} strokeLinecap="round" />
-              <line x1={cx} y1={cy} x2={cx + r * 1.2 * Math.cos(-Math.PI / 2 + f * 2 * Math.PI)} y2={cy + r * 1.2 * Math.sin(-Math.PI / 2 + f * 2 * Math.PI)} stroke={INK} strokeWidth={1.6} strokeLinecap="round" />
+              <line x1={cx} y1={cy} x2={cx + r * 1.2 * cos(-Math.PI / 2 + f * 2 * Math.PI)} y2={cy + r * 1.2 * sin(-Math.PI / 2 + f * 2 * Math.PI)} stroke={INK} strokeWidth={1.6} strokeLinecap="round" />
             </>
           )}
         </g>
@@ -140,7 +147,7 @@ function StoneArt({ seed, fill, color, focus, memo, hold, unrecorded }: Omit<Sto
       {focus &&
         [-60, -20, 20, 200, 240].map((a) => {
           const t = (a * Math.PI) / 180;
-          return <line key={a} x1={cx + Math.cos(t) * r * 1.22} y1={cy + Math.sin(t) * r * 1.22} x2={cx + Math.cos(t) * r * 1.5} y2={cy + Math.sin(t) * r * 1.5} stroke={INK} strokeWidth={2} strokeLinecap="round" />;
+          return <line key={a} x1={cx + cos(t) * r * 1.22} y1={cy + sin(t) * r * 1.22} x2={cx + cos(t) * r * 1.5} y2={cy + sin(t) * r * 1.5} stroke={INK} strokeWidth={2} strokeLinecap="round" />;
         })}
       {memo && <Slip cx={cx} cy={cy} r={r} />}
       {unrecorded && <circle cx={cx + r * 0.82} cy={cy - r * 0.82} r={4.2} fill={STORM} stroke="#fff" strokeWidth={1.4} />}
@@ -165,12 +172,12 @@ function Moss({ cx, cy, r }: { cx: number; cy: number; r: number }) {
   let d = "";
   for (let i = 0; i <= n; i++) {
     const a = ((-165 + (150 * i) / n) * Math.PI) / 180;
-    const x = cx + Math.cos(a) * r * 0.98;
-    const y = cy + Math.sin(a) * r * 0.9;
+    const x = cx + cos(a) * r * 0.98;
+    const y = cy + sin(a) * r * 0.9;
     if (i === 0) d += `M${x},${y}`;
     else {
       const am = ((-165 + (150 * (i - 0.5)) / n) * Math.PI) / 180;
-      d += ` Q${cx + Math.cos(am) * r * 1.24},${cy + Math.sin(am) * r * 1.14} ${x},${y}`;
+      d += ` Q${cx + cos(am) * r * 1.24},${cy + sin(am) * r * 1.14} ${x},${y}`;
     }
   }
   const x = cx - 2;
@@ -234,7 +241,7 @@ export function PomoStone({ seed, ratio, extraRatio, paused, color, children }: 
             {f < 1 && (
               <>
                 <line x1={c} y1={c} x2={c} y2={c - R * 1.2} stroke={INK} strokeWidth={2} />
-                <line x1={c} y1={c} x2={c + R * 1.2 * Math.cos(-Math.PI / 2 + f * 2 * Math.PI)} y2={c + R * 1.2 * Math.sin(-Math.PI / 2 + f * 2 * Math.PI)} stroke={INK} strokeWidth={2.4} />
+                <line x1={c} y1={c} x2={c + R * 1.2 * cos(-Math.PI / 2 + f * 2 * Math.PI)} y2={c + R * 1.2 * sin(-Math.PI / 2 + f * 2 * Math.PI)} stroke={INK} strokeWidth={2.4} />
               </>
             )}
           </g>
@@ -244,7 +251,7 @@ export function PomoStone({ seed, ratio, extraRatio, paused, color, children }: 
         {extraRatio > 0 && (
           <>
             <circle cx={c} cy={c} r={rr} fill="none" stroke={INK} strokeWidth={1.3} strokeDasharray="2 6" strokeLinecap="round" opacity={0.6} />
-            <path d={`M${c},${c - rr} A${rr},${rr} 0 ${extraRatio > 0.5 ? 1 : 0} 0 ${c + rr * Math.cos(a1)},${c + rr * Math.sin(a1)}`} fill="none" stroke={STORM} strokeWidth={5} strokeLinecap="round" />
+            <path d={`M${c},${c - rr} A${rr},${rr} 0 ${extraRatio > 0.5 ? 1 : 0} 0 ${c + rr * cos(a1)},${c + rr * sin(a1)}`} fill="none" stroke={STORM} strokeWidth={5} strokeLinecap="round" />
           </>
         )}
       </svg>
