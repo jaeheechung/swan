@@ -7,7 +7,7 @@
  * ⚠️ 아래 greedy는 "끝까지 흐름이 돌게 하기 위한" 베이스라인입니다.
  *    우선순위 가중치·복습 간격·교차 배치·보류 순서(§11 미정)는 스케줄러 담당이 교체합니다.
  *
- * TODO(스케줄러 파트):
+ * TODO(스케줄러 파트): 휴식의 기본 규칙은 #99에 따르며 추가 예외는 미정이다.
  *   - 정책: 우선순위 가중치, 복습 간격(review_anchor_task_id 활용), 교차 배치, 보류 순서, 블록 사이 휴식
  *   - 여유시간 10%가 최초 계획뿐 아니라 재계획 때마다 붙음 (명세는 "최초 계획 여유시간 10%")
  *   - F11 핵심 충돌(기본 학습·첫 인출끼리) 후보 비교 결과는 아직 없음 (unplaced만 반환)
@@ -55,6 +55,8 @@ export interface ScheduleResult {
 
 const PRIORITY_WEIGHT = { HIGH: 0, NORMAL: 1, LOW: 2 } as const; // 구현 가정
 const ACTIVITY_ORDER = { LEARN: 0, RECALL: 1, REVIEW: 2 } as const; // 학습 → 인출 선행관계
+const STUDY_BEFORE_BREAK = 60;
+const BREAK_MINUTES = 10;
 
 export function schedule(input: ScheduleInput): ScheduleResult {
   return reserveFirstReviews(input, (order) => allocateInOrder(input, order));
@@ -101,6 +103,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
   const unplaced: ScheduleResult["unplaced"] = [];
   let wi = 0;
   let cursor = windows[0]?.start ?? now;
+  let studySinceBreak = 0;
 
   for (const task of pending) {
     const prereqOk = task.required_unit_ids.every((u) => learnedUnits.has(u) || scheduledLearnUnits.has(u));
@@ -118,9 +121,12 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     const placed: ScheduleBlock[] = [];
     let split = 0;
     let localWi = wi;
-    let localCursor = cursor;
+    let lastStudyEnd = cursor;
+    let localStudy = studySinceBreak;
 
     while (minutesLeft > 0 && localWi < windows.length) {
+      // 다음 배정이 있을 때만 휴식을 확보한다. 이미 비어 있던 시간도 10분에 포함한다.
+      let localCursor = localStudy === STUDY_BEFORE_BREAK ? lastStudyEnd + BREAK_MINUTES * 60000 : lastStudyEnd;
       const w = windows[localWi]!;
       localCursor = Math.max(localCursor, w.start);
       const free = Math.floor((Math.min(w.end, examDeadline) - localCursor) / 60000);
@@ -128,12 +134,15 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
         localWi++;
         continue;
       }
-      const len = Math.min(minutesLeft, MAX_BLOCK_MINUTES, free);
+      // 구현 가정: 온전한 10분 휴식 전까지는 짧은 공백 양쪽의 학습을 누적한다.
+      if (localCursor - lastStudyEnd >= BREAK_MINUTES * 60000) localStudy = 0;
+      const len = Math.min(minutesLeft, MAX_BLOCK_MINUTES, free, STUDY_BEFORE_BREAK - localStudy);
       const start = localCursor;
       const end = start + len * 60000;
       placed.push({ task_id: task.task_id, start: new Date(start).toISOString(), end: new Date(end).toISOString(), split_index: split++ });
       minutesLeft -= len;
-      localCursor = end;
+      lastStudyEnd = end;
+      localStudy += len;
     }
 
     if (minutesLeft > 0) {
@@ -142,7 +151,8 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     }
     blocks.push(...placed);
     wi = localWi;
-    cursor = localCursor;
+    cursor = lastStudyEnd;
+    studySinceBreak = localStudy;
     if (task.activity === "LEARN") {
       for (const item of task.items) if (item.scope_ref.kind === "UNIT") scheduledLearnUnits.add(item.scope_ref.id);
     }
