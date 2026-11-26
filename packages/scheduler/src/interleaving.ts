@@ -1,6 +1,7 @@
 import type { Task } from "@swan/contracts";
 import type { ScheduleBlock, ScheduleInput } from "./index";
 import { completionTimes, koreaDay, reviewAnchor, reviewTargetDay, singleUnit } from "./review-target";
+import { chooseReviewUnit } from "./review-rotation";
 
 export function nextReview(input: ScheduleInput, pending: Task[], blocks: ScheduleBlock[], at: number, learned: Set<string>) {
   const base = pending[0]!;
@@ -37,6 +38,7 @@ export function nextReview(input: ScheduleInput, pending: Task[], blocks: Schedu
   const best = firstTarget === undefined ? undefined
     : known.sort((a, b) => Math.abs(a - day) - Math.abs(b - day) || a - b)[0];
   const tied = peers.filter((t) => target(t) === best);
+  if (tied.length === 1) return pending.indexOf(tied[0]!);
 
   const history: { task: Task; at: number }[] = [];
   for (const t of input.tasks) {
@@ -49,16 +51,20 @@ export function nextReview(input: ScheduleInput, pending: Task[], blocks: Schedu
     if (task && start < at) history.push({ task, at: start });
   }
   history.sort((a, b) => b.at - a.at);
-  const recency = new Map<string, number>();
+  const recentUnits: string[] = [];
+  const seenTasks = new Set<string>();
   for (const previous of history) {
     const t = previous.task, unit = unitOf(t);
     if (koreaDay(previous.at) !== day || t.activity !== "REVIEW" || t.course_id !== base.course_id ||
       unit?.chapter_id !== chapter) break;
-    if (!recency.has(unit.unit_id)) recency.set(unit.unit_id, recency.size);
+    if (seenTasks.has(t.task_id)) continue;
+    seenTasks.add(t.task_id);
+    recentUnits.push(unit.unit_id);
   }
-  const age = (t: Task) => recency.get(unitOf(t)!.unit_id) ?? Infinity;
-  tied.sort((a, b) => age(b) - age(a) || unitOf(a)!.display_order - unitOf(b)!.display_order || a.task_id.localeCompare(b.task_id));
-  return pending.indexOf(tied[0]!);
+  tied.sort((a, b) => unitOf(a)!.display_order - unitOf(b)!.display_order || a.task_id.localeCompare(b.task_id));
+  const candidates = [...new Set(tied.map(t => unitOf(t)!.unit_id))];
+  const chosen = chooseReviewUnit(candidates, recentUnits);
+  return pending.indexOf(tied.find(t => unitOf(t)!.unit_id === chosen)!);
 }
 
 /** Different durations can turn a harmless-looking tie into the loss of a later committed task. */
