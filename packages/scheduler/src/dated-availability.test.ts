@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { effectiveAvailability } from "./dated-availability";
+import { effectiveAvailability, listAvailableWindows } from "./dated-availability";
 import { Course, Task } from "@swan/contracts";
 import { schedule, type AvailabilityWindow } from "./index";
 
@@ -97,5 +97,24 @@ describe("주간 가용시간과 일회성 예외", () => {
     ]) {
       expect(() => schedule({ ...input, weeklyWindows: [rule] })).toThrow(RangeError);
     }
+  });
+});
+
+describe("listAvailableWindows (화면용, 설계 정리 D1)", () => {
+  const course = { course_id: "c", name: "미적분", exam_date: "2026-12-04", priority_level: "NORMAL" } as Course;
+
+  it("요일 패턴을 마지막 시험일까지 펼치고 날짜 구간과 합친다 (맞닿으면 하나로)", () => {
+    // 2026-12-01은 화요일. 매주 화(2) 19~21시 + 그날 21~22시 날짜 구간
+    const out = listAvailableWindows({
+      windows: [{ start: "2026-12-01T21:00:00+09:00", end: "2026-12-01T22:00:00+09:00" }],
+      weeklyWindows: [{ weekday: 2, startMinute: 19 * 60, endMinute: 21 * 60 }],
+      courses: [course],
+    }, "2026-12-01T09:00:00+09:00");
+    expect(out).toEqual([{ start: "2026-12-01T10:00:00.000Z", end: "2026-12-01T13:00:00.000Z" }]);
+  });
+
+  it("과목이 없으면 요일 패턴은 펼치지 않고 날짜 구간만 돌려준다", () => {
+    const windows = [{ start: "2026-12-01T10:00:00.000Z", end: "2026-12-01T11:00:00.000Z" }];
+    expect(listAvailableWindows({ windows, weeklyWindows: [{ weekday: 2, startMinute: 0, endMinute: 60 }], courses: [] }, "2026-12-01T00:00:00Z")).toEqual(windows);
   });
 });

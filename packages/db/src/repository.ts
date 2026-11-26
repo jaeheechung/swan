@@ -43,6 +43,7 @@ import {
 import { Prisma } from "./generated/prisma/client";
 import {
   fromIsoDate,
+  iso,
   taskInclude,
   toAvailabilityWindow,
   toChapter,
@@ -76,6 +77,8 @@ import {
   ResumeNoteUpdate,
   ReviewInput,
   type ScheduleBlockRecord,
+  TaskCompletion,
+  WeeklyAvailabilitySlot,
   TaskPlanMeta,
   type TimerEventType,
 } from "./types";
@@ -132,6 +135,16 @@ const WindowInput = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type WindowInput = z.input<typeof WindowInput>;
+
+/** 요일·시작 순 (같은 입력이면 같은 순서) */
+async function listWeekly(db: Pick<Db, "weeklyAvailabilitySlot">, ownerId: string): Promise<WeeklyAvailabilitySlot[]> {
+  const rows = await db.weeklyAvailabilitySlot.findMany({
+    where: { user_id: ownerId },
+    orderBy: [{ weekday: "asc" }, { start_minute: "asc" }, { end_minute: "asc" }],
+    select: { weekday: true, start_minute: true, end_minute: true },
+  });
+  return rows.map((r) => WeeklyAvailabilitySlot.parse(r));
+}
 
 const BlockInput = z.object({
   task_id: z.string().min(1),
@@ -441,6 +454,7 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.extraRequest.deleteMany({ where: { owner_id: userId } });
         await tx.scheduleBlock.deleteMany({ where: { user_id: userId } });
         await tx.availabilityWindow.deleteMany({ where: { user_id: userId } });
+        await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
     },
@@ -678,6 +692,22 @@ function buildRepository(db: Db, scope: Scope) {
     async listAvailability(ownerId: string): Promise<AvailabilityWindow[]> {
       const rows = await c.availabilityWindow.findMany({ where: { user_id: ownerId }, orderBy: { start_at: "asc" } });
       return rows.map(toAvailabilityWindow);
+    },
+
+    /** 요일별 패턴 교체 (#92, 설계 정리 D1). 펼치지 않고 그대로 저장 — 재계획 때 스케줄러가 시험일까지 펼침 */
+    async replaceWeeklyAvailability(ownerId: string, slots: WeeklyAvailabilitySlot[]): Promise<WeeklyAvailabilitySlot[]> {
+      const parsed = z.array(WeeklyAvailabilitySlot).parse(slots);
+      return exclusive(ownerId, async (tx) => {
+        await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: ownerId } });
+        await tx.weeklyAvailabilitySlot.createMany({
+          data: parsed.map((w) => ({ slot_id: newId("wslot"), user_id: ownerId, ...w })),
+        });
+        return listWeekly(tx, ownerId);
+      });
+    },
+
+    async listWeeklyAvailability(ownerId: string): Promise<WeeklyAvailabilitySlot[]> {
+      return listWeekly(c, ownerId);
     },
 
     // ── 배정·보류 후보 (구현 가정) ──
@@ -1097,6 +1127,51 @@ function buildRepository(db: Db, scope: Scope) {
         orderBy: [{ created_at: "asc" }, { remaining_before: "desc" }, { remaining_after: "desc" }],
       });
       return rows.map(toProgressRecord);
+    },
+
+    /**
+     * Task별 실제 완료 시각 (#96, 재계획 입력 completedTaskEnds). 소유자 범위, 조회만 (잠금 없음, 잠금 안에서는 r로 부르면 같은 트랜잭션).
+     * 잔여율을 처음 0으로 만든 기록(remaining_before > 0, remaining_after = 0)만 — Task당 하나, 기록 순. LEARN·RECALL·REVIEW 모두.
+     * 구현 가정(#96, 설계 정리 D2): 완료 시각은 실제로 공부를 끝낸 때에 가까운 값부터 고른다.
+     *   1) 그 기록에 연결된 같은 Task의 종료 세션 ended_at (타이머로 끝낸 경우)
+     *   2) 그 기록에 연결된 배정의 end_at (하루 정리·배정을 지정한 수행률 제출). 단 기록 시각보다 늦으면 기록 시각
+     *      (앞으로의 배정을 미리 끝냈다고 응답한 경우 완료 시각이 미래가 되지 않게)
+     *   3) 기록의 created_at (세션·배정 없이 낸 응답)
+     *   하루 정리로 다음 날 응답해도 배정 시각이 남아 있으면 한국 날짜 기준 복습 간격이 하루 밀리지 않는다.
+     *   0%·70% 응답, 타이머만 끝낸 세션(기록 없음)은 잔여율이 0이 아니므로 완료 시각이 없음.
+     * 구현 가정(#96): 이미 0인 Task에 다시 0이 되는 기록은 생기지 않지만(100% 거부), 혹시 여럿이면 가장 이른 기록을 씀.
+     */
+    async listTaskCompletions(ownerId: string): Promise<TaskCompletion[]> {
+      const rows = await c.progressRecord.findMany({
+        where: { task: courseWhere(ownerId), remaining_after: 0, remaining_before: { gt: 0 } },
+        orderBy: [{ created_at: "asc" }, { record_id: "asc" }],
+        select: {
+          task_id: true,
+          record_id: true,
+          created_at: true,
+          session: { select: { task_id: true, status: true, ended_at: true } },
+          block: { select: { end_at: true } },
+        },
+      });
+      const first = new Map<string, TaskCompletion>();
+      for (const r of rows) {
+        if (first.has(r.task_id)) continue;
+        const ended = r.session && r.session.task_id === r.task_id && r.session.status === "ENDED" ? r.session.ended_at : null;
+        const blockEnd = r.block ? (r.block.end_at < r.created_at ? r.block.end_at : r.created_at) : null;
+        const [at, source] = ended ? [ended, "SESSION_END"] as const : blockEnd ? [blockEnd, "BLOCK_END"] as const : [r.created_at, "RECORDED"] as const;
+        first.set(r.task_id, TaskCompletion.parse({ task_id: r.task_id, record_id: r.record_id, completed_at: iso(at), source }));
+      }
+      return [...first.values()];
+    },
+
+    /**
+     * 추가 블록 요청(F09)으로 만든 task_id (#96, 단원 학습 완료 판단에서 보강 학습을 가리는 데 씀). 소유자 범위, 조회만.
+     * 완료(COMPLETED)한 요청의 task_ids만 — 처리 중·실패한 요청은 블록을 저장하지 않았음.
+     * 구현 가정: 데모 초기화가 추가 요청 기록을 지우면(그때 블록도 함께 지워짐) 여기서도 빠짐.
+     */
+    async listSupplementalTaskIds(ownerId: string): Promise<string[]> {
+      const rows = await c.extraRequest.findMany({ where: { owner_id: ownerId, status: "COMPLETED" }, select: { task_ids: true } });
+      return rows.flatMap((r) => r.task_ids);
     },
   };
 }

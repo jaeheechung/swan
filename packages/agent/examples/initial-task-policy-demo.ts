@@ -23,7 +23,7 @@ async function main() {
     if (!result.diagnostics.length) console.log("- 없음");
     result.diagnostics.forEach((d) => console.log(`- ${d.message}${d.question_ids ? ` (${d.question_ids.join(", ")})` : ""}`));
   };
-  print("예시 1. 기본 구성: 중간고사 기출을 기출로 지정 → 전체 학습 → 기출문제풀이 → 복습 1회", await planner.preview(ctx, {
+  print("예시 1. 기본 구성: 중간고사 기출을 기출로 지정 → 전체 학습 → 기출문제풀이 → 복습 1·2차", await planner.preview(ctx, {
     preferences: { exam_set_ids: ["midterm"] },
   }));
   print("예시 2. 학습 강도 '반복 강화' + 첫 단원 학습 분할: 중단원별 복습 2회", await planner.preview(ctx, {

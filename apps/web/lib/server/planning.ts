@@ -12,7 +12,7 @@
  *   구현 가정: 같은 사용자의 동시 요청은 병합하지 않고 직렬화 (§11 "중복 호출 병합" 미정) — 재계획은 코드라
  *   결정적이어서 순서대로 다시 해도 결과가 같음.
  */
-import { AgentInputError, AgentOutputError, type PlanContext, type SwanAgent } from "@swan/agent";
+import { AgentInputError, AgentOutputError, DEFAULT_STUDY_INTENSITY, type PlanContext, type StudyIntensity, type SwanAgent } from "@swan/agent";
 import type { Chapter, Course, PlanData, ProblemSet, QuestionItem, StudyUnit, Task } from "@swan/contracts";
 import {
   assertSourceReplaceable,
@@ -37,11 +37,12 @@ import {
   hasReplacementTargets,
   type SourceRemovedCounts,
   splitForReplacement,
+  type TaskPlanMeta,
   type WindowInput,
 } from "@swan/db";
-import { schedule } from "@swan/scheduler";
-import { completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
-import { taskCompletionEnds } from "./task-completions";
+import { listAvailableWindows, type ScheduleInput, schedule } from "@swan/scheduler";
+import { completedTaskEnds, completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
+import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
   type AddedTask,
   buildOverview,
@@ -50,6 +51,7 @@ import {
   reviewStatusOf,
   type ScheduleView,
   scopeLabels,
+  type TimeRange,
   summarizeTasks,
 } from "./views";
 
@@ -84,6 +86,7 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  *
  * - 잔여율 > 0 인 같은 블록을 메모와 함께 다시 배치, 잔여율 0은 제외 (스케줄러가 거름)
  * - 이미 지난 시간은 가용시간이 아님 (스케줄러가 now로 자름)
+ * - 완료 단원과 Task별 실제 완료 시각(#96, completedTaskEnds)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
  * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
  *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
  *
@@ -98,15 +101,41 @@ export async function replan(repo: Repository, ownerId: string, now: Date = new 
   return repo.runExclusive(ownerId, (r) => replanLocked(r, ownerId, now));
 }
 
-/** 이미 소유자 잠금을 잡은 흐름(runExclusive 안)에서 쓰는 재계획. 다른 쓰기와 같은 트랜잭션으로 묶을 때 사용 */
-export async function replanLocked(r: LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+/** 재계획 입력과, 저장 뒤 화면 응답에 다시 쓰는 조회 결과 */
+export interface ReplanInput {
+  input: ScheduleInput;
+  plan: PlanData;
+  meta: TaskPlanMeta[];
+  /** 화면용 공부 가능 구간 (날짜 구간 + 펼친 요일 패턴) */
+  availability: TimeRange[];
+}
+
+/**
+ * 재계획 엔진 입력을 만듦. 조회만 하므로 잠금 없음 (replanLocked는 잠금 안에서 r로 부름 — 같은 트랜잭션이라
+ * 방금 쓴 수행률 기록도 보임).
+ * 운영 경로는 항상 replanLocked를 거침(잠금 트랜잭션 하나에서 읽어 일관된 스냅샷). 일반 Repository를 넘기면 조회가
+ * 따로따로(병렬) 실행돼 같은 스냅샷이 보장되지 않으므로 테스트·조회 확인용으로만 씀.
+ *
+ * - completedUnitIds·completedTaskEnds(#96)는 실행 중 배정을 빼기 전의 전체 plan.tasks로 계산
+ * - completedTaskEnds: task_id → 실제 완료 시각 (설계 정리 D2). 잔여율을 처음 0으로 만든 기록 기준으로 종료 세션 →
+ *   연결 배정 종료 → 기록 시각 순 (listTaskCompletions). now와 구분 — 0%·70% 응답·타이머만 끝낸 과업에는 생기지 않음
+ * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료. 추가 요청(F09)으로 만든 LEARN은 보강이라
+ *   판단에서 뺌 (listSupplementalTaskIds, plan-math의 learnBasisByUnit)
+ * - 실행 중 배정은 busy로 넘겨 가용시간에서 빼고(스케줄러), 그 Task는 inProgressTasks로 선행조건에 남김
+ */
+export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, availability, locked] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, completions, supplementalIds] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
+    r.listWeeklyAvailability(ownerId),
     r.listLockedBlocks(ownerId, nowIso),
+    r.listTaskCompletions(ownerId),
+    r.listSupplementalTaskIds(ownerId),
   ]);
+  const weeklyWindows = weekly.map(toSchedulerWeekly);
+  const supplemental = new Set(supplementalIds);
 
   const lockedTaskIds = new Set(locked.map((b) => b.task_id));
   const tasks = plan.tasks.filter((t) => !lockedTaskIds.has(t.task_id));
@@ -118,36 +147,48 @@ export async function replanLocked(r: LockedRepository, ownerId: string, now: Da
     if (m) estimatedMinutes[t.task_id] = remainingEstimate(m.estimated_minutes, t.remaining_percent);
   }
 
-  const result = schedule({
+  const input: ScheduleInput = {
     now: nowIso,
     courses: plan.courses,
     units: plan.units,
     tasks,
     estimatedMinutes,
-    completedTaskEnds: await taskCompletionEnds(r, ownerId, plan.tasks),
+    completedTaskEnds: completedTaskEnds(plan.tasks, completions),
     inProgressTasks: plan.tasks.filter((t) => lockedTaskIds.has(t.task_id)),
-    completedUnitIds: completedUnitIds(plan.tasks),
-    windows: availability,
+    completedUnitIds: completedUnitIds(plan.tasks, supplemental),
+    windows,
+    weeklyWindows,
     busy: locked,
-  });
+  };
+  const availability = listAvailableWindows({ windows, weeklyWindows, courses: plan.courses }, nowIso);
+  return { input, plan, meta, availability };
+}
 
-  const saved = await r.replaceSchedule(ownerId, { now: nowIso, blocks: result.blocks, holds: result.unplaced });
+/** 이미 소유자 잠금을 잡은 흐름(runExclusive 안)에서 쓰는 재계획. 다른 쓰기와 같은 트랜잭션으로 묶을 때 사용 */
+export async function replanLocked(r: LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+  const { input, plan, meta, availability } = await loadReplanInput(r, ownerId, now);
+  const result = schedule(input);
+
+  const saved = await r.replaceSchedule(ownerId, { now: input.now, blocks: result.blocks, holds: result.unplaced });
   // 같은 트랜잭션이라 방금 쓴 수행률 기록(하루 정리 등)도 보임. 지워진 앞으로의 배정에 붙었던 연결은 SET NULL로 빠짐
   const marks = await r.listReviewMarks(ownerId);
-  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks });
+  return buildScheduleView({ now: input.now, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks });
 }
 
 /** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */
 export async function getScheduleView(repo: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  const [plan, meta, availability, blocks, holds, marks] = await Promise.all([
+  const [plan, meta, windows, weekly, blocks, holds, marks] = await Promise.all([
     repo.loadPlanData(ownerId),
     repo.listTaskMeta(ownerId),
     repo.listAvailability(ownerId),
+    repo.listWeeklyAvailability(ownerId),
     repo.listScheduleBlocks(ownerId),
     repo.listHoldCandidates(ownerId),
     repo.listReviewMarks(ownerId),
   ]);
-  return buildScheduleView({ now: now.toISOString(), plan, meta, availability, blocks, holds, marks });
+  const nowIso = now.toISOString();
+  const availability = listAvailableWindows({ windows, weeklyWindows: weekly.map(toSchedulerWeekly), courses: plan.courses }, nowIso);
+  return buildScheduleView({ now: nowIso, plan, meta, availability, blocks, holds, marks });
 }
 
 // ───────────────────────── F01 과목 수정·삭제 ─────────────────────────
@@ -285,6 +326,10 @@ export async function submitExternalSource(
  * ③ 잠금 안에서 최신 계획을 다시 읽어 대상 과목이 그사이 사라졌거나(404) 계획이 생겼으면(409) 저장하지 않고,
  * 아니면 저장과 재계획을 한 트랜잭션으로 → 동시에 두 번 와도 블록은 한 벌, 재계획이 실패하면 블록도 저장되지 않음.
  * 구현 가정: request_id가 없어 재전송을 구분할 수 없으므로 실패 후 다시 요청하면 LLM을 다시 부름.
+ *
+ * 학습 강도(#113): options.intensity를 대상 과목 전체의 에이전트 입력으로 그대로 넘김, 생략하면 DEFAULT_STUDY_INTENSITY.
+ * 구현 가정(#109 결정 전): 요청 한 번에 하나, 저장하지 않음(재계획·추가 요청에는 쓰지 않음). 과목 중요도와 별개.
+ * 허용하지 않은 값은 라우트의 zod 검증(400 VALIDATION)과 에이전트 래퍼(400 AGENT_INPUT)가 막음.
  */
 export async function buildInitialPlan(
   repo: Repository,
@@ -292,6 +337,7 @@ export async function buildInitialPlan(
   ownerId: string,
   courseIds: string[] | undefined,
   now: Date = new Date(),
+  options: { intensity?: StudyIntensity } = {},
 ): Promise<ScheduleView> {
   const plan = await repo.loadPlanData(ownerId);
   const targets = pickInitialTargets(plan, courseIds);
@@ -307,7 +353,7 @@ export async function buildInitialPlan(
     throw new ConflictError(`학습범위가 없는 과목이 있습니다: ${noScope.map((c) => c.name).join(", ")}. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요`);
   }
 
-  const out = await agent.buildInitialTasks(ctx);
+  const out = await agent.buildInitialTasks(ctx, { intensity: options.intensity ?? DEFAULT_STUDY_INTENSITY });
 
   return repo.runExclusive(ownerId, async (r) => {
     // LLM을 기다리는 사이 같은 과목의 최초 계획이 먼저 저장됐을 수 있으므로 최신 상태로 다시 확인
@@ -557,8 +603,10 @@ export async function submitDailyReview(repo: Repository, ownerId: string, input
 // ───────────────────────── 가용시간 ─────────────────────────
 
 /**
- * 가용시간 교체 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
+ * 가용시간(날짜 구간) 교체 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
  * 구현 가정: 저장과 재계획을 한 트랜잭션으로 — 재계획이 실패하면 가용시간도 바뀌지 않아 그대로 다시 요청하면 됨.
+ * 구현 가정(설계 정리 D1): 날짜 구간과 요일 패턴은 둘 중 하나만 쓰는 입력 방식 — 날짜 구간을 저장하면 요일 패턴을 비움
+ *   (PUT 한 번이 사용자의 가용시간 전체를 바꾸는 규칙 유지).
  */
 export async function saveAvailabilityAndReplan(
   repo: Repository,
@@ -568,7 +616,31 @@ export async function saveAvailabilityAndReplan(
 ): Promise<{ windows: AvailabilityWindow[]; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
     const saved = await r.replaceAvailability(ownerId, windows);
+    await r.replaceWeeklyAvailability(ownerId, []);
     return { windows: saved, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/**
+ * 요일별 가용시간(주간 패턴) 교체 → 재계획 (F01 시간 조건, #92, 설계 정리 D1).
+ * 패턴을 그대로 저장하고, 날짜로 펼치는 일은 재계획 때마다 스케줄러가 함(weeklyWindows: 어제 ~ 마지막 시험일).
+ * 그래서 과목 추가·시험일 변경 뒤에도 다음 재계획이 새 기간으로 펼침. 지난 시간은 스케줄러가 now로 자름(§9-11).
+ * weekly: []는 가용시간 비우기.
+ * 구현 가정: 날짜 구간 직접 입력과 섞지 않음 — 요일 패턴을 저장하면 날짜 구간을 비움 (saveAvailabilityAndReplan과 대칭).
+ * 구현 가정: 저장+재계획 한 트랜잭션(#84).
+ * 응답 windows는 화면용으로 펼친 결과(스케줄러 listAvailableWindows, 실행 중 배정·캘린더 일정은 빼지 않음).
+ */
+export async function saveWeeklyAvailabilityAndReplan(
+  repo: Repository,
+  ownerId: string,
+  slots: WeeklySlot[],
+  now: Date = new Date(),
+): Promise<{ weekly: WeeklySlot[]; windows: TimeRange[]; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const saved = await r.replaceWeeklyAvailability(ownerId, slots.map(toStoredSlot));
+    await r.replaceAvailability(ownerId, []);
+    const schedule = await replanLocked(r, ownerId, now);
+    return { weekly: saved.map(fromStoredSlot), windows: schedule.windows, schedule };
   });
 }
 

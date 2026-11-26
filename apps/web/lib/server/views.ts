@@ -1,11 +1,11 @@
 /**
  * 화면 조회 모델 (순수 함수) — S02 스케줄, S03 전체 과업
  *
- * 같은 Task를 날짜·시각(S02)과 과목·활동(S03)이라는 다른 위계로 보여줍니다 (§4.6).
+ * 같은 Task를 날짜·시각(S02)과 과목 → 대단원 → 중단원 → 활동(S03, #104)이라는 다른 위계로 보여줍니다 (§4.6).
  * 한 Task가 여러 배정으로 나뉘어도 Task는 한 번만 집계합니다 (§10.2 "하나의 과업이 여러 실행 블록으로 분할").
  */
 import { type Activity, cumulativeCompletion, isCompleted, type PlanData, type Task } from "@swan/contracts";
-import type { AvailabilityWindow, HoldCandidate, HoldReason, ReviewMark, ReviewStatus, ScheduleBlockRecord, TaskPlanMeta } from "@swan/db";
+import type { HoldCandidate, HoldReason, ReviewMark, ReviewStatus, ScheduleBlockRecord, TaskPlanMeta } from "@swan/db";
 
 export type { ReviewStatus } from "@swan/db";
 
@@ -65,11 +65,18 @@ export function summarizeTasks(plan: PlanData, meta: TaskPlanMeta[]): Map<string
   );
 }
 
+/** 시작·종료 시각 (ISO 8601) */
+export interface TimeRange {
+  start: string;
+  end: string;
+}
+
 export interface ScheduleViewInput {
   now: string;
   plan: PlanData;
   meta: TaskPlanMeta[];
-  availability: AvailabilityWindow[];
+  /** 화면에 보여 줄 공부 가능 구간 (날짜 구간 + 펼친 요일 패턴, 스케줄러 listAvailableWindows) */
+  availability: TimeRange[];
   blocks: ScheduleBlockRecord[];
   holds: HoldCandidate[];
   /** 배정에 연결된 수행률 기록 (repo.listReviewMarks) — 지난 배정의 review_status 판정용 */
@@ -78,7 +85,7 @@ export interface ScheduleViewInput {
 
 export interface ScheduleView {
   now: string;
-  windows: AvailabilityWindow[];
+  windows: TimeRange[];
   /**
    * review_status(#88): 지난 배정(is_past)이면 그 배정에 연결된 수행률 기록으로 판정, 앞으로의·진행 중 배정은 null.
    * 화면의 "정리 필요" = UNRECORDED && task.remaining_percent > 0 (완료된 블록은 정리 대상 아님)
@@ -139,6 +146,45 @@ export interface OverviewTask extends TaskSummary {
   /** 앞으로(끝나지 않은) 배정 수. Task 수를 세는 값이 아님 */
   future_block_count: number;
   next_block_start: string | null;
+  /**
+   * 이 Task가 다루는 중단원 ID (#104) — 범위의 UNIT + 문항(QUESTION)의 unit_ids, 중복 없이 대단원 순 → display_order → 조회 순(DB에서는 unit_id 순).
+   * 첫 번째가 S03에서 이 Task를 놓는 중단원. 빈 배열이면 과목의 unassigned에 놓임. 다른 과목의 중단원은 넣지 않음.
+   */
+  unit_ids: string[];
+}
+
+/**
+ * Task 수 집계. 배정(블록) 수가 아니라 Task 수를 셉니다 — 여러 배정으로 나뉜 Task도 한 번.
+ * 세 상태는 서로 배타적이지 않습니다 (부분 수행이면서 보류 후보일 수 있음).
+ */
+export interface OverviewCounts {
+  tasks: number;
+  completed: number;
+  partially_done: number;
+  on_hold: number;
+}
+
+export interface OverviewActivityGroup {
+  activity: Activity;
+  tasks: OverviewTask[];
+}
+
+export interface OverviewUnit {
+  unit_id: string;
+  name: string;
+  display_order: number;
+  /** 이 중단원에 놓인 Task만 집계 (대표 중단원 기준이라 대단원 집계 = 중단원 집계의 합) */
+  counts: OverviewCounts;
+  /** 활동 셋을 항상 LEARN → RECALL → REVIEW 순으로 (Task가 없으면 빈 목록) */
+  activities: OverviewActivityGroup[];
+}
+
+export interface OverviewChapter {
+  chapter_id: string;
+  name: string;
+  /** = 아래 중단원 counts의 합 */
+  counts: OverviewCounts;
+  units: OverviewUnit[];
 }
 
 export interface OverviewCourse {
@@ -146,21 +192,95 @@ export interface OverviewCourse {
   name: string;
   exam_date: string;
   priority_level: PlanData["courses"][number]["priority_level"];
-  counts: { tasks: number; completed: number; partially_done: number; on_hold: number };
-  activities: { activity: Activity; tasks: OverviewTask[] }[];
+  /** 과목 전체 Task 집계 = 대단원 counts의 합 + unassigned 집계 */
+  counts: OverviewCounts;
+  /**
+   * 기존 표시용 과목 → 활동 묶음 (변경 없음).
+   * TODO(백엔드 파트): 화면이 chapters로 바뀐 뒤 제거
+   */
+  activities: OverviewActivityGroup[];
+  /**
+   * S03 과목 → 대단원 → 중단원 → 활동 → Task (#104). 각 Task는 대표 중단원(unit_ids[0]) 한 곳에만 나옵니다.
+   * 과업이 없는 대단원·중단원도 빈 목록·0 집계로 포함.
+   * TODO(프론트 파트): app/tasks에서 chapters[].units[].activities로 그리고, unassigned가 있으면 따로 표시,
+   * unit_ids가 둘 이상이면 "함께 다루는 중단원" 칩 표시(선택), 과목 머리의 "블록 {counts.tasks}" 문구는 Task 수이므로 "과업"으로
+   */
+  chapters: OverviewChapter[];
+  /** 중단원을 찾지 못한 Task (unit_ids가 빈 배열) — 활동 → 차수 → 생성 순 */
+  unassigned: OverviewTask[];
 }
 
 const ACTIVITIES: Activity[] = ["LEARN", "RECALL", "REVIEW"];
 
-/** S03: 과목 → 활동 → Task. Task마다 한 번만 나옵니다. */
+/** Task 수 집계 (§10.2 "하나의 과업이 여러 실행 블록으로 분할" — 배정이 아니라 Task를 셈) */
+export function countTasks(tasks: OverviewTask[]): OverviewCounts {
+  return {
+    tasks: tasks.length,
+    completed: tasks.filter((t) => t.is_completed).length,
+    partially_done: tasks.filter((t) => t.is_partially_done).length,
+    on_hold: tasks.filter((t) => t.hold).length,
+  };
+}
+
+/** 같은 활동 안에서는 차수 순 (같은 차수는 생성 순 유지) */
+function groupByActivity(tasks: OverviewTask[]): OverviewActivityGroup[] {
+  return ACTIVITIES.map((activity) => ({
+    activity,
+    tasks: tasks.filter((t) => t.activity === activity).sort((a, b) => a.round_no - b.round_no),
+  }));
+}
+
+/**
+ * Task → 다루는 중단원 ID 목록 (순수 함수).
+ * 구현 가정(#104): Task의 중단원 = 범위의 UNIT ∪ 문항(QUESTION)의 unit_ids. required_unit_ids(선행 조건)는 범위가 아니라 넣지 않음.
+ * 없는 중단원·대단원이 없는 중단원·Task와 다른 과목의 중단원은 버림. 중복 없이
+ * 대단원 순(plan.chapters 순서) → display_order → plan.units 조회 순(DB에서는 unit_id 순)으로 정렬 (TaskItem.order는 쓰지 않음).
+ */
+export function createUnitResolver(plan: Pick<PlanData, "chapters" | "units" | "questions">): (task: Task) => string[] {
+  const chapterIndex = new Map(plan.chapters.map((c, i) => [c.chapter_id, { index: i, course_id: c.course_id }]));
+  const rank = new Map<string, { course_id: string; key: [number, number, number] }>();
+  plan.units.forEach((u, i) => {
+    const ch = chapterIndex.get(u.chapter_id);
+    if (ch) rank.set(u.unit_id, { course_id: ch.course_id, key: [ch.index, u.display_order, i] });
+  });
+  const questionUnits = new Map(plan.questions.map((q) => [q.question_id, q.unit_ids]));
+  const compare = (a: string, b: string) => {
+    const ka = rank.get(a)!.key;
+    const kb = rank.get(b)!.key;
+    return ka[0] - kb[0] || ka[1] - kb[1] || ka[2] - kb[2];
+  };
+  return (task) => {
+    const ids = new Set<string>();
+    for (const { scope_ref } of task.items) {
+      const candidates = scope_ref.kind === "UNIT" ? [scope_ref.id] : (questionUnits.get(scope_ref.id) ?? []);
+      for (const id of candidates) if (rank.get(id)?.course_id === task.course_id) ids.add(id);
+    }
+    return [...ids].sort(compare);
+  };
+}
+
+/** S03: 과목 → 대단원 → 중단원 → 활동 → Task (#104). Task마다 한 번만 나옵니다 (기존 과목 → 활동 묶음도 함께). */
 export function buildOverview(input: OverviewInput): { now: string; courses: OverviewCourse[] } {
   const summaries = summarizeTasks(input.plan, input.meta);
+  const unitsOf = createUnitResolver(input.plan);
   const now = new Date(input.now).getTime();
   const holdByTask = new Map(input.holds.map((h) => [h.task_id, h]));
   const futureByTask = new Map<string, ScheduleBlockRecord[]>();
   for (const b of input.blocks) {
     if (new Date(b.end).getTime() <= now) continue;
     futureByTask.set(b.task_id, [...(futureByTask.get(b.task_id) ?? []), b]);
+  }
+  // 구현 가정(#104): 대단원 순서 = plan.chapters 순서 (Chapter에 순서 필드가 없고, DB는 created_at 순 = 입력 순으로 돌려줌).
+  // 중단원 순서 = display_order → 조회 순(DB에서는 unit_id 순)
+  const unitIndex = new Map(input.plan.units.map((u, i) => [u.unit_id, i]));
+  const unitsByChapter = new Map<string, PlanData["units"]>();
+  for (const u of input.plan.units) {
+    let list = unitsByChapter.get(u.chapter_id);
+    if (!list) unitsByChapter.set(u.chapter_id, (list = []));
+    list.push(u);
+  }
+  for (const list of unitsByChapter.values()) {
+    list.sort((a, b) => a.display_order - b.display_order || unitIndex.get(a.unit_id)! - unitIndex.get(b.unit_id)!);
   }
 
   const courses = input.plan.courses.map((course): OverviewCourse => {
@@ -177,24 +297,45 @@ export function buildOverview(input: OverviewInput): { now: string; courses: Ove
           active_seconds: input.activeSeconds[t.task_id] ?? 0,
           future_block_count: future.length,
           next_block_start: future[0] ?? null,
+          unit_ids: unitsOf(t),
         };
       });
+    // 구현 가정(#104): #91 합의 전 임시: 여러 중단원에 걸친 과업은 첫 중단원에만 놓고,
+    // unit_ids에 걸친 중단원 전체를 담아 화면이 '함께 다루는 중단원'을 표시할 수 있게 함.
+    // 그래서 집계는 더해짐: 중단원 합 = 대단원, 대단원 합 + unassigned = 과목. 배정(블록)은 세지 않음
+    const byPrimaryUnit = new Map<string, OverviewTask[]>();
+    for (const t of tasks) {
+      const primary = t.unit_ids[0];
+      if (!primary) continue;
+      let list = byPrimaryUnit.get(primary);
+      if (!list) byPrimaryUnit.set(primary, (list = []));
+      list.push(t);
+    }
+    const chapters = input.plan.chapters
+      .filter((ch) => ch.course_id === course.course_id)
+      .map((ch): OverviewChapter => {
+        const units = (unitsByChapter.get(ch.chapter_id) ?? []).map((u): OverviewUnit => {
+          const own = byPrimaryUnit.get(u.unit_id) ?? [];
+          return { unit_id: u.unit_id, name: u.name, display_order: u.display_order, counts: countTasks(own), activities: groupByActivity(own) };
+        });
+        return {
+          chapter_id: ch.chapter_id,
+          name: ch.name,
+          counts: countTasks(units.flatMap((u) => u.activities.flatMap((a) => a.tasks))),
+          units,
+        };
+      });
+    // 구현 가정(#104): 중단원을 찾지 못한 Task는 과목의 unassigned에 (과목 집계에는 포함). 과업 없는 대단원·중단원도 포함
+    const unassigned = groupByActivity(tasks.filter((t) => t.unit_ids.length === 0)).flatMap((a) => a.tasks);
     return {
       course_id: course.course_id,
       name: course.name,
       exam_date: course.exam_date,
       priority_level: course.priority_level,
-      counts: {
-        tasks: tasks.length,
-        completed: tasks.filter((t) => t.is_completed).length,
-        partially_done: tasks.filter((t) => t.is_partially_done).length,
-        on_hold: tasks.filter((t) => t.hold).length,
-      },
-      activities: ACTIVITIES.map((activity) => ({
-        activity,
-        // 같은 활동 안에서는 차수 순 (같은 차수는 생성 순 유지)
-        tasks: tasks.filter((t) => t.activity === activity).sort((a, b) => a.round_no - b.round_no),
-      })),
+      counts: countTasks(tasks),
+      activities: groupByActivity(tasks),
+      chapters,
+      unassigned,
     };
   });
   return { now: input.now, courses };

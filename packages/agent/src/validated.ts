@@ -19,9 +19,11 @@ import {
 import { z } from "zod";
 import {
   type BuildTasksResult,
+  DEFAULT_STUDY_INTENSITY,
   type ParseProblemListResult,
   type ParseSyllabusResult,
   type PlanContext,
+  StudyIntensity,
   type SwanAgent,
   TaskBlockMeta,
 } from "./types";
@@ -141,8 +143,11 @@ export function withValidation(inner: SwanAgent): SwanAgent {
       return out;
     },
 
-    async buildInitialTasks(ctx) {
-      return checkTasks("buildInitialTasks", ctx, [], await inner.buildInitialTasks(ctx));
+    async buildInitialTasks(ctx, options) {
+      // 허용하지 않은 강도는 구현체에 넘기지 않음 (#113). 생략하면 기본값으로 채워 구현체는 항상 강도를 받음
+      const parsed = StudyIntensity.safeParse(options?.intensity ?? DEFAULT_STUDY_INTENSITY);
+      if (!parsed.success) throw new AgentInputError(`학습 강도는 ${StudyIntensity.options.join(", ")} 중 하나여야 합니다`);
+      return checkTasks("buildInitialTasks", ctx, [], await inner.buildInitialTasks(ctx, { intensity: parsed.data }));
     },
 
     async buildExtraTasks(ctx, existing, userRequest) {

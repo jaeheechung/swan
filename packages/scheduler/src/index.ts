@@ -9,6 +9,7 @@ import { missingFirstReviewIds, reviewAnchor, singleUnit } from "./review-target
 import { spaceReviews } from "./review-spacing";
 import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
 export type { AvailabilityWindow, WeeklyAvailability } from "./dated-availability";
+export { listAvailableWindows } from "./dated-availability";
 
 export const MAX_BLOCK_MINUTES = 60;
 const ALLOCATION_MINUTES = 10;

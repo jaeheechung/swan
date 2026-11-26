@@ -2,7 +2,7 @@
  * 계획·재계획·수행률 서비스 테스트 — 테스트용 DB(TEST_DATABASE_URL), mock 에이전트(검증 래퍼 포함).
  * 명세 §10.2 사례를 이름에 그대로 씁니다. 마이그레이션은 packages/db의 global setup이 적용합니다.
  */
-import { AgentOutputError, createMockAgent, type SwanAgent, withValidation } from "@swan/agent";
+import { AgentInputError, AgentOutputError, createMockAgent, type StudyIntensity, type SwanAgent, withValidation } from "@swan/agent";
 import type { Course } from "@swan/contracts";
 import {
   ConflictError,
@@ -28,10 +28,12 @@ import {
   getOverview,
   getScheduleView,
   getTaskDetail,
+  loadReplanInput,
   PROBLEM_LIST_REMOVED_WARNING,
   replan,
   requestExtraBlocks,
   saveAvailabilityAndReplan,
+  saveWeeklyAvailabilityAndReplan,
   submitDailyReview,
   submitExternalSource,
   submitProgressAndReplan,
@@ -110,6 +112,50 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
   it("최초 계획은 과목당 한 번 — 이미 계획이 있으면 409", async () => {
     await expect(buildInitialPlan(repo, agent, OWNER, undefined, at("00:00"))).rejects.toBeInstanceOf(ConflictError);
     await expect(buildInitialPlan(repo, agent, OWNER, [course.course_id], at("00:00"))).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  describe("학습 강도 (F04, #113)", () => {
+    /** 구현체가 받은 강도와 대상 과목을 기록하는 에이전트 (검증 래퍼 포함) */
+    const recording = () => {
+      const raw = createMockAgent();
+      const seen: { intensity: unknown; courses: string[] }[] = [];
+      const a = withValidation({
+        ...raw,
+        async buildInitialTasks(ctx, options) {
+          seen.push({ intensity: options?.intensity, courses: ctx.courses.map((c) => c.course_id) });
+          return raw.buildInitialTasks(ctx, options);
+        },
+      });
+      return { agent: a, seen };
+    };
+    const scopedCourse = async (name: string) => {
+      const c = await repo.createCourse(OWNER, { name, exam_date: "2026-12-20" });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: `${name} 실라버스` });
+      return c;
+    };
+
+    it("강도를 보내지 않으면 기본값 STANDARD, 명시한 값은 대상 과목 전체의 에이전트 입력에 그대로", async () => {
+      const c2 = await scopedCourse("선형대수");
+      const c3 = await scopedCourse("확률론");
+      const rec = recording();
+      await buildInitialPlan(repo, rec.agent, OWNER, [c2.course_id], at("00:00"));
+      await buildInitialPlan(repo, rec.agent, OWNER, undefined, at("00:00"), { intensity: "REINFORCED" });
+      expect(rec.seen).toEqual([
+        { intensity: "STANDARD", courses: [c2.course_id] },
+        { intensity: "REINFORCED", courses: [c3.course_id] },
+      ]);
+    });
+
+    it("허용하지 않은 강도는 입력 오류(AgentInputError → 400)이고 아무것도 저장하지 않는다", async () => {
+      const c2 = await scopedCourse("선형대수");
+      const rec = recording();
+      const before = (await repo.loadPlanData(OWNER)).tasks.length;
+      await expect(
+        buildInitialPlan(repo, rec.agent, OWNER, [c2.course_id], at("00:00"), { intensity: "MAX" as StudyIntensity }),
+      ).rejects.toBeInstanceOf(AgentInputError);
+      expect(rec.seen).toEqual([]);
+      expect((await repo.loadPlanData(OWNER)).tasks.length).toBe(before);
+    });
   });
 
   it("처음 블록을 70% 수행하고 종료 → 잔여 100→30, 메모 유지, 실제시간은 따로, 같은 블록이 줄어든 시간으로 재배치", async () => {
@@ -230,6 +276,21 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     }
     const partial = tasks.find((t) => t.task_id === taskId)!;
     expect(partial).toMatchObject({ is_partially_done: true, remaining_percent: 30, resume_note: "메모" });
+  });
+
+  it("S03 중단원 묶음 (mock 계획, #104) — 대단원·중단원 아래와 unassigned를 합치면 모든 과업이 정확히 한 번, 첫 중단원의 학습과 인출이 같은 중단원 아래", async () => {
+    const plan = await repo.loadPlanData(OWNER);
+    const overview = await getOverview(repo, OWNER, at("08:00"));
+    const c = overview.courses[0]!;
+    const placed = [...c.chapters.flatMap((ch) => ch.units.flatMap((u) => u.activities.flatMap((a) => a.tasks))), ...c.unassigned];
+    expect(placed.map((t) => t.task_id).sort()).toEqual(plan.tasks.map((t) => t.task_id).sort());
+    expect(c.counts.tasks).toBe(plan.tasks.length);
+    expect(c.chapters.map((ch) => ch.chapter_id)).toEqual(plan.chapters.map((ch) => ch.chapter_id));
+
+    const firstUnit = c.chapters[0]!.units[0]!;
+    const activities = firstUnit.activities.filter((a) => a.tasks.length > 0).map((a) => a.activity);
+    expect(activities).toEqual(expect.arrayContaining(["LEARN", "RECALL"]));
+    for (const t of firstUnit.activities.flatMap((a) => a.tasks)) expect(t.unit_ids[0]).toBe(firstUnit.unit_id);
   });
 
   describe("메모만 수정 (F07)", () => {
@@ -1127,6 +1188,218 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       // 완료된 블록은 앞으로 다시 배정되지 않음
       expect(blocksOf(res.schedule, done!.task_id).filter((b) => !b.is_past)).toHaveLength(0);
       expect(await repo.listProgressRecords(OWNER, done!.task_id)).toHaveLength(1);
+    });
+  });
+
+  describe("실제 완료 시각 (F07·F09, #96 · 설계 정리 D2)", () => {
+    const learnTasks = async () => {
+      const plan = await repo.loadPlanData(OWNER);
+      return plan.tasks.filter((t) => t.activity === "LEARN");
+    };
+    const unitOf = (t: { items: { scope_ref: { kind: string; id: string } }[] }) => t.items.find((i) => i.scope_ref.kind === "UNIT")!.scope_ref.id;
+    const earlier = (a: string, b: string) => (new Date(a).getTime() <= new Date(b).getTime() ? a : b);
+
+    it("다른 시각에 완료한 두 과업을 재계획 입력에서 task 단위로 구분하고, 두 단원 모두 학습 완료로 본다", async () => {
+      const [a, b] = await learnTasks();
+      const ra = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-a01", task_id: a!.task_id, progress_percent: 100 }, at("08:00"));
+      const rb = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-b01", task_id: b!.task_id, progress_percent: 100 }, at("08:30"));
+      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
+      // 세션·배정 없이 낸 응답 → 기록 시각
+      expect(input.completedTaskEnds).toEqual({ [a!.task_id]: ra.record.created_at, [b!.task_id]: rb.record.created_at });
+      expect(input.completedUnitIds).toEqual(expect.arrayContaining([unitOf(a!), unitOf(b!)]));
+    });
+
+    it("처음 블록을 70% 수행하고 종료·타이머만 끝낸 학습에는 완료 시각이 생기지 않는다", async () => {
+      const [a, b] = await learnTasks();
+      await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-p70", task_id: a!.task_id, progress_percent: 70 }, at("08:00"));
+      const s = await repo.startSession(OWNER, { task_id: b!.task_id, at: at("08:10").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("08:50").toISOString());
+      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
+      expect(input.completedTaskEnds).toEqual({});
+      expect(input.completedUnitIds).toEqual([]);
+    });
+
+    it("타이머로 끝내고 100% 응답하면 세션 종료 시각이 완료 시각 (응답 시각과 다름)", async () => {
+      const [a] = await learnTasks();
+      const s = await repo.startSession(OWNER, { task_id: a!.task_id, at: at("08:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("08:55").toISOString());
+      await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-sess", task_id: a!.task_id, session_id: s.session_id, progress_percent: 100 }, at("09:00"));
+      const { input } = await loadReplanInput(repo, OWNER, at("09:30"));
+      expect(input.completedTaskEnds).toEqual({ [a!.task_id]: at("08:55").toISOString() });
+    });
+
+    it("같은 응답 재전송·나중 재계획 뒤 다시 조회해도 원래 완료 시각이 보존되고, 재계획 now로 바뀌지 않는다", async () => {
+      const [a] = await learnTasks();
+      const sub = { request_id: "req-unit-keep", task_id: a!.task_id, progress_percent: 100 };
+      const first = await submitProgressAndReplan(repo, OWNER, sub, at("08:00"));
+      const before = (await loadReplanInput(repo, OWNER, at("09:00"))).input.completedTaskEnds;
+      expect((await submitProgressAndReplan(repo, OWNER, sub, at("12:00"))).duplicate).toBe(true);
+      const later = at("09:00", "05");
+      await replan(repo, OWNER, later);
+      const { input } = await loadReplanInput(repo, OWNER, later);
+      expect(input.completedTaskEnds).toEqual(before);
+      expect(input.completedTaskEnds![a!.task_id]).toBe(first.record.created_at);
+      expect(input.completedTaskEnds![a!.task_id]).not.toBe(later.toISOString());
+    });
+
+    it("하루 정리로 지난 배정을 100% 응답 → 배정 종료 시각(기록 시각보다 늦으면 기록 시각), 엔진 now가 아님, 재전송·재계획 뒤에도 그대로", async () => {
+      const NOW = at("11:30");
+      const first = initial.blocks[0]!; // 12-01 09:00~10:00 학습
+      const req = { request_id: "review-unit-001", items: [{ block_id: first.block_id, progress_percent: 100 }] };
+      const res = await submitDailyReview(repo, OWNER, req, NOW);
+      const record = res.items[0]!.record;
+      const { input } = await loadReplanInput(repo, OWNER, NOW);
+      // 기록 created_at은 DB 시계(실제 현재 시각)라 픽스처 날짜(12월)보다 이를 수 있음 — 그때는 기록 시각. 배정 종료 경로는 db 테스트에서 확인
+      expect(input.completedTaskEnds![first.task_id]).toBe(earlier(first.end, record.created_at));
+      expect(input.completedTaskEnds![first.task_id]).not.toBe(NOW.toISOString());
+
+      const later = at("09:00", "03");
+      await replan(repo, OWNER, later);
+      expect((await submitDailyReview(repo, OWNER, req, later)).duplicate).toBe(true);
+      expect((await loadReplanInput(repo, OWNER, later)).input.completedTaskEnds).toEqual(input.completedTaskEnds);
+    });
+
+    it("복습(REVIEW)을 100% 수행하면 그 복습의 완료 시각은 생기지만 단원 학습 완료로는 보지 않는다", async () => {
+      const plan = await repo.loadPlanData(OWNER);
+      const rv = plan.tasks.find((t) => t.activity === "REVIEW")!;
+      const done = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-rev1", task_id: rv.task_id, progress_percent: 100 }, at("08:00"));
+      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
+      expect(input.completedTaskEnds).toEqual({ [rv.task_id]: done.record.created_at });
+      expect(input.completedUnitIds).toEqual([]);
+    });
+
+    it("다른 Task가 실행 중이어도 완료 시각은 유지 (전체 plan.tasks 기준), 실행 중 Task는 inProgressTasks·busy로", async () => {
+      const [a] = await learnTasks();
+      const done = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-run1", task_id: a!.task_id, progress_percent: 100 }, at("08:00"));
+      const running = done.schedule.blocks.find((b) => !b.is_past && b.task_id !== a!.task_id)!;
+      await repo.startSession(OWNER, { task_id: running.task_id, block_id: running.block_id, at: running.start });
+      const { input } = await loadReplanInput(repo, OWNER, new Date(new Date(running.start).getTime() + 5 * 60000));
+      expect(input.tasks.some((t) => t.task_id === running.task_id)).toBe(false);
+      expect(input.inProgressTasks?.map((t) => t.task_id)).toEqual([running.task_id]);
+      expect(input.busy?.map((b) => b.start)).toEqual([running.start]);
+      expect(input.completedTaskEnds).toEqual({ [a!.task_id]: done.record.created_at });
+    });
+
+    it("추가 요청(F09)으로 같은 단원의 학습을 더해도 단원 완료는 그대로 (보강 학습)", async () => {
+      const [a] = await learnTasks();
+      const unit = unitOf(a!);
+      const done = await submitProgressAndReplan(repo, OWNER, { request_id: "req-unit-sup1", task_id: a!.task_id, progress_percent: 100 }, at("08:00"));
+      const raw = createMockAgent({ newId: (p) => `${p}_sup` });
+      // 같은 단원의 새 시리즈 1회차 LEARN — 표시가 없으면 첫 학습 조각과 구분되지 않는 모양
+      const learnAgent = withValidation({
+        ...raw,
+        async buildExtraTasks(ctx, existing, text) {
+          const out = await raw.buildExtraTasks(ctx, existing, text);
+          const t = out.tasks[0]!;
+          return { ...out, tasks: [{ ...t, activity: "LEARN" as const, series_id: "series_sup", round_no: 1, required_unit_ids: [], items: [{ ...t.items[0]!, scope_ref: { kind: "UNIT" as const, id: unit } }] }] };
+        },
+      });
+      const r = await requestExtraBlocks(repo, learnAgent, OWNER, { request_id: "extra-unit-sup1", text: "바이노미얼 모델 다시 공부", course_id: null }, at("08:30"));
+      expect(r.added[0]!.task).toMatchObject({ activity: "LEARN", remaining_percent: 100 });
+
+      const { input } = await loadReplanInput(repo, OWNER, at("09:00"));
+      expect(input.completedUnitIds).toContain(unit);
+      expect(input.completedTaskEnds).toEqual({ [a!.task_id]: done.record.created_at });
+    });
+  });
+
+  describe("주간 가용시간 (F01, #92 · 설계 정리 D1)", () => {
+    const NOW = new Date("2026-11-30T11:30:00.000Z"); // KST 11-30(월) 20:30
+    const MON_19_22 = [{ weekday: "MON" as const, start: "19:00", end: "22:00" }];
+    const EVERY_DAY_19_22 = (["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"] as const).map((weekday) => ({ weekday, start: "19:00", end: "22:00" }));
+    const span = (w: { start: string; end: string }) => [w.start, w.end];
+    const expectInside = (blocks: { start: string; end: string }[], windows: { start: string; end: string }[]) => {
+      for (const b of blocks) {
+        expect(windows.some((w) => new Date(b.start) >= new Date(w.start) && new Date(b.end) <= new Date(w.end))).toBe(true);
+      }
+    };
+
+    it("월요일 19~22시 입력은 패턴 그대로 저장되고, 스케줄러가 시험일까지 각 월요일로 펼쳐 배정 — 지난 시간에는 새 배정 없음", async () => {
+      const r = await saveWeeklyAvailabilityAndReplan(repo, OWNER, MON_19_22, NOW);
+      expect(r.weekly).toEqual(MON_19_22);
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual([{ weekday: 1, start_minute: 1140, end_minute: 1320 }]);
+      // 요일 패턴을 저장하면 날짜 구간 입력은 비움 (둘 중 하나만)
+      expect(await repo.listAvailability(OWNER)).toEqual([]);
+      const expected = [
+        ["2026-11-30T10:00:00.000Z", "2026-11-30T13:00:00.000Z"],
+        ["2026-12-07T10:00:00.000Z", "2026-12-07T13:00:00.000Z"],
+        ["2026-12-14T10:00:00.000Z", "2026-12-14T13:00:00.000Z"],
+      ];
+      expect(r.windows.map(span)).toEqual(expected);
+      expect(r.schedule.windows).toEqual(r.windows);
+
+      expect(r.schedule.blocks.length).toBeGreaterThan(0);
+      expectInside(r.schedule.blocks, r.windows);
+      for (const b of r.schedule.blocks) expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(NOW.getTime());
+      // 오늘 구간은 일부 지났어도 쓰고, 첫 배정은 now부터
+      expect(r.schedule.blocks[0]!.start).toBe(NOW.toISOString());
+    });
+
+    it("주간 입력으로 저장한 패턴으로 최초 계획도 만든다", async () => {
+      const c2 = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18", priority_level: "NORMAL" });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c2.course_id, kind: "SYLLABUS", text: "Ch.1 벡터공간 ..." });
+      const saved = await saveWeeklyAvailabilityAndReplan(repo, OWNER, EVERY_DAY_19_22, NOW);
+
+      const v = await buildInitialPlan(repo, agent, OWNER, [c2.course_id], NOW);
+      const c2Blocks = v.blocks.filter((b) => b.task.course_id === c2.course_id);
+      expect(c2Blocks.length).toBeGreaterThan(0);
+      expectInside(v.blocks, saved.windows);
+      for (const b of v.blocks) expect(new Date(b.start).getTime()).toBeGreaterThanOrEqual(NOW.getTime());
+    });
+
+    it("과목이 없을 때 저장한 패턴도, 나중에 과목을 추가하면 다시 보내지 않아도 새 시험일까지 펼쳐진다", async () => {
+      const other = "owner-weekly-empty";
+      await repo.ensureUser(other, "과목 없음");
+      const r = await saveWeeklyAvailabilityAndReplan(repo, other, MON_19_22, NOW);
+      expect(r.windows).toEqual([]); // 시험일이 없어 펼칠 기간이 없음
+      expect(r.schedule.blocks).toHaveLength(0);
+
+      await repo.createCourse(other, { name: "통계", exam_date: "2026-12-10", priority_level: "NORMAL" });
+      const v = await getScheduleView(repo, other, NOW);
+      expect(v.windows.map((w) => w.start)).toEqual(["2026-11-30T10:00:00.000Z", "2026-12-07T10:00:00.000Z"]);
+    });
+
+    it("시험 당일(12-20 KST)에는 배정이 없다 — 펼친 구간에는 시험 당일도 있지만 과목별 마감은 시험일 0시(KST)", async () => {
+      const r = await saveWeeklyAvailabilityAndReplan(repo, OWNER, EVERY_DAY_19_22, NOW);
+      const examDayStart = new Date("2026-12-19T15:00:00.000Z"); // 12-20 00:00 KST
+      // 스케줄러는 어제(11-29)부터 마지막 시험일(12-20)까지 펼침
+      expect(r.windows[0]!.start).toBe("2026-11-29T10:00:00.000Z");
+      expect(r.windows.at(-1)!.end).toBe("2026-12-20T13:00:00.000Z");
+      expect(r.schedule.blocks.length).toBeGreaterThan(0);
+      for (const b of r.schedule.blocks) expect(new Date(b.end) <= examDayStart).toBe(true);
+    });
+
+    it("weekly: []는 가용시간을 비우고 앞으로의 배정은 보류 후보로 (보류 ≠ 삭제)", async () => {
+      const r = await saveWeeklyAvailabilityAndReplan(repo, OWNER, [], NOW);
+      expect(r.windows).toEqual([]);
+      expect(await repo.listAvailability(OWNER)).toEqual([]);
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual([]);
+      expect(r.schedule.blocks).toHaveLength(0);
+      expect(r.schedule.holds.length).toBeGreaterThan(0);
+      expect((await repo.loadPlanData(OWNER)).tasks.length).toBeGreaterThan(0);
+    });
+
+    it("저장 후 재계획이 실패하면 요일 패턴도 날짜 구간도 바뀌지 않는다", async () => {
+      const before = [await repo.listAvailability(OWNER), await repo.listWeeklyAvailability(OWNER)];
+      await expect(saveWeeklyAvailabilityAndReplan(failingReplanOnce(repo), OWNER, MON_19_22, NOW)).rejects.toThrow("재계획 실패 주입");
+      expect([await repo.listAvailability(OWNER), await repo.listWeeklyAvailability(OWNER)]).toEqual(before);
+    });
+
+    it("기존 날짜 구간 입력은 그대로 — 합치지 않고 저장, 저장하면 요일 패턴은 비움", async () => {
+      await saveWeeklyAvailabilityAndReplan(repo, OWNER, MON_19_22, NOW);
+      const windows = [
+        { start: "2026-12-03T09:00:00Z", end: "2026-12-03T10:00:00Z" },
+        { start: "2026-12-03T10:00:00Z", end: "2026-12-03T11:00:00Z" },
+      ];
+      const r = await saveAvailabilityAndReplan(repo, OWNER, windows, at("08:00"));
+      expect(Object.keys(r).sort()).toEqual(["schedule", "windows"]);
+      expect(r.windows.map(span)).toEqual([
+        ["2026-12-03T09:00:00.000Z", "2026-12-03T10:00:00.000Z"],
+        ["2026-12-03T10:00:00.000Z", "2026-12-03T11:00:00.000Z"],
+      ]);
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual([]);
+      // 화면용 구간은 맞닿은 날짜 구간을 합쳐 보여 줌
+      expect(r.schedule.windows.map(span)).toEqual([["2026-12-03T09:00:00.000Z", "2026-12-03T11:00:00.000Z"]]);
     });
   });
 
