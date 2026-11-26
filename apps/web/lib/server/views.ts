@@ -6,7 +6,6 @@
  */
 import { type Activity, cumulativeCompletion, isCompleted, type PlanData, type Task } from "@swan/contracts";
 import type {
-  AvailabilityWindow,
   ConflictPlan,
   CoreConflictRecord,
   HoldCandidate,
@@ -75,11 +74,18 @@ export function summarizeTasks(plan: PlanData, meta: TaskPlanMeta[]): Map<string
   );
 }
 
+/** 시작·종료 시각 (ISO 8601) */
+export interface TimeRange {
+  start: string;
+  end: string;
+}
+
 export interface ScheduleViewInput {
   now: string;
   plan: PlanData;
   meta: TaskPlanMeta[];
-  availability: AvailabilityWindow[];
+  /** 화면에 보여 줄 공부 가능 구간 (날짜 구간 + 펼친 요일 패턴, 스케줄러 listAvailableWindows) */
+  availability: TimeRange[];
   blocks: ScheduleBlockRecord[];
   holds: HoldCandidate[];
   /** 배정에 연결된 수행률 기록 (repo.listReviewMarks) — 지난 배정의 review_status 판정용 */
@@ -103,7 +109,7 @@ export interface CoreConflictView {
 
 export interface ScheduleView {
   now: string;
-  windows: AvailabilityWindow[];
+  windows: TimeRange[];
   /**
    * review_status(#88): 지난 배정(is_past)이면 그 배정에 연결된 수행률 기록으로 판정, 앞으로의·진행 중 배정은 null.
    * 화면의 "정리 필요" = UNRECORDED && task.remaining_percent > 0 (완료된 블록은 정리 대상 아님)
