@@ -16,15 +16,11 @@
  * 확정 운영값(§4.3): 계획 블록당 최대 60분, 최초 계획 10% 여유시간.
  */
 import type { Course, Task } from "@swan/contracts";
+import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
+export type { AvailabilityWindow, WeeklyAvailability } from "./dated-availability";
 
 export const MAX_BLOCK_MINUTES = 60;
 export const SLACK_RATIO = 0.1;
-
-/** 가용 시간 구간 (Google Calendar 빈 시간 등에서 계산). ISO 8601 */
-export interface AvailabilityWindow {
-  start: string;
-  end: string;
-}
 
 /** 시각별 배정 (Data §9 참고안). 원본 Task와 구별되는 배정 단위 */
 export interface ScheduleBlock {
@@ -35,7 +31,7 @@ export interface ScheduleBlock {
   split_index: number;
 }
 
-export interface ScheduleInput {
+export interface ScheduleInput extends AvailabilityChanges {
   now: string;
   courses: Course[];
   tasks: Task[];
@@ -59,11 +55,7 @@ export function schedule(input: ScheduleInput): ScheduleResult {
   const now = new Date(input.now).getTime();
   const courseById = new Map(input.courses.map((c) => [c.course_id, c]));
 
-  // 이미 지난 구간은 가용시간으로 쓰지 않는다 (§9-11)
-  const windows = input.windows
-    .map((w) => ({ start: Math.max(new Date(w.start).getTime(), now), end: new Date(w.end).getTime() }))
-    .filter((w) => w.end > w.start)
-    .sort((a, b) => a.start - b.start);
+  const windows = effectiveAvailability(input, now);
 
   const pending = input.tasks
     .filter((t) => t.remaining_percent > 0)
