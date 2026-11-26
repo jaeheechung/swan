@@ -30,9 +30,12 @@ export default function Home() {
         ))}
       </div>
 
-      <p className="notice info" style={{ marginTop: 20 }}>
-        지금은 서비스 LLM 대신 가짜 응답(고정 예시)을 씁니다. 붙여넣은 텍스트와 관계없이 같은 예시 단원이 나옵니다.
-      </p>
+      {/* 실제 LLM(LLM_PROVIDER=gemini)을 켜면 안내를 숨김 (#169) */}
+      {process.env.LLM_PROVIDER !== "gemini" && (
+        <p className="notice info" style={{ marginTop: 20 }}>
+          지금은 서비스 LLM 대신 가짜 응답(고정 예시)을 씁니다. 붙여넣은 텍스트와 관계없이 같은 예시 단원이 나옵니다.
+        </p>
+      )}
     </div>
   );
 }

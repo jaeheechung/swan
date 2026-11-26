@@ -13,11 +13,12 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
+/** body는 JSON으로, form(FormData, 파일 업로드)은 multipart로 보냄 (content-type은 브라우저가 경계값과 함께 붙임) */
+export async function api<T>(path: string, init?: { method?: string; body?: unknown; form?: FormData }): Promise<T> {
   const res = await fetch(path, {
     method: init?.method ?? "GET",
     headers: init?.body === undefined ? undefined : { "content-type": "application/json" },
-    body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+    body: init?.form ?? (init?.body === undefined ? undefined : JSON.stringify(init.body)),
     cache: "no-store",
   });
   const data = await res.json().catch(() => null);
