@@ -235,6 +235,31 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     expect(blocksOf(r.schedule, first.task_id).filter((b) => !b.is_past).reduce((s, b) => s + minutes(b), 0)).toBe(60);
   });
 
+  it("예정 배정을 일찍 시작해 부분 수행을 기록하면 배정이 실행 구간으로 남고, 같은 배정으로 다시 시작할 수 있다 (#69)", async () => {
+    const first = initial.blocks[0]!;
+    expect(first.start).toBe("2026-12-01T09:00:00.000Z");
+    const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("08:10").toISOString() });
+    await repo.applyTimerEvent(OWNER, s.session_id, "END", at("08:40").toISOString());
+    const r = await submitProgressAndReplan(
+      repo,
+      OWNER,
+      { request_id: "req-early-50", task_id: first.task_id, session_id: s.session_id, progress_percent: 50 },
+      at("08:41"),
+    );
+
+    const kept = r.schedule.blocks.find((b) => b.block_id === first.block_id)!;
+    expect(kept).toMatchObject({ start: at("08:10").toISOString(), end: at("08:40").toISOString(), is_past: true });
+    expect((await repo.getSession(OWNER, s.session_id)).block_id).toBe(first.block_id);
+    // 남은 분량은 앞으로의 시간에 다시 배치되고, 실행 구간과 겹치지 않음
+    const future = blocksOf(r.schedule, first.task_id).filter((b) => !b.is_past);
+    expect(future.length).toBeGreaterThan(0);
+    for (const b of future) expect(Date.parse(b.start)).toBeGreaterThanOrEqual(at("08:41").getTime());
+
+    // 같은 화면(같은 배정 ID)에서 다시 시작 — 404가 아님
+    const again = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("08:45").toISOString() });
+    expect(again.status).toBe("RUNNING");
+  });
+
   it("실행 중 과업 보호 — 진행 중 세션의 배정은 재계획에서 남고, 그 구간에 다른 배정이 겹치지 않음", async () => {
     const target = initial.blocks.find((b) => b.start === "2026-12-01T10:00:00.000Z") ?? initial.blocks[1]!;
     await repo.startSession(OWNER, { task_id: target.task_id, block_id: target.block_id, at: target.start });

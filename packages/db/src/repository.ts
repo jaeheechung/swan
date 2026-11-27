@@ -861,6 +861,7 @@ function buildRepository(db: Db, scope: Scope) {
      * 재계획 결과 반영.
      * 구현 가정: 이미 끝난 배정(end ≤ now)은 기록으로 남기고, 앞으로의 배정 중 실행 중 세션이 없는 것만 새로 바꿉니다.
      * 진행 시간 중에 세션을 일찍 끝낸 배정은 지우지 않고 종료 시각을 now로 줄여 남깁니다.
+     * 시작 시각 전에 미리 실행을 끝낸 배정은 실제 실행 구간으로 옮겨 남깁니다 (#69).
      * 실행 기록(세션·수행률)은 배정이 지워져도 task_id로 남습니다.
      */
     async replaceSchedule(ownerId: string, input: ReplaceScheduleInput): Promise<{ blocks: ScheduleBlockRecord[]; holds: HoldCandidate[] }> {
@@ -882,6 +883,19 @@ function buildRepository(db: Db, scope: Scope) {
           },
           data: { end_at: now },
         });
+        // 시작 시각 전에 미리 실행(세션)까지 끝낸 배정도 지우지 않고 실제 실행 구간(첫 세션 시작 ~ 마지막 세션 종료)으로
+        // 옮겨 기록으로 남김 (#69) — 화면이 들고 있는 배정 ID가 그대로 남아 같은 화면에서 이어서 시작할 수 있고,
+        // 세션·수행률 기록의 배정 연결도 끊기지 않음. 실행 구간은 now 이전이라 앞으로의 가용시간을 차지하지 않음.
+        const ranEarly = await tx.scheduleBlock.findMany({
+          where: { user_id: ownerId, start_at: { gte: now }, sessions: { some: {}, none: { status: { not: "ENDED" } } } },
+          select: { block_id: true, sessions: { select: { started_at: true, ended_at: true } } },
+        });
+        for (const b of ranEarly) {
+          const start = Math.min(...b.sessions.map((x) => x.started_at.getTime()));
+          const end = Math.min(now.getTime(), Math.max(...b.sessions.map((x) => (x.ended_at ?? now).getTime())));
+          // 구현 가정: 실행 구간이 0분이면(시작 즉시 종료) 남길 구간이 없어 지금처럼 지움 (세션 연결은 SET NULL)
+          if (start < end) await tx.scheduleBlock.update({ where: { block_id: b.block_id }, data: { start_at: new Date(start), end_at: new Date(end) } });
+        }
         await tx.scheduleBlock.deleteMany({
           where: { user_id: ownerId, end_at: { gt: now }, sessions: { none: { status: { not: "ENDED" } } } },
         });
