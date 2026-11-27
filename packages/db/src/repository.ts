@@ -105,13 +105,20 @@ type Scope = { tx: Tx; ownerId: string } | null;
 
 // ───────────────────────── 입력 스키마 ─────────────────────────
 
-/** 기존 계획에 더할 공통 스키마 데이터 (과목은 createCourse로 따로 등록) */
+/** 순서를 지키며 중복 ID 제거 */
+const uniqueInOrder = (ids: string[]) => [...new Set(ids)];
+
+/**
+ * 기존 계획에 더할 공통 스키마 데이터 (과목은 createCourse로 따로 등록).
+ * 구현 가정(#122): 문항의 unit_ids·과업의 required_unit_ids에 같은 단원이 두 번 있으면(LLM 출력 등) 순서를 지키며 하나로 합쳐
+ *   저장 — 의미가 같고, 그대로 두면 하위 테이블 복합 PK에서 막혀 500이 남. 공통 계약 검증(validatePlanData)은 그대로.
+ */
 export const PlanAdditions = z.object({
   chapters: z.array(Chapter).default([]),
   units: z.array(StudyUnit).default([]),
   problemSets: z.array(ProblemSet).default([]),
-  questions: z.array(QuestionItem).default([]),
-  tasks: z.array(Task).default([]),
+  questions: z.array(QuestionItem.transform((q) => ({ ...q, unit_ids: uniqueInOrder(q.unit_ids) }))).default([]),
+  tasks: z.array(Task.transform((t) => ({ ...t, required_unit_ids: uniqueInOrder(t.required_unit_ids) }))).default([]),
   /** 새 Task마다 하나씩 필요 (구현 가정 테이블) */
   taskMeta: z.array(TaskPlanMeta).default([]),
 });
