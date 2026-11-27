@@ -46,6 +46,7 @@ import {
   taskInclude,
   toAvailabilityWindow,
   toCalendarBusyInterval,
+  toManualUnavailable,
   toCoreConflict,
   toCoreConflictChoice,
   toChapter,
@@ -66,6 +67,7 @@ import { activeStudyIntervals, computeActiveSeconds, nextStatus } from "./timer"
 import {
   type AvailabilityWindow,
   type CalendarBusyInterval,
+  type ManualUnavailable,
   type ConflictPlan,
   CoreConflictRecord,
   type CoreConflictChoice,
@@ -452,6 +454,7 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.scheduleBlock.deleteMany({ where: { user_id: userId } });
         await tx.availabilityWindow.deleteMany({ where: { user_id: userId } });
         await tx.calendarBusyInterval.deleteMany({ where: { user_id: userId } });
+        await tx.manualUnavailable.deleteMany({ where: { user_id: userId } });
         await tx.coreConflict.deleteMany({ where: { owner_id: userId } });
         await tx.coreConflictChoice.deleteMany({ where: { owner_id: userId } });
         await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: userId } });
@@ -813,6 +816,46 @@ function buildRepository(db: Db, scope: Scope) {
     async listCalendarBusy(ownerId: string): Promise<CalendarBusyInterval[]> {
       const rows = await c.calendarBusyInterval.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }] });
       return rows.map(toCalendarBusyInterval);
+    },
+
+    // ── 날짜별 수동 불가 구간 (#145) — 한 건씩 추가·수정·삭제. 다른 날짜의 예외·주간 패턴·캘린더 일정은 그대로 ──
+
+    async listManualUnavailable(ownerId: string): Promise<ManualUnavailable[]> {
+      const rows = await c.manualUnavailable.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }, { unavailable_id: "asc" }] });
+      return rows.map(toManualUnavailable);
+    },
+
+    async createManualUnavailable(ownerId: string, window: WindowInput): Promise<ManualUnavailable> {
+      const w = WindowInput.parse(window);
+      return exclusive(ownerId, async (tx) => {
+        const row = await tx.manualUnavailable.create({
+          data: { unavailable_id: newId("unav"), user_id: ownerId, start_at: new Date(w.start), end_at: new Date(w.end) },
+        });
+        return toManualUnavailable(row);
+      });
+    },
+
+    /** 다른 사용자의 구간이나 없는 구간이면 NotFoundError(404) */
+    async updateManualUnavailable(ownerId: string, unavailableId: string, window: WindowInput): Promise<ManualUnavailable> {
+      const w = WindowInput.parse(window);
+      return exclusive(ownerId, async (tx) => {
+        const { count } = await tx.manualUnavailable.updateMany({
+          where: { unavailable_id: unavailableId, user_id: ownerId },
+          data: { start_at: new Date(w.start), end_at: new Date(w.end) },
+        });
+        if (count === 0) throw new NotFoundError(`불가 구간(${unavailableId})을 찾을 수 없습니다`);
+        return toManualUnavailable(await tx.manualUnavailable.findUniqueOrThrow({ where: { unavailable_id: unavailableId } }));
+      });
+    },
+
+    /** 다른 사용자의 구간이나 없는 구간이면 NotFoundError(404) */
+    async deleteManualUnavailable(ownerId: string, unavailableId: string): Promise<ManualUnavailable> {
+      return exclusive(ownerId, async (tx) => {
+        const row = await tx.manualUnavailable.findFirst({ where: { unavailable_id: unavailableId, user_id: ownerId } });
+        if (!row) throw new NotFoundError(`불가 구간(${unavailableId})을 찾을 수 없습니다`);
+        await tx.manualUnavailable.delete({ where: { unavailable_id: unavailableId } });
+        return toManualUnavailable(row);
+      });
     },
 
     /** 요일별 패턴 교체 (#92, 설계 정리 D1). 펼치지 않고 그대로 저장 — 재계획 때 스케줄러가 시험일까지 펼침 */

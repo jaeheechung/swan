@@ -31,6 +31,7 @@ import {
   type CourseUpdate,
   type ExternalSourceKind,
   type LockedRepository,
+  type ManualUnavailable,
   NotFoundError,
   type ProgressRecord,
   type ProgressSubmission,
@@ -123,12 +124,13 @@ export interface ReplanInput {
  * - completedTaskEnds: task_id → 실제 완료 시각 (설계 정리 D2). 잔여율을 처음 0으로 만든 기록 기준으로 종료 세션 →
  *   연결 배정 종료 → 기록 시각 순 (listTaskCompletions). now와 구분 — 0%·70% 응답·타이머만 끝낸 과업에는 생기지 않음
  * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료
- * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로 넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
+ * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로, 날짜별 수동 불가 구간(#145)은 manualUnavailable로
+ *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
  *   실행 중 Task는 inProgressTasks로 선행조건에 남김
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, completions, calendarBusy, history] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, completions, calendarBusy, manualUnavailable, history] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -136,6 +138,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listLockedBlocks(ownerId, nowIso),
     r.listTaskCompletions(ownerId),
     r.listCalendarBusy(ownerId),
+    r.listManualUnavailable(ownerId),
     recentStudyHistory(r, ownerId, now),
   ]);
   const weeklyWindows = weekly.map(toSchedulerWeekly);
@@ -164,6 +167,8 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     weeklyWindows,
     // 실행 중 배정과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
     busy: [...locked, ...calendarBusy],
+    // 학생이 직접 입력한 날짜별 불가 구간(#145)도 공부 가능 구간에서 뺌 — 캘린더 연동 여부와 무관
+    manualUnavailable,
     preservedStudyBlocks: [
       ...history,
       // 잠긴 배정의 남은 시간은 계획값, now까지의 시간은 위 타이머 이력으로 계산한다.
@@ -645,6 +650,55 @@ export async function saveCalendarBusyAndReplan(
   return repo.runExclusive(ownerId, async (r) => {
     const busy = await r.replaceCalendarBusy(ownerId, intervals);
     return { busy, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+// ───────────────────────── 날짜별 수동 불가 구간 (#145) ─────────────────────────
+
+/**
+ * 날짜별 수동 불가 구간 추가·수정·삭제 → 재계획 (§4.5 트리거 "캘린더 일정 변경", F01·F09).
+ * 주간 패턴·날짜 구간 가용시간·캘린더 일정과 따로 저장되어 서로 덮어쓰지 않고, 재계획 때만 스케줄러가 합쳐 뺌
+ * (매주 수 19~22시 가능 + 이번 수요일만 19~20시 불가 → 그 주는 20시부터, 다음 주는 19시부터).
+ * Google 미연동 사용자도 이것만으로 동작. 겹치는 캘린더 일정이 있으면 둘을 합친 범위가 빠짐.
+ * 구현 가정: 저장과 재계획을 한 잠금 트랜잭션(#84) — 재계획이 실패하면 변경도 롤백되어 그대로 다시 요청하면 됨.
+ * 구현 가정: 지난 구간도 저장은 받음(지난 시간은 어차피 가용시간이 아님, 스케줄러가 now로 자름).
+ */
+export async function addManualUnavailableAndReplan(
+  repo: Repository,
+  ownerId: string,
+  window: WindowInput,
+  now: Date = new Date(),
+): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const unavailable = await r.createManualUnavailable(ownerId, window);
+    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/** 수정 → 재계획. 다른 사용자의 구간·없는 구간은 404 (addManualUnavailableAndReplan 참고) */
+export async function updateManualUnavailableAndReplan(
+  repo: Repository,
+  ownerId: string,
+  unavailableId: string,
+  window: WindowInput,
+  now: Date = new Date(),
+): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const unavailable = await r.updateManualUnavailable(ownerId, unavailableId, window);
+    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/** 삭제 → 재계획. 다른 사용자의 구간·없는 구간은 404 (addManualUnavailableAndReplan 참고) */
+export async function deleteManualUnavailableAndReplan(
+  repo: Repository,
+  ownerId: string,
+  unavailableId: string,
+  now: Date = new Date(),
+): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const unavailable = await r.deleteManualUnavailable(ownerId, unavailableId);
+    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
   });
 }
 

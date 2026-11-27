@@ -51,6 +51,7 @@ model AppUser {
   courses        Course[]
   windows        AvailabilityWindow[]
   calendar_busy  CalendarBusyInterval[]
+  unavailable    ManualUnavailable[]
   weekly_slots   WeeklyAvailabilitySlot[]
   blocks         ScheduleBlock[]
   core_conflict  CoreConflict?
@@ -311,6 +312,21 @@ model CalendarBusyInterval {
 
   @@index([user_id, start_at])
   @@map("calendar_busy_interval")
+}
+
+/// 구현 가정(#145): 학생이 앱에서 직접 입력한 날짜별 불가 구간(예: 이번 수요일만 19~20시 약속). 주간 패턴·날짜 구간 가용시간·
+/// 캘린더 바쁜 시간과 따로 저장해, 하나를 바꿔도 나머지는 그대로 남음. 재계획 때 스케줄러 입력 manualUnavailable로 넘겨 가용시간에서 뺌.
+/// Google 미연동 사용자도 이것만으로 계획·재계획이 동작함. CHECK(start_at < end_at)는 마이그레이션 20261128030000_manual_unavailable에 수동 작성
+model ManualUnavailable {
+  unavailable_id String   @id
+  user_id        String
+  start_at       DateTime @db.Timestamptz(3)
+  end_at         DateTime @db.Timestamptz(3)
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id, start_at])
+  @@map("manual_unavailable")
 }
 
 /// 구현 가정(#101): 마지막 재계획의 핵심 충돌(F11) — 사용자당 하나 (스케줄러가 하나만 돌려줌), 재계획마다 교체.

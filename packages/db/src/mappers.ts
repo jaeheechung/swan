@@ -15,6 +15,7 @@ import type * as P from "./generated/prisma/client";
 import {
   AvailabilityWindow,
   CalendarBusyInterval,
+  ManualUnavailable,
   CoreConflictChoice,
   CoreConflictRecord,
   ExecutionSession,
@@ -116,6 +117,9 @@ export const toCoreConflictChoice = (row: P.CoreConflictChoice): CoreConflictCho
 
 export const toCalendarBusyInterval = (row: P.CalendarBusyInterval): CalendarBusyInterval =>
   CalendarBusyInterval.parse({ busy_id: row.busy_id, start: iso(row.start_at), end: iso(row.end_at) });
+
+export const toManualUnavailable = (row: P.ManualUnavailable): ManualUnavailable =>
+  ManualUnavailable.parse({ unavailable_id: row.unavailable_id, start: iso(row.start_at), end: iso(row.end_at) });
 
 export const toScheduleBlock = (row: P.ScheduleBlock): ScheduleBlockRecord =>
   ScheduleBlockRecord.parse({
