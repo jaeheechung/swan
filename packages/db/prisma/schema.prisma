@@ -106,6 +106,7 @@ model StudyUnit {
   chapter        Chapter            @relation(fields: [chapter_id], references: [chapter_id], onDelete: Cascade)
   question_links QuestionItemUnit[]
   required_by    TaskRequiredUnit[]
+  workload       UnitWorkload?
 
   @@index([chapter_id])
   @@map("study_unit")
@@ -256,6 +257,19 @@ model ExternalSourceFile {
 
   @@id([source_id, position])
   @@map("external_source_file")
+}
+
+/// 구현 가정(#191): 실라버스 직접 해석(readSyllabus)이 돌려준 중단원별 분량 근거 — 강의계획서에 적힌 주 수.
+/// 공통 StudyUnit에 넣지 않고 따로 둠(에이전트 입출력 UnitWorkload). 주 수가 적혀 있던 단원만 행이 있음.
+/// 최초 계획 때 buildInitialTasks(ctx, { unit_workloads })로 넘김. 학습범위를 다시 제출하면 옛 단원과 함께 연쇄 삭제.
+/// CHECK 제약(0 < weeks <= 52, 에이전트 UnitWorkload와 같은 범위)은 마이그레이션 20261128010000_unit_workload에 수동 작성
+model UnitWorkload {
+  unit_id String @id
+  weeks   Float
+
+  unit StudyUnit @relation(fields: [unit_id], references: [unit_id], onDelete: Cascade)
+
+  @@map("unit_workload")
 }
 
 /// 구현 가정: 7번 Task에 없는 계획용 보조값 (§8.6 instruction_text, 초기 예상시간)

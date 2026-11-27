@@ -22,7 +22,6 @@ export function createRuleBasedAgent(opts: MockAgentOptions = {}): SwanAgent {
     async buildInitialTasks(ctx, options) {
       // 구현 가정: 앱에는 아직 최초 생성 전 요청 입력(#105)이 없어 학습 분할 없이 만든다. 강도를 안 보내면 STANDARD.
       // #184: 실라버스 해석이 돌려준 단원별 주 수가 있으면 단원별 예상시간을 그 비율로 계산한다.
-      // TODO(백엔드 파트): readSyllabus 결과의 workloads를 저장했다가 buildInitialTasks(ctx, { unit_workloads })로 넘겨야 앱에 반영된다.
       const workloads = (options?.unit_workloads ?? []).filter((w) => ctx.units.some((u) => u.unit_id === w.unit_id));
       const { plan } = await previewer.preview(ctx, {
         intensity: options?.intensity,
