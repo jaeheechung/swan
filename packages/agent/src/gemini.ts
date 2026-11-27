@@ -96,8 +96,8 @@ const SyllabusOutput = z.object({
 });
 /** 실제 실라버스 직접 해석: 어느 근거로 시험범위를 정했는지 함께 받는다 */
 const SyllabusReadOutput = SyllabusOutput.extend({
-  // #184: 중단원별로 강의계획서에 적힌 주(차시) 수. 시간은 묻지 않는다. 적혀 있지 않으면 null
-  chapters: z.array(z.object({ name: Name, units: z.array(z.object({ name: Name, weeks: z.number().positive().max(52).nullable() })) })),
+  // #184: 중단원이 진도표의 몇 주차 행에 나오는지(사실)만 받는다. 주 수 나눗셈·시간은 코드가 계산한다. 없으면 빈 배열
+  chapters: z.array(z.object({ name: Name, units: z.array(z.object({ name: Name, week_numbers: z.array(z.number()) })) })),
   scope_source: z.enum(["USER_INPUT", "DOCUMENT", "WHOLE_COURSE"]),
   /** 원문에 대단원(장·Part 등 상위 구분)이 적혀 있었는지. false면 코드가 과목명 한 묶음으로 정한다 */
   chapters_in_source: z.boolean(),
@@ -122,21 +122,26 @@ const SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. �
 
 const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 올린 강의계획서(실라버스) 파일·텍스트를 직접 읽고, 시험범위에 해당하는 학습 내용을 대단원(chapters)과 중단원(units)으로 옮긴다.
 규칙:
-- 중단원은 "이름이 있는 가장 작은 학습 주제"다. 강의계획서의 순서를 유지한다.
-  - 주차마다 학습 주제 이름이 있으면 그 주제가 중단원이다.
-  - 주차 표에 교재의 장·절 번호만 있고 절에는 이름이 없으면(예: "Chapter 1 (Vectors and matrices), sections 1, 2"), 이름이 있는 장 제목("Vectors and matrices")이 중단원이다. 같은 장이 여러 주차에 나뉘어 나와도 중단원은 한 번만 넣는다.
-  - 주차 행 전체, 절 번호, "Chapter 1"처럼 이름 없는 번호는 중단원 이름으로 쓰지 않는다.
-- 대단원: 원문에 중단원보다 한 단계 위의 이름 있는 구분(예: Part·단원군)이 명시되어 있으면 그 구분과 이름을 원문 그대로 쓰고 chapters_in_source는 true. 없으면 대단원을 새로 만들거나 주제별로 묶지 말고, 모든 중단원을 대단원 하나에 순서대로 넣고 chapters_in_source는 false(그 대단원 이름은 코드가 정한다).
+- 먼저 진도표가 어떤 방식으로 적혀 있는지 본다. 강의계획서의 순서를 유지한다.
+- (가) 교재의 장·절 번호로 진도가 적혀 있으면(예: "Chapter 1 (Vectors and matrices), sections 1, 2, 4, 5", "3.2 극한") 장이 대단원, 절이 중단원이다. chapters_in_source는 true.
+  - 대단원 이름: 원문의 장 표기에 장 제목이 있으면 번호 옆에 붙인다(예: "Chapter 1 Vectors and matrices"). 제목이 없으면 번호만 쓴다(예: "Chapter 3"). 원문에 장 표기 없이 절 번호만 있으면 "1장"처럼 장 번호만 쓴다.
+  - 중단원 이름: "장번호.절번호"로 쓰고, 원문에 그 절의 제목이 있으면 번호 옆에 붙인다(예: 제목 없음 "1.2", 제목 있음 "1.2 Partial derivatives"). 절이 범위로 적혀 있으면(예: "sections 1–3") 그 사이 절을 하나씩 넣는다.
+  - 절 없이 장만 적힌 주차는 그 장 이름 그대로 중단원 하나를 그 대단원 아래에 넣는다.
+  - 진도표에 적힌 절만 넣는다. 번호가 건너뛰어도(예: "sections 1, 2, 4, 5") 빠진 절(1.3)은 넣지 않는다. 범위 표기일 때만 사이를 채운다.
+  - 같은 장·절이 여러 주차에 나뉘어 나와도 한 번만 넣는다. 원문에 없는 장·절 제목을 교재 지식으로 채우지 않는다.
+- (나) 장·절 번호 없이 주차마다 학습 주제 이름만 있으면 그 주제가 중단원이다.
+  - 대단원: 원문에 중단원보다 한 단계 위의 이름 있는 구분(예: Part·단원군)이 명시되어 있으면 그 구분과 이름을 원문 그대로 쓰고 chapters_in_source는 true. 없으면 대단원을 새로 만들거나 주제별로 묶지 말고, 모든 중단원을 대단원 하나에 순서대로 넣고 chapters_in_source는 false(그 대단원 이름은 코드가 정한다).
+  - 주차 행 전체를 중단원 이름으로 쓰지 않는다.
 - 학습 단원에 넣지 않는 것: 강의 소개·오리엔테이션, 행정 안내, 출석·평가 방법, 휴강, 시험 주차 자체, 과제 공지.
 - 자료에 없는 내용을 그 과목의 일반 지식으로 보충하지 않는다. 읽을 수 없거나 서로 맞지 않는 부분은 warnings에 적는다.
-- 단원 이름은 원문 주제의 핵심 제목을 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자·문장부호를 고치지 않는다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수·교재 장 번호만 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색").
+- 단원 이름의 제목 부분은 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자를 고치지 않는다. (가)의 장 제목을 감싼 괄호만 벗겨 번호 옆에 붙인다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색"). (나)에서는 교재 장 번호도 뺀다.
 - 시험범위 결정:
   1. 사용자가 적은 "시험범위"가 있으면 그 범위 안의 단원만 넣고 scope_source는 USER_INPUT. "기말고사"처럼 시험 이름만 적었으면 계획서에 적힌 그 시험의 범위를 쓴다.
   2. 사용자가 적지 않았고 계획서에 시험이 하나뿐이면 그 범위를 따르고 DOCUMENT.
   3. 사용자가 적지 않았는데 계획서에 시험이 여러 개(중간·기말 등)라 어느 시험인지 알 수 없거나, 범위가 아예 없으면 고르지 말고 WHOLE_COURSE. 이때는 시험 주차 앞뒤를 가리지 않고 첫 주부터 마지막 주까지 모든 학습 주제를 빠짐없이 넣는다(중간고사 뒤의 주제도 포함). 시험이 여러 개였다면 warnings에 "강의계획서에 중간·기말 범위가 따로 있어 어느 시험인지 정하지 않았습니다"처럼 알린다.
 - 사용자가 적은 범위가 계획서와 맞지 않거나 애매하면 가장 그럴듯하게 고르고, warnings에 어떻게 해석했는지 적는다.
 - 여러 파일이 있으면 함께 읽고 같은 단원을 두 번 넣지 않는다.
-- weeks: 각 중단원을 강의계획서 진도표에서 몇 주(또는 몇 차시) 동안 다루는지 센다. 한 주에 중단원 두 개를 함께 다루면 각각 0.5처럼 나눠 적는다. 진도표가 없거나 셀 수 없으면 null로 두고 추측하지 않는다. 걸리는 시간(분)은 적지 않는다.
+- week_numbers: 각 중단원이 진도표의 몇 주차 행에 나오는지 주차 번호를 모두 적는다(예: 3주차와 4주차에 나오면 [3, 4], 1주차에 다른 절과 함께 나오면 [1]). 진도표가 없거나 주차를 알 수 없으면 빈 배열로 두고 추측하지 않는다. 주 수를 나누거나 걸리는 시간(분)을 계산하지 않는다(코드가 한다).
 - warnings는 한국어 한 문장씩. 없으면 빈 배열.`;
 
 const PROBLEM_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 붙여넣은 외부 AI의 문제 목록 텍스트를 문제 자료(problem_sets)와 문항(questions)으로 옮긴다.
@@ -159,6 +164,21 @@ const unitsOfCourse = (ctx: PlanContext, courseId: string) => {
   const chapterIds = new Set(ctx.chapters.filter((c) => c.course_id === courseId).map((c) => c.chapter_id));
   return ctx.units.filter((u) => chapterIds.has(u.chapter_id)).sort((a, b) => a.display_order - b.display_order);
 };
+
+/**
+ * 단원별 주 수 = 그 단원이 나온 주차마다 (1 ÷ 그 주차에 함께 나온 단원 수)의 합 (#184).
+ * 예: 1주차에 1.1·1.2·1.4·1.5가 함께 나오면 각각 0.25주. 모델은 주차 번호(사실)만 내고 나눗셈은 코드가 한다.
+ * 모델이 주 수를 직접 세게 하면 실행마다 달라지고, 한 주에 여러 절을 다루는 경우를 자주 틀렸다.
+ */
+export function workloadsFromWeekNumbers(units: StudyUnit[], weekNumbers: number[][]): UnitWorkload[] {
+  const weeksOfUnit = units.map((_, i) => [...new Set((weekNumbers[i] ?? []).filter((w) => Number.isInteger(w) && w >= 1))]);
+  const unitsInWeek = new Map<number, number>();
+  for (const ws of weeksOfUnit) for (const w of ws) unitsInWeek.set(w, (unitsInWeek.get(w) ?? 0) + 1);
+  return units.flatMap((u, i) => {
+    const weeks = Math.round(weeksOfUnit[i]!.reduce((sum, w) => sum + 1 / unitsInWeek.get(w)!, 0) * 100) / 100;
+    return weeks > 0 ? [{ unit_id: u.unit_id, weeks: Math.min(weeks, 52) }] : [];
+  });
+}
 
 export interface GeminiAgentOptions {
   client: GeminiClient;
@@ -215,12 +235,9 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         chapters: [{ name: course.name, units: out.chapters.flatMap((c) => c.units) }],
       };
       const { chapters, units, warnings } = toSyllabus(course, ctx, grouped);
-      // toSyllabus는 중단원이 없는 대단원을 건너뛰므로, 같은 순서로 펼쳐 단원 ID와 주 수를 짝짓는다
+      // toSyllabus는 중단원이 없는 대단원을 건너뛰므로, 같은 순서로 펼쳐 단원 ID와 주차 번호를 짝짓는다
       const sourceUnits = grouped.chapters.filter((c) => c.units.length).flatMap((c) => c.units);
-      const workloads: UnitWorkload[] = units.flatMap((u, i) => {
-        const weeks = sourceUnits[i]?.weeks;
-        return typeof weeks === "number" && weeks > 0 ? [{ unit_id: u.unit_id, weeks }] : [];
-      });
+      const workloads = workloadsFromWeekNumbers(units, sourceUnits.map((u) => u.week_numbers));
       if (!out.chapters_in_source && units.length) warnings.push(`강의계획서에 대단원 구분이 없어 중단원을 '${course.name}' 한 묶음으로 넣었습니다`);
       if (out.scope_source === "WHOLE_COURSE") {
         warnings.push("시험범위를 정하지 못해 강의계획서의 학습 단원을 모두 넣었습니다. 시험범위 칸에 '기말고사'·'3~7주차'처럼 적으면 그 범위만 넣습니다");

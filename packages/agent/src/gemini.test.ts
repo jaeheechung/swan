@@ -1,6 +1,6 @@
 import { Course } from "@swan/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { createGeminiAgent, createGeminiClient, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS } from "./gemini";
+import { createGeminiAgent, createGeminiClient, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, workloadsFromWeekNumbers } from "./gemini";
 import { AgentInputError, AgentOutputError, createSwanAgent, type PlanContext, withValidation } from "./index";
 
 const ai = Course.parse({ course_id: "c-ai", name: "인공지능", exam_date: "2026-12-10" });
@@ -150,13 +150,13 @@ describe("앱 에이전트 선택 (LLM_PROVIDER)", () => {
 describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
   const pdf = (name = "강의계획서.pdf", bytes = 1024) => ({ name, mime_type: "application/pdf" as const, data: new Uint8Array(bytes).fill(37) });
   const png = (name = "목차.png") => ({ name, mime_type: "image/png" as const, data: new Uint8Array([137, 80, 78, 71]) });
-  type ReadChapter = { name: string; units: { name: string; weeks?: number | null }[] };
+  type ReadChapter = { name: string; units: { name: string; week_numbers?: number[] }[] };
   const read = (scope_source: string, extra: { chapters?: ReadChapter[]; [k: string]: unknown } = {}) => {
     const chapters = extra.chapters ?? [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }];
     return {
       warnings: [], scope_source, chapters_in_source: true, ...extra,
-      // 모델 응답에는 단원마다 weeks가 있다(없으면 null)
-      chapters: chapters.map((c) => ({ ...c, units: c.units.map((u) => ({ weeks: null, ...u })) })),
+      // 모델 응답에는 단원마다 week_numbers가 있다(없으면 빈 배열)
+      chapters: chapters.map((c) => ({ ...c, units: c.units.map((u) => ({ week_numbers: [], ...u })) })),
     };
   };
 
@@ -195,6 +195,22 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     expect(r.warnings).toContainEqual(expect.stringContaining("대단원 구분이 없어"));
   });
 
+  it("장·절 번호로 된 진도표는 장 = 대단원, 절 = 중단원이고, 제목은 번호 옆에 붙인다. 주제 이름만 있으면 지금 규칙 그대로", async () => {
+    const { agent, calls } = agentWith(read("WHOLE_COURSE", {
+      chapters: [
+        { name: "Chapter 1 Vectors and matrices", units: [{ name: "1.1" }, { name: "1.2" }] },
+        { name: "Chapter 3", units: [{ name: "3.2 Partial derivatives" }] },
+      ],
+    }));
+    const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+    expect(r.chapters.map((c) => c.name)).toEqual(["Chapter 1 Vectors and matrices", "Chapter 3"]);
+    expect(r.units.map((u) => u.name)).toEqual(["1.1", "1.2", "3.2 Partial derivatives"]);
+    const system = JSON.parse(String(calls[0]!.init.body)).systemInstruction.parts[0].text as string;
+    expect(system).toContain("장이 대단원, 절이 중단원");
+    expect(system).toContain('"1.2 Partial derivatives"');
+    expect(system).toContain("주차마다 학습 주제 이름만 있으면 그 주제가 중단원");
+  });
+
   it("원문에 대단원이 있으면 그 구분을 그대로 쓴다", async () => {
     const { agent } = agentWith(read("USER_INPUT"));
     const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "기말고사" }, empty());
@@ -202,17 +218,32 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     expect(r.warnings.some((w) => w.includes("대단원 구분이 없어"))).toBe(false);
   });
 
-  it("원문에 적힌 단원별 주 수를 단원 ID와 짝지어 돌려주고, 적혀 있지 않은 단원은 빼며 시간은 묻지 않는다 (#184)", async () => {
+  it("모델은 단원이 나온 주차 번호만 내고, 주 수는 코드가 그 주차에 함께 나온 단원 수로 나눠 계산한다 (#184)", async () => {
     const { agent, calls } = agentWith(read("USER_INPUT", {
-      chapters_in_source: false,
-      chapters: [{ name: "묶음", units: [{ name: "Vectors and matrices", weeks: 2 }, { name: "Functions", weeks: null }, { name: "Differentiation", weeks: 1.5 }] }],
+      chapters: [{ name: "Chapter 1 Vectors and matrices", units: [
+        { name: "1.1", week_numbers: [1] }, { name: "1.2", week_numbers: [1] }, // 1주차에 둘이 함께 → 각 0.5주
+        { name: "1.4", week_numbers: [2, 3] }, // 2주차 혼자(1) + 3주차 둘이(0.5)
+        { name: "1.5", week_numbers: [3, 3] }, // 같은 주차를 두 번 적어도 한 번으로
+        { name: "1.8", week_numbers: [] }, // 진도표에 없음 → 근거 없음
+        { name: "1.9", week_numbers: [0, 2.5] }, // 주차가 아닌 값은 버림
+      ] }],
     }));
     const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
     const idOf = (name: string) => r.units.find((u) => u.name === name)!.unit_id;
-    expect(r.workloads).toEqual([{ unit_id: idOf("Vectors and matrices"), weeks: 2 }, { unit_id: idOf("Differentiation"), weeks: 1.5 }]);
-    const schema = JSON.parse(String(calls[0]!.init.body)).generationConfig.responseJsonSchema;
-    expect(JSON.stringify(schema)).toContain("weeks");
-    expect(JSON.stringify(schema)).not.toContain("minutes");
+    expect(r.workloads).toEqual([
+      { unit_id: idOf("1.1"), weeks: 0.5 }, { unit_id: idOf("1.2"), weeks: 0.5 },
+      { unit_id: idOf("1.4"), weeks: 1.5 }, { unit_id: idOf("1.5"), weeks: 0.5 },
+    ]);
+    const schema = JSON.stringify(JSON.parse(String(calls[0]!.init.body)).generationConfig.responseJsonSchema);
+    expect(schema).toContain("week_numbers");
+    expect(schema).not.toContain("minutes");
+  });
+
+  it("세 단원이 한 주를 나누면 소수 둘째 자리로 맞춘다", () => {
+    const units = ["a", "b", "c"].map((id, i) => ({ unit_id: id, chapter_id: "ch", name: id, display_order: i + 1 }));
+    expect(workloadsFromWeekNumbers(units as never, [[1], [1], [1, 2]])).toEqual([
+      { unit_id: "a", weeks: 0.33 }, { unit_id: "b", weeks: 0.33 }, { unit_id: "c", weeks: 1.33 },
+    ]);
   });
 
   it("주 수가 하나도 없으면 workloads를 붙이지 않는다", async () => {
