@@ -3,13 +3,13 @@
  *
  * - 외부 AI 텍스트 해석(F02·F03)을 Gemini로 한다. 응답은 JSON 스키마로 형식을 지정하고 zod로 다시 확인한다.
  * - ID는 모델이 아니라 코드가 만든다. 결과는 바깥의 withValidation(zod + validatePlanData)을 한 번 더 통과한다.
- * - 최초 과업(F04)은 규칙 기반 정책, 추가 요청(F09)은 아직 mock이다.
+ * - 최초 과업(F04)은 규칙 기반 정책이다. 사용자 추가 요청(F09)은 결정 #172로 제거했다.
  *
  * 구현 가정(#164 운영 한도 결정 전): 요청당 타임아웃 30초, 429·5xx·네트워크 오류만 1번 다시 시도,
  *   붙여넣은 텍스트는 최대 50,000자, 응답 최대 8,192토큰. 키와 원문은 기록하지 않는다.
  * - 실제 실라버스(#166): 강의계획서 파일(PDF·이미지)·텍스트를 직접 읽는다. 파일은 요청 본문에 함께 보내고(inline),
  *   시험범위 입력 → 계획서에 적힌 범위 → 전체 순서로 범위를 정한다. 파일 요청은 시간이 더 걸려 타임아웃 90초(구현 가정).
- * TODO(LLM 파트): 추가 요청(F09)과 최초 생성 전 자연어 요청(interpretRequest, #105) 연결.
+ * TODO(LLM 파트): 최초 생성 전 자연어 요청(interpretRequest, #105) 연결.
  */
 import { randomUUID } from "node:crypto";
 import type { Chapter, Course, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
@@ -165,7 +165,7 @@ export interface GeminiAgentOptions {
   newId?: (prefix: string) => string;
 }
 
-/** 해석(F02·F03)은 Gemini, 최초 과업(F04)은 규칙 기반 정책, 추가 요청(F09)은 아직 mock. */
+/** 해석(F02·F03)은 Gemini, 최초 과업(F04)은 규칙 기반 정책. */
 export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
   const newId = opts.newId ?? ((prefix: string) => `${prefix}_${randomUUID()}`);
   const base = createRuleBasedAgent({ newId });
