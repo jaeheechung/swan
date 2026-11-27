@@ -439,7 +439,13 @@ async function saveSyllabusResult(
   source_id: string,
   out: ParseSyllabusResult,
 ): Promise<SourceSubmitResult> {
-  const res = await repo.replaceCourseSource(ownerId, course.course_id, { kind, chapters: out.chapters, units: out.units });
+  // 실라버스 직접 해석(readSyllabus)의 단원별 주 수(#191)도 함께 교체 저장 — 최초 계획에서 단원별 예상시간 근거로 씀
+  const res = await repo.replaceCourseSource(ownerId, course.course_id, {
+    kind,
+    chapters: out.chapters,
+    units: out.units,
+    workloads: out.workloads ?? [],
+  });
   return {
     source_id,
     kind,
@@ -469,6 +475,9 @@ async function saveSyllabusResult(
  * 학습 강도(#113): options.intensity를 대상 과목 전체의 에이전트 입력으로 그대로 넘김, 생략하면 DEFAULT_STUDY_INTENSITY.
  * 구현 가정(#109 결정 전): 요청 한 번에 하나, 저장하지 않음(재계획에는 쓰지 않음). 과목 중요도와 별개.
  * 허용하지 않은 값은 라우트의 zod 검증(400 VALIDATION)과 에이전트 래퍼(400 AGENT_INPUT)가 막음.
+ *
+ * 단원별 분량 근거(#191): 실라버스 해석 때 저장한 주 수 중 대상 과목 단원의 것만 unit_workloads로 넘김.
+ * 주 수가 없는 단원은 빠지고, 에이전트가 기본 시간으로 잡음. 하나도 없으면 넘기지 않음(지금과 같은 결과).
  */
 export async function buildInitialPlan(
   repo: Repository,
@@ -492,7 +501,12 @@ export async function buildInitialPlan(
     throw new ConflictError(`학습범위가 없는 과목이 있습니다: ${noScope.map((c) => c.name).join(", ")}. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요`);
   }
 
-  const out = await agent.buildInitialTasks(ctx, { intensity: options.intensity ?? DEFAULT_STUDY_INTENSITY });
+  const unitIds = new Set(ctx.units.map((u) => u.unit_id));
+  const unit_workloads = (await repo.listUnitWorkloads(ownerId)).filter((w) => unitIds.has(w.unit_id));
+  const out = await agent.buildInitialTasks(ctx, {
+    intensity: options.intensity ?? DEFAULT_STUDY_INTENSITY,
+    ...(unit_workloads.length ? { unit_workloads } : {}),
+  });
 
   return repo.runExclusive(ownerId, async (r) => {
     // LLM을 기다리는 사이 같은 과목의 최초 계획이 먼저 저장됐을 수 있으므로 최신 상태로 다시 확인

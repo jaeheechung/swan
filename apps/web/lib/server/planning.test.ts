@@ -2,7 +2,7 @@
  * 계획·재계획·수행률 서비스 테스트 — 테스트용 DB(TEST_DATABASE_URL), mock 에이전트(검증 래퍼 포함).
  * 명세 §10.2 사례를 이름에 그대로 씁니다. 마이그레이션은 packages/db의 global setup이 적용합니다.
  */
-import { AgentInputError, AgentOutputError, createMockAgent, type StudyIntensity, type SwanAgent, withValidation } from "@swan/agent";
+import { AgentInputError, AgentOutputError, createMockAgent, createRuleBasedAgent, type StudyIntensity, type SwanAgent, withValidation } from "@swan/agent";
 import type { Course } from "@swan/contracts";
 import {
   ConflictError,
@@ -757,6 +757,106 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       await expect(submitSyllabusUpload(repo, agent, OWNER, { course_id: c.course_id, files: tooMany })).rejects.toBeInstanceOf(AgentInputError);
       expect((await repo.loadPlanData(OWNER)).chapters.some((ch) => ch.course_id === c.course_id)).toBe(false);
       expect(await db.externalSource.count({ where: { course_id: c.course_id } })).toBe(1);
+    });
+  });
+
+  describe("실라버스 단원별 주 수 → 최초 계획 예상시간 (F02→F04, #191)", () => {
+    const pdf = { name: "강의계획서.pdf", mime_type: "application/pdf" as const, data: new TextEncoder().encode("%PDF-1.7 ...") };
+    const newCourse = () => repo.createCourse(OWNER, { name: "인공지능", exam_date: "2026-12-18", priority_level: "NORMAL" });
+    /** readSyllabus가 단원마다 주어진 주 수(null이면 빼기)를 workloads로 돌려주는 에이전트 */
+    const withWeeks = (weeks: (number | null)[]) => {
+      const mock = createMockAgent();
+      const rule = createRuleBasedAgent();
+      const seen: unknown[] = [];
+      const a = withValidation({
+        ...mock,
+        async readSyllabus(course, input, ctx) {
+          const out = await mock.readSyllabus(course, input, ctx);
+          const workloads = out.units.flatMap((u, i) => (weeks[i] == null ? [] : [{ unit_id: u.unit_id, weeks: weeks[i]! }]));
+          return { ...out, ...(workloads.length ? { workloads } : {}) };
+        },
+        async buildInitialTasks(ctx, options) {
+          seen.push(options?.unit_workloads);
+          return rule.buildInitialTasks(ctx, options);
+        },
+      });
+      return { agent: a, seen };
+    };
+    const byUnit = <T extends { unit_id: string }>(xs: T[]) => [...xs].sort((x, y) => (x.unit_id < y.unit_id ? -1 : 1));
+    /** 그 과목 단원별 학습(LEARN) 예상시간 합 (단원 표시 순서) */
+    const learnMinutesByUnit = async (courseId: string) => {
+      const [plan, meta] = await Promise.all([repo.loadPlanData(OWNER), repo.listTaskMeta(OWNER)]);
+      const chapterIds = new Set(plan.chapters.filter((ch) => ch.course_id === courseId).map((ch) => ch.chapter_id));
+      const units = plan.units.filter((u) => chapterIds.has(u.chapter_id)).sort((x, y) => x.display_order - y.display_order);
+      const minutesOf = new Map(meta.map((m) => [m.task_id, m.estimated_minutes]));
+      return units.map((u) =>
+        plan.tasks
+          .filter((t) => t.activity === "LEARN" && t.round_no === 1 && t.required_unit_ids.length === 0 && t.items.some((i) => i.scope_ref.id === u.unit_id))
+          .reduce((sum, t) => sum + minutesOf.get(t.task_id)!, 0),
+      );
+    };
+
+    it("주 수가 적힌 실라버스를 올리고 최초 계획을 만들면 단원마다 주 수 비율에 맞는 학습 시간이 나온다 (평균 2주에서 3주 단원은 90분)", async () => {
+      const c = await newCourse();
+      const { agent: a, seen } = withWeeks([3, 1, 2]);
+      const r = await submitSyllabusUpload(repo, a, OWNER, { course_id: c.course_id, files: [pdf] });
+      expect(r.units).toHaveLength(3);
+      const ids = r.units!.map((u) => u.unit_id) as [string, string, string];
+      expect(byUnit(await repo.listUnitWorkloads(OWNER))).toEqual(
+        byUnit([{ unit_id: ids[0], weeks: 3 }, { unit_id: ids[1], weeks: 1 }, { unit_id: ids[2], weeks: 2 }]),
+      );
+
+      await buildInitialPlan(repo, a, OWNER, [c.course_id], at("00:00"));
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toHaveLength(3);
+      expect(await learnMinutesByUnit(c.course_id)).toEqual([90, 30, 60]);
+    });
+
+    it("주 수가 없는 실라버스·짭라버스 텍스트는 지금과 같이 넘기지 않고, 일부 단원만 있으면 그 단원만 넘긴다", async () => {
+      const c = await newCourse();
+      const none = withWeeks([]);
+      await submitSyllabusUpload(repo, none.agent, OWNER, { course_id: c.course_id, files: [pdf] });
+      expect(await repo.listUnitWorkloads(OWNER)).toEqual([]);
+      await buildInitialPlan(repo, none.agent, OWNER, [c.course_id], at("00:00"));
+      expect(none.seen).toEqual([undefined]);
+      expect(await learnMinutesByUnit(c.course_id)).toEqual([60, 60, 60]);
+
+      const c2 = await repo.createCourse(OWNER, { name: "확률론", exam_date: "2026-12-18" });
+      const part = withWeeks([2, null, 2]);
+      const up = await submitSyllabusUpload(repo, part.agent, OWNER, { course_id: c2.course_id, files: [pdf] });
+      await buildInitialPlan(repo, part.agent, OWNER, [c2.course_id], at("00:00"));
+      // 다른 과목(c)의 값은 섞이지 않고 이 과목의 주 수가 있는 단원만
+      expect(part.seen).toHaveLength(1);
+      expect(byUnit(part.seen[0] as { unit_id: string }[])).toEqual(
+        byUnit([{ unit_id: up.units![0]!.unit_id, weeks: 2 }, { unit_id: up.units![2]!.unit_id, weeks: 2 }]),
+      );
+    });
+
+    it("학습범위를 다시 제출하면 옛 단원의 값이 남지 않는다 (짭라버스 텍스트 재제출·주 수가 바뀐 파일 재제출)", async () => {
+      const c = await newCourse();
+      await submitSyllabusUpload(repo, withWeeks([3, 1, 2]).agent, OWNER, { course_id: c.course_id, files: [pdf] });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "PSEUDO_SYLLABUS", text: "가상 계획서" });
+      expect(await repo.listUnitWorkloads(OWNER)).toEqual([]);
+
+      await submitSyllabusUpload(repo, withWeeks([1, 1, 1]).agent, OWNER, { course_id: c.course_id, files: [pdf] });
+      const again = await submitSyllabusUpload(repo, withWeeks([4]).agent, OWNER, { course_id: c.course_id, files: [pdf] });
+      expect(await repo.listUnitWorkloads(OWNER)).toEqual([{ unit_id: again.units![0]!.unit_id, weeks: 4 }]);
+    });
+
+    it("이번 결과에 없는 단원을 가리키는 주 수는 422(PLAN_VALIDATION)이고 아무것도 저장하지 않는다", async () => {
+      const c = await newCourse();
+      const mock = createMockAgent();
+      const raw: SwanAgent = {
+        ...mock,
+        async readSyllabus(course, input, ctx) {
+          return { ...(await mock.readSyllabus(course, input, ctx)), workloads: [{ unit_id: "unit_missing", weeks: 2 }] };
+        },
+      };
+      // 검증 래퍼도 막지만, 저장소가 마지막으로 다시 확인하는지 보려고 래퍼 없이 부름
+      const err = await submitSyllabusUpload(repo, raw, OWNER, { course_id: c.course_id, files: [pdf] }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PlanValidationError);
+      expect((await repo.loadPlanData(OWNER)).chapters.some((ch) => ch.course_id === c.course_id)).toBe(false);
+      expect(await repo.listUnitWorkloads(OWNER)).toEqual([]);
     });
   });
 

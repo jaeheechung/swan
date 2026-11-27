@@ -50,6 +50,13 @@ export const CourseUpdate = z
   .refine((o) => Object.values(o).some((v) => v !== undefined), "바꿀 항목(name·exam_date·priority_level)을 하나 이상 보내세요");
 export type CourseUpdate = z.infer<typeof CourseUpdate>;
 
+/**
+ * 구현 가정(#191): 실라버스 해석이 돌려준 중단원별 분량 근거(강의계획서의 주 수). 에이전트 UnitWorkload와 같은 모양·범위.
+ * 공통 StudyUnit이 아니라 DB 전용 보조값 — 최초 계획 때 buildInitialTasks의 unit_workloads로 넘김.
+ */
+export const UnitWorkload = z.object({ unit_id: Id, weeks: z.number().positive().max(52) });
+export type UnitWorkload = z.infer<typeof UnitWorkload>;
+
 /** 구현 가정: 7번 Task에 없는 계획용 보조값 */
 export const TaskPlanMeta = z.object({
   task_id: Id,

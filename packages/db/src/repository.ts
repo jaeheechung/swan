@@ -84,6 +84,7 @@ import {
   WeeklyAvailabilitySlot,
   TaskPlanMeta,
   type TimerEventType,
+  UnitWorkload,
 } from "./types";
 
 // ───────────────────────── 에러 ─────────────────────────
@@ -125,6 +126,8 @@ export const SourceReplacement = z.discriminatedUnion("kind", [
     kind: ExternalSourceKind.extract(["SYLLABUS", "PSEUDO_SYLLABUS"]),
     chapters: z.array(Chapter),
     units: z.array(StudyUnit),
+    /** 실라버스 해석이 돌려준 단원별 주 수(#191). 이번 결과의 단원만 가리킬 수 있고, 없으면 저장하지 않음 */
+    workloads: z.array(UnitWorkload).default([]),
   }),
   z.object({
     kind: ExternalSourceKind.extract(["RECALL_PROBLEM_LIST"]),
@@ -621,6 +624,14 @@ function buildRepository(db: Db, scope: Scope) {
         for (const q of add.questions) {
           if (!newSetIds.has(q.problem_set_id)) issues.push({ code: "MISSING_REF", id: q.question_id, message: "문항이 이번 해석 결과의 문제 자료에 속하지 않습니다" });
         }
+        const workloads = inp.kind === "RECALL_PROBLEM_LIST" ? [] : inp.workloads;
+        const newUnitIds = new Set(add.units.map((u) => u.unit_id));
+        const seenWorkloads = new Set<string>();
+        for (const w of workloads) {
+          if (!newUnitIds.has(w.unit_id)) issues.push({ code: "MISSING_REF", id: w.unit_id, message: "단원 분량 근거가 이번 해석 결과의 단원을 가리키지 않습니다" });
+          if (seenWorkloads.has(w.unit_id)) issues.push({ code: "DUPLICATE_ID", id: w.unit_id, message: "같은 단원의 분량 근거가 두 번 있습니다" });
+          seenWorkloads.add(w.unit_id);
+        }
         const next: PlanData = {
           ...kept,
           chapters: [...kept.chapters, ...add.chapters],
@@ -633,8 +644,10 @@ function buildRepository(db: Db, scope: Scope) {
 
         // 문제 자료를 먼저 지워 단원 링크가 0개인 문항이 남지 않게 함 (QuestionItem.unit_ids는 1개 이상)
         if (removed.problemSets.length) await tx.problemSet.deleteMany({ where: { course_id: courseId } });
+        // 옛 단원의 분량 근거(unit_workload)는 단원과 함께 연쇄 삭제됨
         if (removed.chapters.length) await tx.chapter.deleteMany({ where: { course_id: courseId } });
         await insertPlanRows(tx, add);
+        if (workloads.length) await tx.unitWorkload.createMany({ data: workloads });
         return { removed: countRemoved(removed), kept_existing: false, plan: await loadPlanDataWith(tx, ownerId) };
       });
     },
@@ -677,6 +690,12 @@ function buildRepository(db: Db, scope: Scope) {
         await insertPlanRows(tx, add);
         return loadPlanDataWith(tx, ownerId);
       });
+    },
+
+    /** 소유자의 단원별 분량 근거(#191). 주 수가 적혀 있던 단원만 */
+    async listUnitWorkloads(ownerId: string): Promise<UnitWorkload[]> {
+      const rows = await c.unitWorkload.findMany({ where: { unit: { chapter: { course: { owner_id: ownerId } } } }, orderBy: { unit_id: "asc" } });
+      return rows.map((r) => UnitWorkload.parse({ unit_id: r.unit_id, weeks: r.weeks }));
     },
 
     async listTaskMeta(ownerId: string): Promise<TaskPlanMeta[]> {
