@@ -152,6 +152,5 @@ export function createMockAgent(opts: MockAgentOptions = {}): SwanAgent {
       }
       return { tasks, meta: metas } satisfies BuildTasksResult;
     },
-
   };
 }
