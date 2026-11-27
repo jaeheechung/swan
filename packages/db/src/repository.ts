@@ -65,6 +65,7 @@ import {
 import { type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
 import { activeStudyIntervals, computeActiveSeconds, nextStatus } from "./timer";
 import {
+  AgentCallRecord,
   type AvailabilityWindow,
   type CalendarBusyInterval,
   type ManualUnavailable,
@@ -706,6 +707,26 @@ function buildRepository(db: Db, scope: Scope) {
     async listUnitWorkloads(ownerId: string): Promise<UnitWorkload[]> {
       const rows = await c.unitWorkload.findMany({ where: { unit: { chapter: { course: { owner_id: ownerId } } } }, orderBy: { unit_id: "asc" } });
       return rows.map((r) => UnitWorkload.parse({ unit_id: r.unit_id, weeks: r.weeks }));
+    },
+
+    /**
+     * 에이전트 호출 한 건 기록 (#85). 한 행 INSERT라 소유자 잠금 밖 — LLM 호출은 잠금 밖에서 하므로 그 직후에 씀.
+     * 구현 가정: 데모 초기화(resetUserData)는 호출 기록을 지우지 않음 — 초기화로 호출 상한을 우회하지 못하게.
+     */
+    async recordAgentCall(ownerId: string, record: AgentCallRecord): Promise<void> {
+      const r = AgentCallRecord.parse(record);
+      await c.agentCall.create({ data: { call_id: newId("call"), user_id: ownerId, ...r, started_at: new Date(r.started_at) } });
+    },
+
+    /** since 이후 시작한 에이전트 호출 수 (#85 사용자당 상한). excludeErrors의 에러로 끝난 호출(예: 입력 거부)은 세지 않음 */
+    async countAgentCalls(ownerId: string, since: Date, excludeErrors: string[] = []): Promise<number> {
+      return c.agentCall.count({
+        where: {
+          user_id: ownerId,
+          started_at: { gte: since },
+          ...(excludeErrors.length ? { OR: [{ error_code: null }, { error_code: { notIn: excludeErrors } }] } : {}),
+        },
+      });
     },
 
     async listTaskMeta(ownerId: string): Promise<TaskPlanMeta[]> {

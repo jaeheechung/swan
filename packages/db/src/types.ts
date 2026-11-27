@@ -57,6 +57,19 @@ export type CourseUpdate = z.infer<typeof CourseUpdate>;
 export const UnitWorkload = z.object({ unit_id: Id, weeks: z.number().positive().max(52) });
 export type UnitWorkload = z.infer<typeof UnitWorkload>;
 
+/**
+ * 구현 가정(#85): 서비스 에이전트 호출 기록 한 건. 원문·키는 담지 않음.
+ * error_code는 실패한 에러 종류(예: AGENT_INPUT·AGENT_OUTPUT·Error), 성공이면 null
+ */
+export const AgentCallRecord = z.object({
+  step: z.string().min(1).max(50),
+  started_at: IsoDateTime,
+  duration_ms: z.number().int().min(0),
+  ok: z.boolean(),
+  error_code: z.string().max(100).nullable(),
+});
+export type AgentCallRecord = z.infer<typeof AgentCallRecord>;
+
 /** 구현 가정: 7번 Task에 없는 계획용 보조값 */
 export const TaskPlanMeta = z.object({
   task_id: Id,

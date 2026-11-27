@@ -16,6 +16,7 @@ import {
   SourceNotReplaceableError,
 } from "@swan/db";
 import { z } from "zod";
+import { AgentRateLimitError } from "./agent-guard";
 import { CoreConflictStaleError, NotInConflictError } from "./planning";
 
 export class BadRequestError extends Error {}
@@ -34,8 +35,8 @@ export async function readJson<S extends z.ZodType>(req: Request, schema: S): Pr
   return schema.parse(body);
 }
 
-const fail = (status: number, code: string, message: string, issues?: unknown) =>
-  Response.json({ error: { code, message, ...(issues === undefined ? {} : { issues }) } }, { status });
+const fail = (status: number, code: string, message: string, issues?: unknown, headers?: HeadersInit) =>
+  Response.json({ error: { code, message, ...(issues === undefined ? {} : { issues }) } }, { status, headers });
 
 export function toErrorResponse(e: unknown): Response {
   if (e instanceof z.ZodError) {
@@ -58,6 +59,8 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
   if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);
   if (e instanceof AgentOutputError) return fail(422, "AGENT_OUTPUT", "에이전트 출력 검증에 실패했습니다", e.issues);
+  // 사용자당 에이전트 호출 상한(#85) — Retry-After 뒤에 다시 시도
+  if (e instanceof AgentRateLimitError) return fail(429, e.code, e.message, undefined, { "retry-after": String(e.retryAfterSeconds) });
   console.error("[api] 처리하지 못한 에러", e);
   return fail(500, "INTERNAL", "서버 오류가 발생했습니다");
 }

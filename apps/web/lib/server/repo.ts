@@ -6,6 +6,7 @@
  */
 import { createSwanAgent, type SwanAgent } from "@swan/agent";
 import { createRepository, DEMO_USER_ID, DEMO_USER_NAME, getPrisma, type Repository } from "@swan/db";
+import { guardAgent } from "./agent-guard";
 
 let repo: Repository | undefined;
 let agent: SwanAgent | undefined;
@@ -21,6 +22,11 @@ export function getRepo(): Repository {
 export function getAgent(): SwanAgent {
   agent ??= createSwanAgent();
   return agent;
+}
+
+/** LLM을 부르는 라우트용: 사용자당 호출 상한·호출 로그를 붙인 에이전트 (#85, agent-guard.ts) */
+export function getGuardedAgent(userId: string): SwanAgent {
+  return guardAgent(getAgent(), getRepo(), userId);
 }
 
 /** 데모 사용자를 프로세스당 한 번만 만들고 ID를 돌려줍니다. 실패하면 다음 요청에서 다시 시도 */

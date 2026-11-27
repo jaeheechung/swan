@@ -56,6 +56,7 @@ model AppUser {
   blocks         ScheduleBlock[]
   core_conflict  CoreConflict?
   core_choices   CoreConflictChoice[]
+  agent_calls    AgentCall[]
 
   @@map("app_user")
 }
@@ -271,6 +272,23 @@ model UnitWorkload {
   unit StudyUnit @relation(fields: [unit_id], references: [unit_id], onDelete: Cascade)
 
   @@map("unit_workload")
+}
+
+/// 구현 가정(#85): 서비스 에이전트(LLM) 호출 기록 — 단계·소요 시간·성공 여부만, 원문·키는 남기지 않음.
+/// 사용자당 호출 상한(시간당)을 서버리스 인스턴스와 무관하게 세는 데에도 씀. error_code는 실패한 에러 종류(성공이면 null)
+model AgentCall {
+  call_id     String   @id
+  user_id     String
+  step        String
+  started_at  DateTime @db.Timestamptz(3)
+  duration_ms Int
+  ok          Boolean
+  error_code  String?
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id, started_at])
+  @@map("agent_call")
 }
 
 /// 구현 가정: 7번 Task에 없는 계획용 보조값 (§8.6 instruction_text, 초기 예상시간)
