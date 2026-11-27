@@ -899,6 +899,20 @@ function buildRepository(db: Db, scope: Scope) {
       return rows.map(toScheduleBlock);
     },
 
+    /**
+     * 실행 중(RUNNING·PAUSED) 세션이 있는 Task (#70). 배정과 무관 — 배정 시간을 넘겨 계속하거나, 지난 배정·배정 없이 시작한
+     * 세션도 포함. 재계획은 이 Task를 이번 배치에서 빼고 선행조건(inProgressTasks)으로만 남김.
+     */
+    async listRunningTaskIds(ownerId: string): Promise<string[]> {
+      const rows = await c.executionSession.findMany({
+        where: { task: courseWhere(ownerId), status: { not: "ENDED" } },
+        distinct: ["task_id"],
+        orderBy: { task_id: "asc" },
+        select: { task_id: true },
+      });
+      return rows.map((r) => r.task_id);
+    },
+
     /** 같은 과목 연속 학습 상한 계산용 이력. [from, until)에 겹치는 실측 구간과 타이머가 없는 지난 배정의 추정 구간. */
     async listStudyHistory(ownerId: string, from: Date, until: Date) {
       const [sessions, estimates] = await Promise.all([

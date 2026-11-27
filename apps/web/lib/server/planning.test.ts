@@ -278,6 +278,29 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     }
   });
 
+  it("배정 시간을 넘겨 진행 중인 세션의 Task도 재계획에서 다시 배치되지 않는다 (#70)", async () => {
+    const first = initial.blocks[0]!;
+    await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: first.start });
+    // 배정 종료(10:00)를 넘긴 10:10에 재계획 — 세션은 계속 RUNNING
+    const v = await replan(repo, OWNER, at("10:10"));
+    expect(blocksOf(v, first.task_id).filter((b) => !b.is_past)).toEqual([]);
+    expect(v.holds.some((h) => h.task_id === first.task_id)).toBe(false);
+    const { input } = await loadReplanInput(repo, OWNER, at("10:10"));
+    expect(input.tasks.some((t) => t.task_id === first.task_id)).toBe(false);
+    expect(input.inProgressTasks?.map((t) => t.task_id)).toContain(first.task_id);
+  });
+
+  it("지난 배정·배정 없이 시작한 세션의 Task도 실행 중이면 보호된다 (#70)", async () => {
+    const [a, b] = [...new Set(initial.blocks.map((x) => x.task_id))];
+    const pastBlock = initial.blocks.find((x) => x.task_id === a)!;
+    // 지난 배정에서 타이머 시작 (13:00, 배정은 이미 끝남)
+    await repo.startSession(OWNER, { task_id: a!, block_id: pastBlock.block_id, at: at("13:00") .toISOString() });
+    // 배정 없이 시작
+    await repo.startSession(OWNER, { task_id: b!, at: at("13:00").toISOString() });
+    const v = await replan(repo, OWNER, at("13:05"));
+    for (const id of [a!, b!]) expect(blocksOf(v, id).filter((x) => !x.is_past)).toEqual([]);
+  });
+
   it("실행 중인 첫 학습이 재배정 목록에서 빠져도 기출의 선행조건으로 남는다", async () => {
     const learning = initial.blocks.find(b => b.task.activity === "LEARN")!;
     await repo.startSession(OWNER, { task_id: learning.task_id, block_id: learning.block_id, at: learning.start });

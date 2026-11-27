@@ -92,12 +92,12 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  * - 이미 지난 시간은 가용시간이 아님 (스케줄러가 now로 자름)
  * - 완료 단원과 Task별 실제 완료 시각(#96, completedTaskEnds)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
  * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
- *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
+ *   실행 중 세션이 있는 Task는 배정과 무관하게 이번 배치에서 제외 (§11 "실행 중 과업 보호", #70 — 배정 시간을 넘겨 계속하거나
+ *   지난 배정·배정 없이 시작한 세션도)
  *
  * - 같은 사용자의 재계획·쓰기는 소유자 잠금으로 직렬화 (#84): 읽기~계산~저장이 한 트랜잭션이라
  *   동시에 와도 배정은 한 벌만 남음
  *
- * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
  */
@@ -130,12 +130,13 @@ export interface ReplanInput {
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, completions, calendarBusy, manualUnavailable, history] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, runningTaskIds, completions, calendarBusy, manualUnavailable, history] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
     r.listWeeklyAvailability(ownerId),
     r.listLockedBlocks(ownerId, nowIso),
+    r.listRunningTaskIds(ownerId),
     r.listTaskCompletions(ownerId),
     r.listCalendarBusy(ownerId),
     r.listManualUnavailable(ownerId),
@@ -143,7 +144,8 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
   ]);
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
-  const lockedTaskIds = new Set(locked.map((b) => b.task_id));
+  // 배정이 이미 끝났어도(추가시간) 세션이 실행 중이면 보호 (#70). 가용시간에서 빼는 구간은 앞으로의 잠긴 배정(locked)만
+  const lockedTaskIds = new Set([...runningTaskIds, ...locked.map((b) => b.task_id)]);
   const tasks = plan.tasks.filter((t) => !lockedTaskIds.has(t.task_id));
   const courseByTask = new Map(plan.tasks.map((t) => [t.task_id, t.course_id]));
   const metaById = new Map(meta.map((m) => [m.task_id, m]));
