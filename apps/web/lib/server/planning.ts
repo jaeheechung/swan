@@ -48,7 +48,7 @@ import {
 } from "@swan/db";
 import { listAvailableWindows, type ScheduleInput, type SchedulePlan, type ScheduleResult, schedule } from "@swan/scheduler";
 import { recentStudyHistory } from "./study-history";
-import { completedTaskEnds, completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
+import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
   buildOverview,
@@ -126,13 +126,14 @@ export interface ReplanInput {
  * - completedTaskEnds: task_id → 실제 완료 시각 (설계 정리 D2). 잔여율을 처음 0으로 만든 기록 기준으로 종료 세션 →
  *   연결 배정 종료 → 기록 시각 순 (listTaskCompletions). now와 구분 — 0%·70% 응답·타이머만 끝낸 과업에는 생기지 않음
  * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료
+ * - estimatedMinutes: 처음 예상시간 × 잔여율 × 과목·활동별 실측 속도(F08 #185, studySpeedFactors — 기록이 없으면 1)
  * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로, 날짜별 수동 불가 구간(#145)은 manualUnavailable로
  *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
  *   실행 중 Task는 inProgressTasks로 선행조건에 남김
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -143,6 +144,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listCalendarBusy(ownerId),
     r.listManualUnavailable(ownerId),
     recentStudyHistory(r, ownerId, now),
+    r.listStudySpeedSamples(ownerId),
   ]);
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
@@ -152,11 +154,13 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
   const tasks = plan.tasks.filter((t) => !lockedTaskIds.has(t.task_id));
   const courseByTask = new Map(plan.tasks.map((t) => [t.task_id, t.course_id]));
   const metaById = new Map(meta.map((m) => [m.task_id, m]));
+  const speeds = studySpeedFactors(speedSamples);
   const estimatedMinutes: Record<string, number> = {};
   for (const t of tasks) {
     const m = metaById.get(t.task_id);
     // 보조값이 없으면(저장소가 막으므로 정상 경로에서는 없음) 스케줄러 기본값을 씀
-    if (m) estimatedMinutes[t.task_id] = remainingEstimate(m.estimated_minutes, t.remaining_percent);
+    // 같은 과목·활동의 실측 속도로 보정(F08, #185). 처음 예상시간(task_plan_meta)은 바꾸지 않음
+    if (m) estimatedMinutes[t.task_id] = remainingEstimate(m.estimated_minutes, t.remaining_percent, speeds.get(speedKey(t.course_id, t.activity)) ?? 1);
   }
 
   const input: ScheduleInput = {

@@ -972,6 +972,58 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect(err).toBeInstanceOf(PlanValidationError);
       expect((await repo.loadPlanData(OWNER)).chapters.some((ch) => ch.course_id === c.course_id)).toBe(false);
       expect(await repo.listUnitWorkloads(OWNER)).toEqual([]);
+  describe("실제 공부 시간으로 예상시간 보정 (F08, #185)", () => {
+    /** 첫 학습을 타이머로 공부(분)한 뒤 수행률 응답 */
+    const studyFirstLearn = async (activeMinutes: number, percent: number, requestId: string) => {
+      const first = initial.blocks.find((b) => b.task.activity === "LEARN")!;
+      const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", new Date(at("09:00").getTime() + activeMinutes * 60_000).toISOString());
+      await repo.submitProgress(OWNER, { request_id: requestId, task_id: first.task_id, session_id: s.session_id, progress_percent: percent });
+      return first.task_id;
+    };
+    /** 재계획 입력에서 그 과목의 남은 학습(LEARN) 과업 예상시간 */
+    const learnEstimates = async (exclude: string) => {
+      const { input } = await loadReplanInput(repo, OWNER, at("10:00"));
+      return input.tasks.filter((t) => t.activity === "LEARN" && t.task_id !== exclude).map((t) => input.estimatedMinutes[t.task_id]);
+    };
+
+    it("기록이 없으면 지금과 같은 결과 — 처음 예상시간 × 잔여율", async () => {
+      const { input, meta } = await loadReplanInput(repo, OWNER, at("10:00"));
+      for (const t of input.tasks) {
+        const m = meta.find((x) => x.task_id === t.task_id)!;
+        expect(input.estimatedMinutes[t.task_id]).toBe(m.estimated_minutes);
+      }
+    });
+
+    it("60분 학습을 43분에 100% 끝내면 같은 과목의 남은 학습 예상시간이 약 0.72배, 복습·기출과 처음 예상시간은 그대로", async () => {
+      const before = await loadReplanInput(repo, OWNER, at("10:00"));
+      const done = await studyFirstLearn(43, 100, "req-speed-43");
+      const learnMeta = before.meta.find((m) => m.task_id === done)!;
+      expect(learnMeta.estimated_minutes).toBe(60);
+
+      const { input, meta } = await loadReplanInput(repo, OWNER, at("10:00"));
+      const others = input.tasks.filter((t) => t.task_id !== done);
+      expect(others.some((t) => t.activity === "LEARN")).toBe(true);
+      for (const t of others) {
+        const m = meta.find((x) => x.task_id === t.task_id)!;
+        const expected = t.activity === "LEARN" ? Math.ceil((m.estimated_minutes * 43) / 60) : m.estimated_minutes;
+        expect(input.estimatedMinutes[t.task_id]).toBe(expected);
+      }
+      // 처음 예상시간(task_plan_meta)은 바뀌지 않음
+      expect(meta).toEqual(before.meta);
+    });
+
+    it("타이머만 켜 두고 0% 응답하면 표본이 아니고, 오래 켜 두고 조금만 했으면 2배로 제한된다", async () => {
+      const zero = await studyFirstLearn(180, 0, "req-speed-zero");
+      expect(await learnEstimates(zero)).toEqual((await learnEstimates(zero)).map(() => 60));
+
+      const pending = await repo.loadPlanData(OWNER);
+      const learn = pending.tasks.find((t) => t.task_id === zero)!;
+      // 같은 과업을 다시 300분 켜 두고 10% 응답 → 속도 300 / (60 × 10%) = 50배 → 2배로 제한
+      const s = await repo.startSession(OWNER, { task_id: learn.task_id, at: at("12:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("17:00").toISOString());
+      await repo.submitProgress(OWNER, { request_id: "req-speed-long", task_id: learn.task_id, session_id: s.session_id, progress_percent: 10 });
+      expect(await learnEstimates(zero)).toEqual((await learnEstimates(zero)).map(() => 120));
     });
   });
 

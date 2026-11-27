@@ -81,6 +81,7 @@ import {
   ResumeNoteUpdate,
   ReviewInput,
   type ScheduleBlockRecord,
+  StudySpeedSample,
   SyllabusUploadRecord,
   TaskCompletion,
   WeeklyAvailabilitySlot,
@@ -1279,6 +1280,40 @@ function buildRepository(db: Db, scope: Scope) {
         orderBy: [{ created_at: "asc" }, { remaining_before: "desc" }, { remaining_after: "desc" }],
       });
       return rows.map(toProgressRecord);
+    },
+
+    /**
+     * 예상시간 보정(F08, #185)용 실측 표본. 소유자 범위, 조회만. 기록 순(오래된 것부터).
+     * 표본 조건은 StudySpeedSample 참고 — 종료된 같은 Task 세션(active_seconds > 0) + 잔여율이 줄어든 응답 + 예상시간(task_plan_meta) 있음.
+     */
+    async listStudySpeedSamples(ownerId: string): Promise<StudySpeedSample[]> {
+      const rows = await c.progressRecord.findMany({
+        where: { task: { ...courseWhere(ownerId), plan_meta: { isNot: null } }, session: { status: "ENDED", active_seconds: { gt: 0 } } },
+        orderBy: [{ created_at: "asc" }, { record_id: "asc" }],
+        select: {
+          task_id: true,
+          remaining_before: true,
+          remaining_after: true,
+          created_at: true,
+          session: { select: { task_id: true, active_seconds: true } },
+          task: { select: { course_id: true, activity: true, plan_meta: { select: { estimated_minutes: true } } } },
+        },
+      });
+      return rows.flatMap((r) => {
+        const done = toNumber(r.remaining_before) - toNumber(r.remaining_after);
+        if (!r.session || r.session.task_id !== r.task_id || done <= 0 || !r.task.plan_meta) return [];
+        return [
+          StudySpeedSample.parse({
+            task_id: r.task_id,
+            course_id: r.task.course_id,
+            activity: r.task.activity,
+            active_seconds: r.session.active_seconds,
+            estimated_minutes: r.task.plan_meta.estimated_minutes,
+            done_percent: done,
+            recorded_at: iso(r.created_at),
+          }),
+        ];
+      });
     },
 
     /**

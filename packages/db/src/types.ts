@@ -5,7 +5,7 @@
  * 배정·실행 세션·수행률 기록 등입니다. 팀 확정 전이므로 packages/contracts에 넣지 않습니다.
  * 저장소 계층은 DB 결과를 이 zod 스키마로 검증한 뒤 돌려줍니다.
  */
-import { Course, Id, PriorityLevel, RemainingPercent } from "@swan/contracts";
+import { Activity, Course, Id, PriorityLevel, RemainingPercent } from "@swan/contracts";
 import { z } from "zod";
 
 const IsoDateTime = z.iso.datetime({ offset: true });
@@ -215,6 +215,23 @@ export type ProgressRecord = z.infer<typeof ProgressRecord>;
 export const TaskCompletionSource = z.enum(["SESSION_END", "BLOCK_END", "RECORDED"]);
 export const TaskCompletion = z.object({ task_id: Id, record_id: Id, completed_at: IsoDateTime, source: TaskCompletionSource });
 export type TaskCompletion = z.infer<typeof TaskCompletion>;
+
+/**
+ * 예상시간 보정(F08, #185)용 실측 표본 하나 = 타이머로 공부하고 수행률을 응답한 기록.
+ * done_percent는 이번 응답으로 줄어든 블록 전체 대비 비율(remaining_before − remaining_after, %p).
+ * 구현 가정(#185, #132 확정 전): 종료된 같은 Task 세션의 실제 학습시간(정지 제외)이 있고, 잔여율이 실제로 줄어든 기록만
+ *   (0% 응답·타이머 없이 낸 응답·하루 정리 응답은 실제 시간이 없어 표본이 아님).
+ */
+export const StudySpeedSample = z.object({
+  task_id: Id,
+  course_id: Id,
+  activity: Activity,
+  active_seconds: z.number().int().positive(),
+  estimated_minutes: z.number().int().positive(),
+  done_percent: z.number().positive().max(100),
+  recorded_at: IsoDateTime,
+});
+export type StudySpeedSample = z.infer<typeof StudySpeedSample>;
 
 // ───────────────────────── 하루 정리 (F07·§4.7, #88) ─────────────────────────
 
