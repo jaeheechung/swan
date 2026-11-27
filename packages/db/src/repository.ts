@@ -710,7 +710,8 @@ function buildRepository(db: Db, scope: Scope) {
     },
 
     async listTaskMeta(ownerId: string): Promise<TaskPlanMeta[]> {
-      const rows = await c.taskPlanMeta.findMany({ where: { task: courseWhere(ownerId) } });
+      // 순서를 고정 (정렬 없이 두 번 읽으면 Postgres가 다른 순서로 돌려줄 수 있음)
+      const rows = await c.taskPlanMeta.findMany({ where: { task: courseWhere(ownerId) }, orderBy: { task_id: "asc" } });
       return rows.map(toTaskPlanMeta);
     },
 
