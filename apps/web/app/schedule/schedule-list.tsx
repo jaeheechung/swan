@@ -64,6 +64,11 @@ export default function ScheduleList() {
     }
   }, []);
 
+  // 수행 화면에서 오늘 마지막 블록을 기록하고 넘어오면 하루 마무리 탭으로 (/schedule?tab=dayend)
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("tab") === "dayend") setTab("dayend");
+  }, []);
+
   useEffect(() => {
     void load("GET");
     api<{ courses: Course[] }>("/api/courses")

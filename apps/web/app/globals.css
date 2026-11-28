@@ -291,6 +291,7 @@ button.pill.on:hover:not(:disabled) { background: var(--ink); }
 .big-percent input:focus { outline: none; }
 .big-percent input::placeholder { color: var(--faint); }
 .big-percent span { font-size: 1.8rem; font-weight: 700; color: var(--ink-2); }
+.advance { margin-top: 14px; padding: 14px 16px; border: 1.8px solid var(--ink); border-radius: 14px; display: flex; flex-direction: column; gap: 4px; }
 .big-note { font-size: 1.15rem; font-weight: 700; margin: 18px 0; }
 input.range { width: 100%; margin: 8px 0 4px; }
 .ticks { display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }
