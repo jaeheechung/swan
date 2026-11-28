@@ -16,7 +16,7 @@ describe("remainingEstimate (구현 가정: 선형 비례)", () => {
   });
 });
 
-describe("studySpeedFactors (F08 실측 속도, #185 · 구현 가정: 최근 3개 중앙값, 0.5~2배)", () => {
+describe("studySpeedFactors (F08 실측 속도, #185 · 구현 가정: 5분 미만·0.25~4배 밖 제외, 최근 3개 중앙값, 0.5~2배)", () => {
   const sample = (minutes: number, done: number, day: number, over: Partial<SpeedSample> = {}): SpeedSample => ({
     course_id: "c1",
     activity: "LEARN",
@@ -45,9 +45,23 @@ describe("studySpeedFactors (F08 실측 속도, #185 · 구현 가정: 최근 3�
     expect(studySpeedFactors([sample(30, 100, 1), sample(60, 100, 2)]).get(LEARN)).toBeCloseTo(0.75);
   });
 
-  it("극단값은 0.5~2배로 제한 — 타이머만 켜 두고 10%p 응답, 5분 만에 100% 응답", () => {
-    expect(studySpeedFactors([sample(300, 10, 1)]).get(LEARN)).toBe(2);
-    expect(studySpeedFactors([sample(5, 100, 1)]).get(LEARN)).toBe(0.5);
+  it("중앙값은 0.5~2배로 제한 — 3배 느린 학습은 2배, 0.3배 빠른 학습은 0.5배", () => {
+    expect(studySpeedFactors([sample(180, 100, 1)]).get(LEARN)).toBe(2);
+    expect(studySpeedFactors([sample(18, 100, 1)]).get(LEARN)).toBe(0.5);
+  });
+
+  it("이상값 표본은 묶지 않고 뺀다 — 타이머를 몇 초·5분 미만만 켜고 100%, 타이머를 켜 둔 채 잊고 10%p (리뷰 #195)", () => {
+    expect(studySpeedFactors([sample(0.2, 100, 1)]).has(LEARN)).toBe(false);
+    expect(studySpeedFactors([sample(4, 100, 1)]).has(LEARN)).toBe(false);
+    expect(studySpeedFactors([sample(300, 10, 1)]).has(LEARN)).toBe(false); // 300 / 6 = 50배
+    expect(studySpeedFactors([sample(10, 100, 1)]).has(LEARN)).toBe(false); // 0.17배
+    // 이상값은 최근 3개 자리도 차지하지 않음
+    expect(studySpeedFactors([sample(45, 100, 1), sample(0.2, 100, 2), sample(300, 10, 3)]).get(LEARN)).toBeCloseTo(0.75);
+  });
+
+  it("부동소수 오차로 1분 더 잡지 않는다 — 60분 × 30% = 18분", () => {
+    expect(remainingEstimate(60, 30, 1)).toBe(18);
+    expect(remainingEstimate(60, 100, 0.7)).toBe(42);
   });
 
   it("0%·실제 시간 없는 표본은 제외하고, 기록이 없는 과목·활동은 키가 없다(속도 1)", () => {

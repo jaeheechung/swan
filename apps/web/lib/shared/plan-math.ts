@@ -13,15 +13,20 @@ import type { Activity, Task } from "@swan/contracts";
  */
 export function remainingEstimate(estimatedMinutes: number, remainingPercent: number, speed = 1): number {
   if (remainingPercent <= 0) return 0;
-  return Math.max(1, Math.ceil((estimatedMinutes * remainingPercent * speed) / 100));
+  // 부동소수 오차(예: 60 × 0.3 = 18.000000000000004)로 1분 더 올라가지 않게 아주 작은 값을 빼고 올림
+  return Math.max(1, Math.ceil((estimatedMinutes * remainingPercent * speed) / 100 - 1e-9));
 }
 
 /**
  * 예상시간 보정 규칙 (F08, #185). 구현 가정: #132 발의자 제안 ②의 초안 값 — 팀 확정 전.
  * - SAMPLE_COUNT: 같은 과목·활동의 최근 표본 수 (중앙값)
- * - MIN·MAX: 속도 제한 범위 (타이머를 켜 둔 채 잊은 경우 등 극단값을 묶음)
+ * - MIN·MAX: 속도 제한 범위 (중앙값을 이 범위로 묶음)
+ * - MIN_ACTIVE_MINUTES: 실제 공부 시간이 이보다 짧은 표본은 뺌 — 다른 곳에서 공부하고 타이머를 몇 초만 켠 뒤 100% 응답한 경우 (리뷰 #195)
+ * - OUTLIER_MIN·OUTLIER_MAX: 표본 하나의 속도가 이 범위 밖이면 믿기 어려운 기록으로 보고 뺌(묶지 않음) — 타이머를 켜 둔 채 잊은 경우 등.
+ *   표본이 하나뿐이어도 이상값 하나가 과목 전체를 0.5배·2배로 만들지 않게 함
+ * 구현 가정: 5분, 0.25~4배는 #132 확정 전 값.
  */
-export const SPEED_CALIBRATION = Object.freeze({ SAMPLE_COUNT: 3, MIN: 0.5, MAX: 2 });
+export const SPEED_CALIBRATION = Object.freeze({ SAMPLE_COUNT: 3, MIN: 0.5, MAX: 2, MIN_ACTIVE_MINUTES: 5, OUTLIER_MIN: 0.25, OUTLIER_MAX: 4 });
 
 /** 실측 표본 (저장소 listStudySpeedSamples와 같은 모양) */
 export interface SpeedSample {
@@ -41,26 +46,29 @@ export const speedKey = (courseId: string, activity: Activity) => `${courseId}\u
 /**
  * 과목·활동별 속도 (F08, #185). 키는 speedKey(course_id, activity), 값은 예상 대비 실제 시간 배수.
  * - 한 표본의 속도 = 실제 공부 시간 ÷ (예상시간 × 이번에 줄어든 비율). 예: 60분 학습을 43분에 100% → 43/60 ≈ 0.72
- * - 같은 과목·활동의 최근(recorded_at) SAMPLE_COUNT개 중앙값(짝수 개면 가운데 둘의 평균), MIN~MAX로 제한
+ * - 실제 시간이 MIN_ACTIVE_MINUTES 미만이거나 속도가 OUTLIER_MIN~OUTLIER_MAX 밖인 표본은 먼저 뺌
+ * - 남은 표본 중 같은 과목·활동의 최근(recorded_at) SAMPLE_COUNT개 중앙값(짝수 개면 가운데 둘의 평균), MIN~MAX로 제한
  * - 표본이 없는 과목·활동은 키가 없음 → 보정하지 않음(속도 1)
  * 구현 가정: "이번 수행률"은 수행률(남은 것 대비 %)이 아니라 블록 전체 대비 줄어든 비율로 계산 — 잔여 30%에서 50% 수행이면
  *   블록의 15%를 한 것이므로 예상 60분 × 15% = 9분과 비교. 0% 응답은 줄어든 비율이 0이라 표본이 아님(저장소가 거름).
  * 구현 가정: 과목과 활동(학습·기출·복습)을 따로 봄 — 같은 과목이라도 학습과 복습의 속도는 다름 (#132 확정 전).
  */
 export function studySpeedFactors(samples: SpeedSample[]): Map<string, number> {
-  const groups = new Map<string, SpeedSample[]>();
+  const C = SPEED_CALIBRATION;
+  const groups = new Map<string, { ratio: number; at: number }[]>();
   for (const s of samples) {
-    if (s.active_seconds <= 0 || s.estimated_minutes <= 0 || s.done_percent <= 0) continue;
+    if (s.active_seconds < C.MIN_ACTIVE_MINUTES * 60 || s.estimated_minutes <= 0 || s.done_percent <= 0) continue;
+    const ratio = s.active_seconds / 60 / ((s.estimated_minutes * s.done_percent) / 100);
+    if (ratio < C.OUTLIER_MIN || ratio > C.OUTLIER_MAX) continue;
     const key = speedKey(s.course_id, s.activity);
-    groups.set(key, [...(groups.get(key) ?? []), s]);
+    groups.set(key, [...(groups.get(key) ?? []), { ratio, at: Date.parse(s.recorded_at) }]);
   }
   const out = new Map<string, number>();
   for (const [key, list] of groups) {
-    const recent = [...list].sort((a, b) => Date.parse(b.recorded_at) - Date.parse(a.recorded_at)).slice(0, SPEED_CALIBRATION.SAMPLE_COUNT);
-    const ratios = recent.map((s) => s.active_seconds / 60 / ((s.estimated_minutes * s.done_percent) / 100)).sort((a, b) => a - b);
+    const ratios = [...list].sort((a, b) => b.at - a.at).slice(0, C.SAMPLE_COUNT).map((x) => x.ratio).sort((a, b) => a - b);
     const mid = Math.floor(ratios.length / 2);
     const median = ratios.length % 2 ? ratios[mid]! : (ratios[mid - 1]! + ratios[mid]!) / 2;
-    out.set(key, Math.min(SPEED_CALIBRATION.MAX, Math.max(SPEED_CALIBRATION.MIN, median)));
+    out.set(key, Math.min(C.MAX, Math.max(C.MIN, median)));
   }
   return out;
 }
