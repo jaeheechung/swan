@@ -84,6 +84,7 @@ import {
   ResumeNoteUpdate,
   ReviewInput,
   type ScheduleBlockRecord,
+  StudySpeedSample,
   SyllabusUploadRecord,
   TaskCompletion,
   WeeklyAvailabilitySlot,
@@ -753,7 +754,8 @@ function buildRepository(db: Db, scope: Scope) {
     },
 
     async listTaskMeta(ownerId: string): Promise<TaskPlanMeta[]> {
-      const rows = await c.taskPlanMeta.findMany({ where: { task: courseWhere(ownerId) } });
+      // 순서를 고정 (정렬 없이 두 번 읽으면 Postgres가 다른 순서로 돌려줄 수 있음)
+      const rows = await c.taskPlanMeta.findMany({ where: { task: courseWhere(ownerId) }, orderBy: { task_id: "asc" } });
       return rows.map(toTaskPlanMeta);
     },
 
@@ -1323,6 +1325,68 @@ function buildRepository(db: Db, scope: Scope) {
         orderBy: [{ created_at: "asc" }, { remaining_before: "desc" }, { remaining_after: "desc" }],
       });
       return rows.map(toProgressRecord);
+    },
+
+    /**
+     * 예상시간 보정(F08, #185)용 실측 표본. 소유자 범위, 조회만. 기록 순(오래된 것부터).
+     * 표본 = 타이머(종료된 같은 Task 세션)로 공부하고 직접 낸 수행률 응답 중 잔여율이 줄어든 것 + 예상시간(task_plan_meta) 있음.
+     * - 하루 정리(review_request_id) 응답은 빼기: 배정의 마지막 세션이 붙지만, 그날 실제로 한 양과 시간이 맞는지 알 수 없음
+     * - 실제 시간 = 이 응답의 세션 + 직전(세션이 붙은) 응답의 세션 뒤에 시작한, 자기 응답이 없는 그 Task의 종료 세션들의 학습시간 합.
+     *   타이머를 껐다 켜며 한 블록을 여러 세션으로 공부하고 마지막 세션으로 응답해도 시간이 적게 잡히지 않음.
+     */
+    async listStudySpeedSamples(ownerId: string): Promise<StudySpeedSample[]> {
+      const records = await c.progressRecord.findMany({
+        where: { task: { ...courseWhere(ownerId), plan_meta: { isNot: null } }, session: { status: "ENDED" } },
+        orderBy: [{ created_at: "asc" }, { record_id: "asc" }],
+        select: {
+          record_id: true,
+          task_id: true,
+          review_request_id: true,
+          remaining_before: true,
+          remaining_after: true,
+          created_at: true,
+          session: { select: { session_id: true, task_id: true, started_at: true } },
+          task: { select: { course_id: true, activity: true, plan_meta: { select: { estimated_minutes: true } } } },
+        },
+      });
+      const taskIds = [...new Set(records.map((r) => r.task_id))];
+      const sessions = taskIds.length
+        ? await c.executionSession.findMany({
+            where: { task_id: { in: taskIds }, status: "ENDED" },
+            select: { session_id: true, task_id: true, started_at: true, active_seconds: true, progress: { select: { record_id: true } } },
+          })
+        : [];
+      // 세션이 붙은 응답을 세션 시작 순으로 — 응답 사이의 경계는 세션 시각끼리만 비교(기록 시각은 서버 시계라 섞지 않음)
+      const timed = records
+        .filter((r) => r.session && r.session.task_id === r.task_id)
+        .sort((x, y) => x.session!.started_at.getTime() - y.session!.started_at.getTime());
+      const prevStart = new Map<string, number>();
+      const out: StudySpeedSample[] = [];
+      for (const r of timed) {
+        const start = r.session!.started_at.getTime();
+        const since = prevStart.get(r.task_id) ?? -Infinity;
+        prevStart.set(r.task_id, start);
+        const done = toNumber(r.remaining_before) - toNumber(r.remaining_after);
+        if (r.review_request_id !== null || done <= 0 || !r.task.plan_meta) continue;
+        // 이 응답의 세션 + 직전 응답의 세션 이후에 시작한, 자기 응답이 없는 같은 Task의 종료 세션
+        const active = sessions
+          .filter((x) => x.task_id === r.task_id)
+          .filter((x) => x.session_id === r.session!.session_id || (!x.progress && x.started_at.getTime() > since && x.started_at.getTime() < start))
+          .reduce((sum, x) => sum + x.active_seconds, 0);
+        if (active <= 0) continue;
+        out.push(
+          StudySpeedSample.parse({
+            task_id: r.task_id,
+            course_id: r.task.course_id,
+            activity: r.task.activity,
+            active_seconds: active,
+            estimated_minutes: r.task.plan_meta.estimated_minutes,
+            done_percent: done,
+            recorded_at: iso(r.created_at),
+          }),
+        );
+      }
+      return out.sort((x, y) => Date.parse(x.recorded_at) - Date.parse(y.recorded_at));
     },
 
     /**

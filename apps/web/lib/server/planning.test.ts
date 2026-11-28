@@ -975,6 +975,107 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     });
   });
 
+  describe("실제 공부 시간으로 예상시간 보정 (F08, #185)", () => {
+    /** 첫 학습을 타이머로 공부(분)한 뒤 수행률 응답 */
+    const studyFirstLearn = async (activeMinutes: number, percent: number, requestId: string) => {
+      const first = initial.blocks.find((b) => b.task.activity === "LEARN")!;
+      const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", new Date(at("09:00").getTime() + activeMinutes * 60_000).toISOString());
+      await repo.submitProgress(OWNER, { request_id: requestId, task_id: first.task_id, session_id: s.session_id, progress_percent: percent });
+      return first.task_id;
+    };
+    /** 재계획 입력에서 그 과목의 남은 학습(LEARN) 과업 예상시간 */
+    const learnEstimates = async (exclude: string) => {
+      const { input } = await loadReplanInput(repo, OWNER, at("10:00"));
+      return input.tasks.filter((t) => t.activity === "LEARN" && t.task_id !== exclude).map((t) => input.estimatedMinutes[t.task_id]);
+    };
+
+    it("기록이 없으면 지금과 같은 결과 — 처음 예상시간 × 잔여율", async () => {
+      const { input, meta } = await loadReplanInput(repo, OWNER, at("10:00"));
+      for (const t of input.tasks) {
+        const m = meta.find((x) => x.task_id === t.task_id)!;
+        expect(input.estimatedMinutes[t.task_id]).toBe(m.estimated_minutes);
+      }
+    });
+
+    it("60분 학습을 43분에 100% 끝내면 같은 과목의 남은 학습 예상시간이 약 0.72배, 복습·기출과 처음 예상시간은 그대로", async () => {
+      const before = await loadReplanInput(repo, OWNER, at("10:00"));
+      const done = await studyFirstLearn(43, 100, "req-speed-43");
+      const learnMeta = before.meta.find((m) => m.task_id === done)!;
+      expect(learnMeta.estimated_minutes).toBe(60);
+
+      const { input, meta } = await loadReplanInput(repo, OWNER, at("10:00"));
+      const others = input.tasks.filter((t) => t.task_id !== done);
+      expect(others.some((t) => t.activity === "LEARN")).toBe(true);
+      for (const t of others) {
+        const m = meta.find((x) => x.task_id === t.task_id)!;
+        const expected = t.activity === "LEARN" ? Math.ceil((m.estimated_minutes * 43) / 60) : m.estimated_minutes;
+        expect(input.estimatedMinutes[t.task_id]).toBe(expected);
+      }
+      // 처음 예상시간(task_plan_meta)은 바뀌지 않음
+      expect(meta).toEqual(before.meta);
+    });
+
+    it("타이머만 켜 두고 0% 응답하거나, 오래 켜 두고 조금만 응답한 이상값은 표본이 아니다", async () => {
+      const zero = await studyFirstLearn(180, 0, "req-speed-zero");
+      expect(await learnEstimates(zero)).toEqual((await learnEstimates(zero)).map(() => 60));
+
+      // 같은 과업을 다시 300분 켜 두고 10% 응답 → 속도 300 / (60 × 10%) = 50배 → 이상값이라 빼고 그대로 60분
+      const s = await repo.startSession(OWNER, { task_id: zero, at: at("12:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("17:00").toISOString());
+      await repo.submitProgress(OWNER, { request_id: "req-speed-long", task_id: zero, session_id: s.session_id, progress_percent: 10 });
+      expect(await learnEstimates(zero)).toEqual((await learnEstimates(zero)).map(() => 60));
+    });
+
+    it("하루 정리로 낸 응답은 배정의 세션이 붙어도 표본이 아니다 (리뷰 #195)", async () => {
+      const first = initial.blocks.find((b) => b.task.activity === "LEARN")!;
+      const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", at("09:20").toISOString());
+      await submitDailyReview(repo, OWNER, { request_id: "review-speed-01", items: [{ block_id: first.block_id, progress_percent: 100 }] }, at("11:30"));
+      expect(await repo.listStudySpeedSamples(OWNER)).toEqual([]);
+      expect(await learnEstimates(first.task_id)).toEqual((await learnEstimates(first.task_id)).map(() => 60));
+    });
+
+    it("한 블록을 세션 여러 개로 공부하고 마지막 세션으로 응답하면 세션 시간을 모두 합친다 (20분 + 23분 = 43분, 리뷰 #195)", async () => {
+      const first = initial.blocks.find((b) => b.task.activity === "LEARN")!;
+      const a = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, a.session_id, "END", at("09:20").toISOString());
+      const b = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("09:25").toISOString() });
+      await repo.applyTimerEvent(OWNER, b.session_id, "END", at("09:48").toISOString());
+      await repo.submitProgress(OWNER, { request_id: "req-speed-multi", task_id: first.task_id, session_id: b.session_id, progress_percent: 100 });
+      expect(await repo.listStudySpeedSamples(OWNER)).toEqual([expect.objectContaining({ task_id: first.task_id, active_seconds: 43 * 60, done_percent: 100 })]);
+      expect(await learnEstimates(first.task_id)).toEqual((await learnEstimates(first.task_id)).map(() => 43));
+    });
+
+    it("앞 응답에 쓴 세션은 다음 응답 시간에 다시 세지 않는다 — 70%에 42분, 이어서 30%에 18분", async () => {
+      const first = initial.blocks.find((b) => b.task.activity === "LEARN")!;
+      const a = await repo.startSession(OWNER, { task_id: first.task_id, at: at("09:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, a.session_id, "END", at("09:42").toISOString());
+      await repo.submitProgress(OWNER, { request_id: "req-speed-70", task_id: first.task_id, session_id: a.session_id, progress_percent: 70 });
+      const b = await repo.startSession(OWNER, { task_id: first.task_id, at: at("10:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, b.session_id, "END", at("10:18").toISOString());
+      await repo.submitProgress(OWNER, { request_id: "req-speed-30", task_id: first.task_id, session_id: b.session_id, progress_percent: 100 });
+      expect((await repo.listStudySpeedSamples(OWNER)).map((x) => [x.active_seconds / 60, x.done_percent])).toEqual([[42, 70], [18, 30]]);
+    });
+
+    it("복습 속도는 복습에만 쓴다 — 복습을 예상의 절반에 끝내면 다른 복습만 0.5배, 학습은 그대로", async () => {
+      const { input: before, meta } = await loadReplanInput(repo, OWNER, at("10:00"));
+      const reviews = before.tasks.filter((t) => t.activity === "REVIEW");
+      expect(reviews.length).toBeGreaterThan(1);
+      const target = reviews[0]!;
+      const est = meta.find((m) => m.task_id === target.task_id)!.estimated_minutes;
+      const s = await repo.startSession(OWNER, { task_id: target.task_id, at: at("09:00").toISOString() });
+      await repo.applyTimerEvent(OWNER, s.session_id, "END", new Date(at("09:00").getTime() + (est / 2) * 60_000).toISOString());
+      await repo.submitProgress(OWNER, { request_id: "req-speed-review", task_id: target.task_id, session_id: s.session_id, progress_percent: 100 });
+
+      const { input } = await loadReplanInput(repo, OWNER, at("10:00"));
+      for (const t of input.tasks.filter((x) => x.task_id !== target.task_id)) {
+        const m = meta.find((x) => x.task_id === t.task_id)!.estimated_minutes;
+        expect(input.estimatedMinutes[t.task_id]).toBe(t.activity === "REVIEW" ? Math.ceil(m * 0.5) : m);
+      }
+    });
+  });
+
   describe("하루 정리 (F07·§4.7, #88)", () => {
     const NOW = at("11:30");
     const pastBlocks = () => initial.blocks.filter((b) => new Date(b.end).getTime() <= NOW.getTime());
