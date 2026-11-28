@@ -1,4 +1,4 @@
-// 돌 그림 — 로고(swan-logo-stones) 무드: 선 없이 돌 색으로만 구분, 종이 결 같은 거친 질감, 연한 오트·회색 톤.
+// 돌 그림 — 로고(swan-logo-stones) 무드: 선 없이 돌 색으로만 구분, 매끈한 단색 조약돌, 연한 오트·회색 톤.
 // 공부 블록 하나 = 돌 하나. 공부한 만큼 위에서부터 한 톤 짙어지고(돌), 과목은 돌의 바탕색으로 구분. 뽀모도로 타이머만 시계 방향.
 // (디자인 시안 2 — 시안 1 선화 버전은 main)
 import { type CSSProperties, type ReactNode, useId } from "react";
@@ -26,30 +26,23 @@ export const GRAIN_S = "swan-grain-s";
 export const GRAIN_L = "swan-grain-l";
 
 /**
- * 로고(swan-logo-stones-transparent.svg)의 질감 필터를 문서에 한 번만 정의 (레이아웃에서 렌더).
- * 가장자리를 살짝 흔들고(feDisplacementMap) 잔 점을 뿌림(fractalNoise → 따뜻한 회색 점)
+ * 돌 질감 필터를 문서에 한 번만 정의 (레이아웃에서 렌더). 돌·산·가용시간 막대가 이 id를 참조함.
+ * 지금은 질감 없는 깔끔한 버전 — 그림을 그대로 통과(SourceGraphic)시킴.
+ * 구현 가정: 결(잔점·가장자리 흔들림)을 다시 켜려면 여기만 feTurbulence + feDisplacementMap 필터로 바꾸면 됨 (이 PR의 첫 커밋 참고)
  */
 export function GrainDefs() {
-  const f = (id: string, wobble: number, speckSeed: number) => (
-    <filter id={id} x="-15%" y="-15%" width="130%" height="130%" colorInterpolationFilters="sRGB">
-      <feTurbulence type="fractalNoise" baseFrequency="0.03" numOctaves={2} seed={3} result="w" />
-      <feDisplacementMap in="SourceGraphic" in2="w" scale={wobble} xChannelSelector="R" yChannelSelector="G" result="r" />
-      <feTurbulence type="fractalNoise" baseFrequency="1.0" numOctaves={2} seed={speckSeed} result="n" />
-      <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 10 -5.9" result="sp" />
-      <feFlood floodColor="#b9ad99" floodOpacity={0.55} result="t" />
-      <feComposite in="t" in2="sp" operator="in" result="ts" />
-      <feComposite in="ts" in2="r" operator="in" result="tsi" />
+  const f = (id: string) => (
+    <filter id={id}>
       <feMerge>
-        <feMergeNode in="r" />
-        <feMergeNode in="tsi" />
+        <feMergeNode in="SourceGraphic" />
       </feMerge>
     </filter>
   );
   return (
     <svg width={0} height={0} style={{ position: "absolute" }} aria-hidden focusable="false">
       <defs>
-        {f(GRAIN_S, 1.4, 11)}
-        {f(GRAIN_L, 4, 17)}
+        {f(GRAIN_S)}
+        {f(GRAIN_L)}
       </defs>
     </svg>
   );
