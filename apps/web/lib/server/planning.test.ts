@@ -33,6 +33,9 @@ import {
   NotInConflictError,
   PROBLEM_LIST_REMOVED_WARNING,
   replan,
+  RUNNING_SESSION_BUSY_MINUTES,
+  STALE_SESSION_MINUTES,
+  activeSessionProtection,
   saveAvailabilityAndReplan,
   saveCalendarBusyAndReplan,
   saveWeeklyAvailabilityAndReplan,
@@ -288,13 +291,74 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     const { input } = await loadReplanInput(repo, OWNER, at("10:10"));
     expect(input.tasks.some((t) => t.task_id === first.task_id)).toBe(false);
     expect(input.inProgressTasks?.map((t) => t.task_id)).toContain(first.task_id);
+    // 계속 공부 중인 지금부터 30분에는 다른 과업을 배치하지 않음 (§11 "실행 중 과업 보호")
+    const studyingEnd = at("10:40").getTime();
+    for (const b of v.blocks.filter((x) => !x.is_past)) {
+      expect(Date.parse(b.start) >= studyingEnd || Date.parse(b.end) <= at("10:10").getTime()).toBe(true);
+    }
+  });
+
+  it("PAUSED 세션의 Task도 보호된다 — 지금 공부 중은 아니므로 지금 시간에는 다른 과업이 배치될 수 있음 (#70)", async () => {
+    const first = initial.blocks[0]!;
+    const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: first.start });
+    await repo.applyTimerEvent(OWNER, s.session_id, "PAUSE", at("09:50").toISOString());
+    const v = await replan(repo, OWNER, at("10:10"));
+    expect(blocksOf(v, first.task_id).filter((b) => !b.is_past)).toEqual([]);
+    expect(v.holds.some((h) => h.task_id === first.task_id)).toBe(false);
+    const { input } = await loadReplanInput(repo, OWNER, at("10:10"));
+    expect(input.inProgressTasks?.map((t) => t.task_id)).toContain(first.task_id);
+    expect(input.busy?.some((b) => Date.parse(b.start) === at("10:10").getTime())).toBe(false);
+  });
+
+  it("세션을 끝내면 보호가 풀려 그 Task가 다시 배치된다 (#70)", async () => {
+    const first = initial.blocks[0]!;
+    const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: first.start });
+    expect(blocksOf(await replan(repo, OWNER, at("10:10")), first.task_id).filter((b) => !b.is_past)).toEqual([]);
+    await repo.applyTimerEvent(OWNER, s.session_id, "END", at("10:20").toISOString());
+    const v = await replan(repo, OWNER, at("10:21"));
+    const future = blocksOf(v, first.task_id).filter((b) => !b.is_past);
+    expect(future.length).toBeGreaterThan(0);
+    for (const b of future) expect(Date.parse(b.start)).toBeGreaterThanOrEqual(at("10:21").getTime());
+  });
+
+  it("마지막 타이머 조작이 3시간보다 오래된 세션은 방치로 보고 보호하지 않는다 — 그 Task는 다시 배치됨 (#70)", async () => {
+    const first = initial.blocks[0]!;
+    const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: first.start });
+    await repo.applyTimerEvent(OWNER, s.session_id, "PAUSE", at("09:30").toISOString());
+    // PAUSE(09:30)로부터 3시간이 되기 직전에는 보호, 지나면 다음 날 배치로 돌아옴
+    expect(blocksOf(await replan(repo, OWNER, at("12:29")), first.task_id).filter((b) => !b.is_past)).toEqual([]);
+    const v = await replan(repo, OWNER, at("12:31"));
+    const placed = blocksOf(v, first.task_id).filter((b) => !b.is_past).length > 0;
+    expect(placed).toBe(true);
+    // 세션은 끝내지 않음 — 실제 학습시간을 추측해 기록하지 않음
+    expect((await repo.getSession(OWNER, s.session_id)).status).toBe("PAUSED");
+  });
+
+  it("일찍 실행해 옮긴(지난) 배정으로 다시 시작한 뒤 재계획해도 그 Task를 다시 배치하지 않는다 (#69·#70)", async () => {
+    const first = initial.blocks[0]!;
+    const s = await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("08:10").toISOString() });
+    await repo.applyTimerEvent(OWNER, s.session_id, "END", at("08:40").toISOString());
+    await submitProgressAndReplan(
+      repo,
+      OWNER,
+      { request_id: "req-early-70", task_id: first.task_id, session_id: s.session_id, progress_percent: 50 },
+      at("08:41"),
+    );
+    // 08:10~08:40으로 옮겨진(이미 지난) 배정으로 다시 시작
+    await repo.startSession(OWNER, { task_id: first.task_id, block_id: first.block_id, at: at("08:45").toISOString() });
+    const v = await replan(repo, OWNER, at("08:50"));
+    expect(blocksOf(v, first.task_id).filter((b) => !b.is_past)).toEqual([]);
+    expect(v.holds.some((h) => h.task_id === first.task_id)).toBe(false);
+    expect(v.blocks.find((b) => b.block_id === first.block_id)).toMatchObject({ start: at("08:10").toISOString(), end: at("08:40").toISOString() });
+    // 공부 중인 08:50~09:20에는 다른 과업이 없음
+    for (const b of v.blocks.filter((x) => !x.is_past)) expect(Date.parse(b.start)).toBeGreaterThanOrEqual(at("09:20").getTime());
   });
 
   it("지난 배정·배정 없이 시작한 세션의 Task도 실행 중이면 보호된다 (#70)", async () => {
     const [a, b] = [...new Set(initial.blocks.map((x) => x.task_id))];
     const pastBlock = initial.blocks.find((x) => x.task_id === a)!;
     // 지난 배정에서 타이머 시작 (13:00, 배정은 이미 끝남)
-    await repo.startSession(OWNER, { task_id: a!, block_id: pastBlock.block_id, at: at("13:00") .toISOString() });
+    await repo.startSession(OWNER, { task_id: a!, block_id: pastBlock.block_id, at: at("13:00").toISOString() });
     // 배정 없이 시작
     await repo.startSession(OWNER, { task_id: b!, at: at("13:00").toISOString() });
     const v = await replan(repo, OWNER, at("13:05"));
@@ -1698,5 +1762,39 @@ describe("메모 수정 요청 스키마 (ResumeNoteUpdate)", () => {
     expect(ResumeNoteUpdate.safeParse({}).success).toBe(false);
     expect(ResumeNoteUpdate.safeParse({ note: 3 }).success).toBe(false);
     expect(ResumeNoteUpdate.safeParse({ note: "메모", progress_percent: 70 }).success).toBe(false);
+  });
+});
+
+describe("실행 중 세션 보호 판정 (#70)", () => {
+  const now = new Date("2026-12-01T12:00:00.000Z");
+  const ago = (min: number) => new Date(now.getTime() - min * 60_000).toISOString();
+
+  it("마지막 이벤트가 방치 기준 안이면 보호하고, 넘으면 보호하지 않음 (RUNNING·PAUSED 공통)", () => {
+    const r = activeSessionProtection(
+      [
+        { task_id: "fresh-run", status: "RUNNING", last_event_at: ago(STALE_SESSION_MINUTES) },
+        { task_id: "fresh-pause", status: "PAUSED", last_event_at: ago(10) },
+        { task_id: "stale-run", status: "RUNNING", last_event_at: ago(STALE_SESSION_MINUTES + 1) },
+        { task_id: "stale-pause", status: "PAUSED", last_event_at: ago(STALE_SESSION_MINUTES + 1) },
+      ],
+      [],
+      now,
+    );
+    expect(r.protectedTaskIds).toEqual(["fresh-run", "fresh-pause"]);
+  });
+
+  it("앞으로의 배정 없이 RUNNING인 세션만 지금부터 공부 중인 시간으로 봄", () => {
+    const r = activeSessionProtection(
+      [
+        { task_id: "overtime", status: "RUNNING", last_event_at: ago(70) },
+        { task_id: "in-block", status: "RUNNING", last_event_at: ago(5) },
+        { task_id: "paused", status: "PAUSED", last_event_at: ago(5) },
+      ],
+      [{ task_id: "in-block" }],
+      now,
+    );
+    expect(r.studying).toEqual([
+      { task_id: "overtime", start: now.toISOString(), end: new Date(now.getTime() + RUNNING_SESSION_BUSY_MINUTES * 60_000).toISOString() },
+    ]);
   });
 });
