@@ -281,7 +281,7 @@ function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: 
   return (
     <section className="period">
       <div className="period-main">
-        <p className="muted small">쌓인 돌은 지나간 날이에요. 빗금이 없는 돌은 아직 비어 있는 계획이고, 공부한 만큼 빗금으로 채워져요.</p>
+        <p className="muted small">쌓인 돌은 지나간 날이에요. 연한 돌은 아직 비어 있는 계획이고, 공부한 만큼 한 톤 짙어져요.</p>
         <div className="columns">
           {days.map((d) => {
             const blocks = byDay.get(d)?.segments ?? [];

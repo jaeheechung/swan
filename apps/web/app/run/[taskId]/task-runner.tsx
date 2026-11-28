@@ -188,7 +188,7 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
               {session?.status === "PAUSED" && <button className="lg" disabled={busy} onClick={() => timerEvent("RESUME")}>▶ 이어서 하기</button>}
               {active && <button className="lg ghost-line" disabled={busy} onClick={() => timerEvent("END")}>■ 끝내기</button>}
             </div>
-            <p className="label center">공부할수록 빗금이 차올라요. 꽉 찬 돌도 완료는 아니에요. 얼마나 했는지 따로 적어요.</p>
+            <p className="label center">공부할수록 돌이 한 톤 짙어져요. 꽉 찬 돌도 완료는 아니에요. 얼마나 했는지 따로 적어요.</p>
           </section>
 
           <section className="run-progress">

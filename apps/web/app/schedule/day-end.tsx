@@ -8,7 +8,7 @@ import { daysBetween, formatDateLong, formatDayKey, kstDateKey } from "@/lib/cli
 import { groupStudyDays } from "@/lib/client/study-days";
 import type { ScheduleView } from "@/lib/server/views";
 import { useCourseColor } from "../course-colors";
-import { Sprout, StoneG } from "../stone";
+import { GRAIN_L, Sprout, StoneG } from "../stone";
 
 type Block = ScheduleView["blocks"][number];
 type State = "done" | "partial" | "zero" | "unrecorded" | "upcoming";
@@ -125,14 +125,17 @@ export default function DayEnd({ view, courses, onBack, onTomorrow }: { view: Sc
       </div>
 
       <svg className="mountain" viewBox="0 0 1200 560" role="img" aria-label="시험까지 이어지는 산길과 날마다 쌓은 돌탑">
-        <path d={ridge} fill="var(--moss)" stroke="var(--ink)" strokeWidth={2.4} strokeLinejoin="round" />
-        <path d="M-10,548 Q300,522 600,538 T1210,528" fill="none" stroke="var(--ink)" strokeWidth={1.4} opacity={0.6} />
-        <path d={trail} fill="none" stroke="var(--ink)" strokeWidth={1.6} strokeDasharray="7 8" strokeLinecap="round" opacity={0.75} />
+        {/* 로고 무드: 선 없이 연한 세이지 산 + 결, 앞쪽 들판은 오트 */}
+        <g filter={`url(#${GRAIN_L})`}>
+          <path d={ridge} fill="#e3e6d2" />
+          <path d="M-10,560 L-10,548 Q300,522 600,538 T1210,528 L1210,560 Z" fill="#ede7db" />
+        </g>
+        <path d={trail} fill="none" stroke="#b9ad99" strokeWidth={2} strokeDasharray="2 10" strokeLinecap="round" />
 
         {exam && (
           <g>
-            <line x1={SUMMIT} y1={ridgeY(SUMMIT) + 4} x2={SUMMIT} y2={ridgeY(SUMMIT) - 44} stroke="var(--ink)" strokeWidth={2} strokeLinecap="round" />
-            <path d={`M${SUMMIT},${ridgeY(SUMMIT) - 44} L${SUMMIT + 26},${ridgeY(SUMMIT) - 36} L${SUMMIT},${ridgeY(SUMMIT) - 28} Z`} fill="#fff" stroke="var(--ink)" strokeWidth={1.8} strokeLinejoin="round" />
+            <line x1={SUMMIT} y1={ridgeY(SUMMIT) + 4} x2={SUMMIT} y2={ridgeY(SUMMIT) - 44} stroke="#7a6656" strokeWidth={2.4} strokeLinecap="round" />
+            <path d={`M${SUMMIT},${ridgeY(SUMMIT) - 44} Q${SUMMIT + 16},${ridgeY(SUMMIT) - 44} ${SUMMIT + 26},${ridgeY(SUMMIT) - 36} Q${SUMMIT + 14},${ridgeY(SUMMIT) - 30} ${SUMMIT},${ridgeY(SUMMIT) - 28} Z`} fill="#eba99c" filter={`url(#${GRAIN_L})`} />
             <text x={SUMMIT + 34} y={ridgeY(SUMMIT) - 40} className="svg-label strong">{formatDayKey(exam.exam_date)} {exam.name} 시험</text>
             <text x={SUMMIT + 34} y={ridgeY(SUMMIT) - 22} className="svg-label">정상까지 {daysBetween(calendarDate, exam.exam_date)}일</text>
           </g>
