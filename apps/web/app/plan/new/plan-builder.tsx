@@ -465,7 +465,7 @@ function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: Sched
       <div className="row spread" style={{ alignItems: "flex-start" }}>
         <div>
           <h1 className="hero-title">돌 {schedule.blocks.length}개를 준비했어요</h1>
-          <p className="lead">아직은 모두 빈 돌이에요. 공부한 만큼 빗금으로 채워져요. AI가 블록을 나누고, 스케줄러가 빈 시간에 놓았어요.</p>
+          <p className="lead">아직은 모두 빈 돌이에요. 공부한 만큼 한 톤 짙어져요. AI가 블록을 나누고, 스케줄러가 빈 시간에 놓았어요.</p>
         </div>
         {schedule.holds.length > 0 && (
           <Link href="/tasks" className="warn-text small"><i className="storm-dot" />보류 후보 {schedule.holds.length}개 · 시간 안에 못 넣었어요</Link>

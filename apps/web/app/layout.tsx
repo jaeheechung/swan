@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { CourseColorProvider } from "./course-colors";
 import SideNav from "./side-nav";
+import { GrainDefs } from "./stone";
 import "./globals.css";
 
 export const metadata = {
@@ -12,6 +13,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="ko">
       <body>
+        <GrainDefs />
         <CourseColorProvider>
           <div className="shell">
             <SideNav />

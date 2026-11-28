@@ -46,7 +46,6 @@ p { margin: 6px 0; }
   max-width: calc(var(--page) + 112px); margin: 0 auto; padding: 36px 56px 0;
   display: flex; align-items: flex-start; justify-content: space-between; gap: 24px;
 }
-/* 머리글 로고 = 돌 백조 + 붓펜 글자 'swan.' (누르면 홈) */
 .logo { flex: none; display: flex; align-items: flex-end; gap: 10px; margin: -12px 26px 0 -14px; border-radius: 8px; text-decoration: none; }
 .logo img { display: block; width: auto; }
 .logo .logo-swan { height: 130px; }
@@ -198,7 +197,7 @@ button.ghost-line { border-style: dashed; }
 .step-tab { display: inline-flex; align-items: center; gap: 8px; border-bottom: none; white-space: pre; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 26px; margin-bottom: 40px; }
 .legend-item { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); }
-.legend-bar { width: 26px; height: 10px; border-radius: 5px; border: 1.4px solid var(--ink); background: repeating-linear-gradient(45deg, var(--chestnut) 0 1.2px, transparent 1.2px 4.5px); }
+.legend-bar { width: 26px; height: 11px; border-radius: 6px; background: #ddd1bd; filter: url(#swan-grain-s); }
 .two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 0 96px; align-items: start; }
 @media (max-width: 1000px) { .two-col { grid-template-columns: minmax(0, 1fr); gap: 48px; } }
 
@@ -376,13 +375,14 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .week-day { text-align: center; font-weight: 700; font-size: 0.92rem; height: 30px; }
 .week-day.weekend { color: var(--muted); }
 .week-track { position: relative; height: 624px; display: grid; grid-template-rows: repeat(48, 1fr); }
-.week-track::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; border-left: 1px solid var(--hair); }
-.week-guide { position: absolute; left: 0; right: 0; border-top: 1px dotted rgba(74, 64, 56, 0.16); }
-.week-guide.major { border-top: 1px solid var(--hair); }
-.week-run { position: absolute; left: calc(50% - 11px); width: 22px; border: 1.6px solid var(--ink); border-radius: 11px; pointer-events: none;
-  background: repeating-linear-gradient(45deg, var(--chestnut) 0 1.2px, #fff 1.2px 4.5px); }
-.week-cell { position: relative; z-index: 1; border: none; border-radius: 4px; padding: 0; background: transparent; min-height: 0; }
-.week-cell:hover:not(:disabled) { background: rgba(74, 64, 56, 0.07); }
+.week-track::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; border-left: 2px dotted #e2dacb; }
+.week-guide { position: absolute; left: 0; right: 0; border-top: 1px dotted rgba(185, 173, 153, 0.35); }
+.week-guide.major { border-top: 1px solid rgba(185, 173, 153, 0.55); }
+/* 로고 무드: 고른 시간 = 선 없는 길쭉한 돌 (로고와 같은 결 필터 #swan-grain-s, stone.tsx GrainDefs) */
+.week-run { position: absolute; left: calc(50% - 12px); width: 24px; border-radius: 12px / 14px; pointer-events: none;
+  background: #ddd1bd; filter: url(#swan-grain-s); }
+.week-cell { position: relative; z-index: 1; border: none; border-radius: 10px; padding: 0; background: transparent; min-height: 0; }
+.week-cell:hover:not(:disabled) { background: rgba(221, 209, 189, 0.35); }
 .course-tabs { display: flex; gap: 22px; margin: 12px 0 18px; }
 .course-tab { border: none; padding: 0; background: none; font-size: 1.5rem; font-weight: 800; color: var(--faint); display: inline-flex; align-items: center; gap: 8px; }
 .course-tab:hover:not(:disabled) { background: none; color: var(--ink-2); }

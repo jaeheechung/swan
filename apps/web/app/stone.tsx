@@ -1,5 +1,6 @@
-// 돌탑 선화 디자인의 돌 그림 (docs/design/stone). 공부 블록 하나 = 돌 하나.
-// 공부한 만큼 위에서부터 빗금이 차 내려오고(돌), 과목은 돌의 바탕색으로 구분합니다. 뽀모도로 타이머만 시계 방향.
+// 돌 그림 — 로고(swan-logo-stones) 무드: 선 없이 돌 색으로만 구분, 매끈한 단색 조약돌, 연한 오트·회색 톤.
+// 공부 블록 하나 = 돌 하나. 공부한 만큼 위에서부터 한 톤 짙어지고(돌), 과목은 돌의 바탕색으로 구분. 뽀모도로 타이머만 시계 방향.
+// (디자인 시안 2 — 시안 1 선화 버전은 main)
 import { type CSSProperties, type ReactNode, useId } from "react";
 
 /**
@@ -10,11 +11,42 @@ const cos = (a: number) => Math.round(Math.cos(a) * 1e6) / 1e6;
 const sin = (a: number) => Math.round(Math.sin(a) * 1e6) / 1e6;
 
 export const INK = "#4a4038";
-const HATCH = "#70604f";
-const MOSS = "#d4dfb6";
-const SPROUT = "#f0f5e1";
-const NEUTRAL = "#ebe5d7";
+/** 공부한 만큼 덮는 짙은 톤 (로고 혹 돌 #7a6656을 옅게) */
+const DONE = "rgba(122, 102, 86, 0.42)";
+const MOSS = "#cfd7b0";
+const SPROUT = "#b9c48f";
+const NEUTRAL = "#ede7db";
 const STORM = "#808da0";
+/** 로고 부리 색 — 지금 하는 블록 표시 */
+const APRICOT = "#eba99c";
+const PAPER = "#e6dccb";
+
+/** 로고와 같은 질감 필터 id. 좌표계 크기별로 두 가지 (작은 돌 / 큰 그림) */
+export const GRAIN_S = "swan-grain-s";
+export const GRAIN_L = "swan-grain-l";
+
+/**
+ * 돌 질감 필터를 문서에 한 번만 정의 (레이아웃에서 렌더). 돌·산·가용시간 막대가 이 id를 참조함.
+ * 지금은 질감 없는 깔끔한 버전 — 그림을 그대로 통과(SourceGraphic)시킴.
+ * 구현 가정: 결(잔점·가장자리 흔들림)을 다시 켜려면 여기만 feTurbulence + feDisplacementMap 필터로 바꾸면 됨 (이 PR의 첫 커밋 참고)
+ */
+export function GrainDefs() {
+  const f = (id: string) => (
+    <filter id={id}>
+      <feMerge>
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  );
+  return (
+    <svg width={0} height={0} style={{ position: "absolute" }} aria-hidden focusable="false">
+      <defs>
+        {f(GRAIN_S)}
+        {f(GRAIN_L)}
+      </defs>
+    </svg>
+  );
+}
 
 /** 문자열 → 32비트 시드 (같은 블록은 늘 같은 돌 모양) */
 export function hashSeed(str: string): number {
@@ -100,13 +132,6 @@ function wedgePath(cx: number, cy: number, R: number, ratio: number): string {
 
 const safeId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "");
 
-function Hatch({ id, gap, width }: { id: string; gap: number; width: number }) {
-  return (
-    <pattern id={id} width={gap} height={gap} patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-      <line x1={0} y1={0} x2={0} y2={gap} stroke={HATCH} strokeWidth={width} />
-    </pattern>
-  );
-}
 
 export interface StoneProps {
   /** 돌을 식별하는 값 (모양 시드) */
@@ -197,71 +222,50 @@ function StoneArt({ seed, fill, minutes, lie, stretch, color, focus, memo, hold,
   // 20분(동그라미)은 예전 조약돌 그대로, 길쭉한 돌만 자연스러운 긴 조약돌로
   const d = rx === 20 && ry === 18.4 ? pebblePath(cx, cy, rx, ry, s) : stonePath(cx, cy, rx, ry, s);
   const f = Math.max(0, Math.min(1, fill));
-  const sw = focus ? 3 : 2.2;
   return (
     <>
       <defs>
-        <Hatch id={`${uid}h`} gap={4.6} width={1.5} />
         <clipPath id={`${uid}c`}>
           <path d={d} />
         </clipPath>
       </defs>
-      <path d={d} fill={color ?? NEUTRAL} />
-      {f > 0 && !hold && (
-        <g clipPath={`url(#${uid}c)`}>
-          {/* 공부한 만큼 돌의 긴 방향(시간 방향)을 따라 빗금이 참: 세운 돌은 위에서부터, 눕힌 돌은 왼쪽부터 */}
-          {f >= 1 ? (
-            <path d={d} fill={`url(#${uid}h)`} />
-          ) : lie ? (
-            <rect x={cx - rx * 1.08} y={cy - r * 1.4} width={rx * 2.16 * f} height={r * 2.8} fill={`url(#${uid}h)`} />
-          ) : (
-            <rect x={cx - r * 1.4} y={cy - ry * 1.08} width={r * 2.8} height={ry * 2.16 * f} fill={`url(#${uid}h)`} />
-          )}
-          {f < 1 &&
-            (lie ? (
-              <path
-                d={`M${cx - rx * 1.08 + rx * 2.16 * f},${cy - ry * 1.3} Q${cx - rx * 1.08 + rx * 2.16 * f - 2.2},${cy - ry * 0.45} ${cx - rx * 1.08 + rx * 2.16 * f},${cy} T${cx - rx * 1.08 + rx * 2.16 * f},${cy + ry * 1.3}`}
-                fill="none"
-                stroke={INK}
-                strokeWidth={1.6}
-                strokeLinecap="round"
-              />
+      {/* 선 없이 돌 색 + 결. 보류는 옅게(빠져 있지만 지우지 않음) */}
+      <g filter={`url(#${GRAIN_S})`} opacity={hold ? 0.5 : 1}>
+        <path d={d} fill={color ?? NEUTRAL} />
+        {f > 0 && !hold && (
+          <g clipPath={`url(#${uid}c)`}>
+            {/* 공부한 만큼 돌의 긴 방향(시간 방향)을 따라 한 톤 짙어짐: 세운 돌은 위에서부터, 눕힌 돌은 왼쪽부터 */}
+            {f >= 1 ? (
+              <path d={d} fill={DONE} />
+            ) : lie ? (
+              <rect x={cx - rx * 1.08} y={cy - r * 1.4} width={rx * 2.16 * f} height={r * 2.8} fill={DONE} />
             ) : (
-              <path
-                d={`M${cx - rx * 1.3},${cy - ry * 1.08 + ry * 2.16 * f} Q${cx - rx * 0.45},${cy - ry * 1.08 + ry * 2.16 * f - 2.2} ${cx},${cy - ry * 1.08 + ry * 2.16 * f} T${cx + rx * 1.3},${cy - ry * 1.08 + ry * 2.16 * f}`}
-                fill="none"
-                stroke={INK}
-                strokeWidth={1.6}
-                strokeLinecap="round"
-              />
-            ))}
-        </g>
-      )}
-      <path d={d} fill="none" stroke={INK} strokeWidth={sw} strokeLinejoin="round" strokeDasharray={hold ? "4 4" : undefined} />
+              <rect x={cx - r * 1.4} y={cy - ry * 1.08} width={r * 2.8} height={ry * 2.16 * f} fill={DONE} />
+            )}
+          </g>
+        )}
+      </g>
       {hold && <Moss cx={cx} cy={cy} rx={rx} ry={ry} />}
-      {focus &&
-        [-60, -20, 20, 200, 240].map((a) => {
-          const t = (a * Math.PI) / 180;
-          return <line key={a} x1={cx + cos(t) * rx * 1.22} y1={cy + sin(t) * ry * 1.28} x2={cx + cos(t) * (rx * 1.22 + 8)} y2={cy + sin(t) * (ry * 1.28 + 8)} stroke={INK} strokeWidth={2} strokeLinecap="round" />;
-        })}
+      {/* 지금 하는 블록: 로고 부리 같은 살구색 작은 조약돌을 곁에 */}
+      {focus && <path d={pebblePath(cx + rx * 0.95, cy - ry * 0.95, 6.5, 5, s + 7)} fill={APRICOT} filter={`url(#${GRAIN_S})`} />}
       {memo && <Slip cx={cx} cy={cy} rx={rx} ry={ry} />}
-      {unrecorded && <circle cx={cx + rx * 0.8} cy={cy - ry * 0.8} r={4.2} fill={STORM} stroke="#fff" strokeWidth={1.4} />}
+      {unrecorded && <circle cx={cx + rx * 0.8} cy={cy - ry * 0.8} r={4.2} fill={STORM} />}
     </>
   );
 }
 
-/** 꾸준히 쌓은 날 옆에 돋는 새싹 (x, y = 뿌리) */
+/** 꾸준히 쌓은 날 옆에 돋는 새싹 (x, y = 뿌리) — 선 없이 잎 두 장 */
 export function Sprout({ x, y, k = 1 }: { x: number; y: number; k?: number }) {
   return (
-    <g stroke={INK} strokeLinecap="round" strokeLinejoin="round">
-      <path d={`M${x},${y} Q${x + 1},${y - 8 * k} ${x},${y - 13 * k}`} fill="none" strokeWidth={1.4} />
-      <path d={`M${x},${y - 10 * k} C${x - 4 * k},${y - 16 * k} ${x - 11 * k},${y - 15 * k} ${x - 11 * k},${y - 11 * k} C${x - 8 * k},${y - 8 * k} ${x - 3 * k},${y - 8 * k} ${x},${y - 10 * k} Z`} fill={SPROUT} strokeWidth={1.2} />
-      <path d={`M${x},${y - 12 * k} C${x + 4 * k},${y - 18 * k} ${x + 11 * k},${y - 17 * k} ${x + 11 * k},${y - 13 * k} C${x + 8 * k},${y - 10 * k} ${x + 3 * k},${y - 10 * k} ${x},${y - 12 * k} Z`} fill={SPROUT} strokeWidth={1.2} />
+    <g filter={`url(#${GRAIN_S})`}>
+      <path d={`M${x},${y} Q${x + 1},${y - 8 * k} ${x},${y - 13 * k}`} fill="none" stroke={SPROUT} strokeWidth={1.6} strokeLinecap="round" />
+      <path d={`M${x},${y - 10 * k} C${x - 4 * k},${y - 16 * k} ${x - 11 * k},${y - 15 * k} ${x - 11 * k},${y - 11 * k} C${x - 8 * k},${y - 8 * k} ${x - 3 * k},${y - 8 * k} ${x},${y - 10 * k} Z`} fill={SPROUT} />
+      <path d={`M${x},${y - 12 * k} C${x + 4 * k},${y - 18 * k} ${x + 11 * k},${y - 17 * k} ${x + 11 * k},${y - 13 * k} C${x + 8 * k},${y - 10 * k} ${x + 3 * k},${y - 10 * k} ${x},${y - 12 * k} Z`} fill={MOSS} />
     </g>
   );
 }
 
-/** 보류한 돌 위의 이끼와 새싹 */
+/** 보류한 돌 위의 이끼와 새싹 (선 없음) */
 function Moss({ cx, cy, rx, ry }: { cx: number; cy: number; rx: number; ry: number }) {
   const n = 7;
   let d = "";
@@ -278,36 +282,30 @@ function Moss({ cx, cy, rx, ry }: { cx: number; cy: number; rx: number; ry: numb
   const x = cx - 2;
   const y = cy - ry * 1.13;
   return (
-    <g stroke={INK} strokeLinecap="round" strokeLinejoin="round">
-      <path d={d} fill={MOSS} strokeWidth={1.4} />
-      <path d={`M${x},${y} Q${x + 1},${y - 6} ${x},${y - 10}`} fill="none" strokeWidth={1.3} />
-      <path d={`M${x},${y - 8} c-3,-5 -9,-4 -9,-1 c2,3 6,3 9,1 Z`} fill={SPROUT} strokeWidth={1.1} />
-      <path d={`M${x},${y - 9} c3,-5 9,-4 9,-1 c-2,3 -6,3 -9,1 Z`} fill={SPROUT} strokeWidth={1.1} />
+    <g filter={`url(#${GRAIN_S})`}>
+      <path d={d} fill={MOSS} />
+      <path d={`M${x},${y} Q${x + 1},${y - 6} ${x},${y - 10}`} fill="none" stroke={SPROUT} strokeWidth={1.5} strokeLinecap="round" />
+      <path d={`M${x},${y - 8} c-3,-5 -9,-4 -9,-1 c2,3 6,3 9,1 Z`} fill={SPROUT} />
+      <path d={`M${x},${y - 9} c3,-5 9,-4 9,-1 c-2,3 -6,3 -9,1 Z`} fill={MOSS} />
     </g>
   );
 }
 
-/** 이어할 메모 = 돌에 매단 쪽지 */
+/** 이어할 메모 = 돌에 기대 놓은 작은 종이 (선 없이 종이 색 + 결, 글줄 두 개) */
 function Slip({ cx, cy, rx, ry }: { cx: number; cy: number; rx: number; ry: number }) {
-  const ax = cx - rx * 0.5;
-  const ay = cy - ry * 0.87;
-  const px = ax - 12;
-  const py = ay - 8;
+  const px = cx - rx * 0.5 - 12;
+  const py = cy - ry * 0.87 - 8;
   return (
-    <g stroke={INK} strokeLinecap="round">
-      <path d={`M${ax},${ay} Q${ax - 6},${ay - 8} ${px},${py}`} fill="none" strokeWidth={1.2} />
-      <g transform={`rotate(-14 ${px} ${py})`}>
-        <rect x={px - 11} y={py - 2} width={11} height={14} rx={1.2} fill="#fff" strokeWidth={1.3} />
-        <line x1={px - 8.5} y1={py + 3} x2={px - 3} y2={py + 3} strokeWidth={0.9} />
-        <line x1={px - 8.5} y1={py + 6.5} x2={px - 3} y2={py + 6.5} strokeWidth={0.9} />
-      </g>
-      <circle cx={ax} cy={ay} r={1.5} fill={INK} stroke="none" />
+    <g transform={`rotate(-14 ${px} ${py})`} filter={`url(#${GRAIN_S})`}>
+      <rect x={px - 11} y={py - 2} width={11} height={14} rx={1.6} fill={PAPER} />
+      <rect x={px - 8.5} y={py + 2.4} width={5.5} height={1.3} rx={0.6} fill="#b9ad99" />
+      <rect x={px - 8.5} y={py + 5.9} width={5.5} height={1.3} rx={0.6} fill="#b9ad99" />
     </g>
   );
 }
 
 /**
- * 뽀모도로 돌 타이머. 실제 학습 60분 동안 빗금이 시계 방향으로 차고,
+ * 뽀모도로 돌 타이머. 실제 학습 60분 동안 시계 방향으로 한 톤 짙어지고,
  * 60분을 넘긴 추가시간은 바깥 고리에 반대 방향으로 쌓임 (§4.4). 가운데 글자는 children.
  */
 export function PomoStone({ seed, ratio, extraRatio, paused, color, children }: { seed: string; ratio: number; extraRatio: number; paused?: boolean; color?: string; children: ReactNode }) {
@@ -324,30 +322,22 @@ export function PomoStone({ seed, ratio, extraRatio, paused, color, children }: 
     <div className="pomo">
       <svg viewBox="0 0 280 280" aria-hidden>
         <defs>
-          <Hatch id={`${uid}h`} gap={7} width={1.8} />
           <clipPath id={`${uid}c`}>
             <path d={d} />
           </clipPath>
         </defs>
-        <path d={d} fill={color ?? NEUTRAL} />
-        {f > 0 && (
-          <g clipPath={`url(#${uid}c)`} opacity={paused ? 0.55 : 1}>
-            {f >= 1 ? <path d={d} fill={`url(#${uid}h)`} /> : <path d={wedgePath(c, c, R * 1.6, f)} fill={`url(#${uid}h)`} />}
-            {f < 1 && (
-              <>
-                <line x1={c} y1={c} x2={c} y2={c - R * 1.2} stroke={INK} strokeWidth={2} />
-                <line x1={c} y1={c} x2={c + R * 1.2 * cos(-Math.PI / 2 + f * 2 * Math.PI)} y2={c + R * 1.2 * sin(-Math.PI / 2 + f * 2 * Math.PI)} stroke={INK} strokeWidth={2.4} />
-              </>
-            )}
-          </g>
-        )}
-        <path d={inner} fill="#fff" stroke={INK} strokeWidth={1.4} />
-        <path d={d} fill="none" stroke={INK} strokeWidth={2.6} strokeLinejoin="round" />
+        {/* 선 없이 큰 돌 하나: 공부한 만큼 시계 방향으로 한 톤 짙어지고, 가운데는 흰 조약돌 */}
+        <g filter={`url(#${GRAIN_L})`}>
+          <path d={d} fill={color ?? NEUTRAL} />
+          {f > 0 && (
+            <g clipPath={`url(#${uid}c)`} opacity={paused ? 0.55 : 1}>
+              {f >= 1 ? <path d={d} fill={DONE} /> : <path d={wedgePath(c, c, R * 1.6, f)} fill={DONE} />}
+            </g>
+          )}
+          <path d={inner} fill="#fbf9f4" />
+        </g>
         {extraRatio > 0 && (
-          <>
-            <circle cx={c} cy={c} r={rr} fill="none" stroke={INK} strokeWidth={1.3} strokeDasharray="2 6" strokeLinecap="round" opacity={0.6} />
-            <path d={`M${c},${c - rr} A${rr},${rr} 0 ${extraRatio > 0.5 ? 1 : 0} 0 ${c + rr * cos(a1)},${c + rr * sin(a1)}`} fill="none" stroke={STORM} strokeWidth={5} strokeLinecap="round" />
-          </>
+          <path d={`M${c},${c - rr} A${rr},${rr} 0 ${extraRatio > 0.5 ? 1 : 0} 0 ${c + rr * cos(a1)},${c + rr * sin(a1)}`} fill="none" stroke={STORM} strokeWidth={6} strokeLinecap="round" opacity={0.7} filter={`url(#${GRAIN_L})`} />
         )}
       </svg>
       <div className="pomo-center">{children}</div>

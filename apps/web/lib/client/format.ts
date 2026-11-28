@@ -13,7 +13,8 @@ export const PRIORITY_LABEL = { HIGH: "높음", NORMAL: "보통", LOW: "낮음" 
 export const HOLD_REASON_LABEL = { NO_CAPACITY: "시간 부족", PREREQUISITE: "선행 학습 필요" } as const;
 
 // 돌탑 선화 디자인의 과목 돌 색 (docs/design/stone). 짙은 갈색 선 위에서 보이는 파스텔만 씀
-export const COURSE_COLORS = ["#f5dde1", "#d3dfeb", "#dcdbae", "#cfc8da", "#c9e0dc", "#efd9c4"];
+// 디자인 시안 2(로고 무드): 살구·회청·오트·세이지·회보라·모래 — 채도를 낮춘 돌 색
+export const COURSE_COLORS = ["#f0d2c8", "#d5dbe0", "#e6dcc8", "#d9ddc5", "#ddd5dc", "#ecd9c2"];
 
 /**
  * 과목 구분용 색 (화면 표시 전용, 과목 ID로 고정)
