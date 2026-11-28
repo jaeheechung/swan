@@ -287,6 +287,45 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     it("다른 사용자의 블록에는 적용할 수 없다", async () => {
       await expect(repo.submitProgress(OTHER, { request_id: "req-000001", task_id: "t-recall", progress_percent: 10 })).rejects.toThrow(NotFoundError);
     });
+
+    describe("수행 기록 정정 (§11 기존 응답 정정)", () => {
+      it("40%→30%→20% 중 첫 기록을 50%로 고치면 기록 순서대로 다시 적용: 100→50→35→28", async () => {
+        const first = await submit("req-000001", 40, "처음 메모");
+        await submit("req-000002", 30);
+        await submit("req-000003", 20, "마지막 메모");
+        const r = await repo.editProgressRecord(OWNER, "t-recall", first.record.record_id, { progress_percent: 50, note: "고친 메모" });
+        expect(r.task.remaining_percent).toBe(applyProgress(applyProgress(applyProgress(100, 50), 30), 20));
+        expect(r.task.remaining_percent).toBe(28);
+        // 마지막이 아닌 기록의 메모를 고쳐도 이어할 메모는 마지막 메모 그대로
+        expect(r.task.resume_note).toBe("마지막 메모");
+        expect(r.record).toMatchObject({ progress_percent: 50, note: "고친 메모", remaining_before: 100, remaining_after: 50 });
+        expect(r.record.edited_at).not.toBeNull();
+        const records = await repo.listProgressRecords(OWNER, "t-recall");
+        expect(records.map((x) => [x.progress_percent, x.remaining_before, x.remaining_after])).toEqual([[50, 100, 50], [30, 50, 35], [20, 35, 28]]);
+        // 고친 기록만 수정 표시
+        expect(records.map((x) => x.edited_at !== null)).toEqual([true, false, false]);
+      });
+
+      it("마지막 기록의 메모를 고치면 이어할 메모도 바뀌고, 100%로 고치면 완료(잔여 0)", async () => {
+        await submit("req-000001", 40);
+        const last = await submit("req-000002", 30, "옛 메모");
+        const r = await repo.editProgressRecord(OWNER, "t-recall", last.record.record_id, { progress_percent: 100, note: "새 메모" });
+        expect(r.task).toMatchObject({ remaining_percent: 0, resume_note: "새 메모" });
+      });
+
+      it("완료(100%)였던 기록을 낮추면 잔여가 다시 생긴다 — 수행률 0%로 고쳐도 완료 아님", async () => {
+        const only = await submit("req-000001", 100);
+        expect(only.task.remaining_percent).toBe(0);
+        const r = await repo.editProgressRecord(OWNER, "t-recall", only.record.record_id, { progress_percent: 0, note: null });
+        expect(r.task.remaining_percent).toBe(100);
+      });
+
+      it("다른 블록·다른 사용자의 기록은 고칠 수 없다", async () => {
+        const rec = await submit("req-000001", 40);
+        await expect(repo.editProgressRecord(OTHER, "t-recall", rec.record.record_id, { progress_percent: 10, note: null })).rejects.toThrow(NotFoundError);
+        await expect(repo.editProgressRecord(OWNER, "t-recall", "prg_nope", { progress_percent: 10, note: null })).rejects.toThrow(NotFoundError);
+      });
+    });
   });
 
   describe("실행 세션·타이머 (F06)", () => {

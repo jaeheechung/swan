@@ -299,7 +299,11 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .remain .arrow { color: var(--faint); }
 .remain .after { font-size: 1.7rem; font-weight: 500; }
 .run-log { margin-top: 18px; }
-.log-grid { display: grid; grid-template-columns: 150px 90px 160px minmax(0, 1fr); gap: 10px 16px; font-size: 0.9rem; }
+.log-grid { display: grid; grid-template-columns: 170px 90px 160px minmax(0, 1fr) auto; gap: 10px 16px; font-size: 0.9rem; align-items: center; }
+.log-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.log-percent { display: inline-flex; align-items: baseline; gap: 2px; }
+.log-percent input { width: 5em; padding: 4px 6px; border: 1.5px solid var(--hair); border-radius: 8px; font: inherit; text-align: right; }
+.log-row.editing .underline-input { margin: 0; }
 .log-row { display: contents; }
 .log-empty { grid-column: 1 / -1; }
 @media (max-width: 1100px) {

@@ -170,5 +170,6 @@ export const toProgressRecord = (row: P.ProgressRecord): ProgressRecord =>
     remaining_after: toNumber(row.remaining_after),
     note: row.note,
     created_at: iso(row.created_at),
+    edited_at: row.edited_at ? iso(row.edited_at) : null,
   });
 

@@ -49,6 +49,9 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
   const [result, setResult] = useState<ProgressResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 수행 기록 정정(§11, 구현 가정): 고치는 중인 기록 하나와 입력값
+  const [editing, setEditing] = useState<{ id: string; percentText: string; note: string } | null>(null);
+  const [edited, setEdited] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const d = await api<TaskDetail>(`/api/tasks/${taskId}`);
@@ -124,6 +127,24 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
       setSession(null);
       setPercentText("");
       setNote("");
+      await load();
+      await loadDay().catch(() => undefined);
+    });
+
+  const saveEdit = () =>
+    run(async () => {
+      const e = editing!;
+      const percent = Number(e.percentText);
+      if (!e.percentText.trim() || !Number.isInteger(percent) || percent < 0 || percent > 100) {
+        throw new Error("수행률은 0~100 사이 정수로 입력하세요");
+      }
+      const r = await api<{ task: { remaining_percent: number } }>(`/api/tasks/${taskId}/progress/${e.id}`, {
+        method: "PATCH",
+        body: { progress_percent: percent, note: e.note.trim() || null },
+      });
+      setEditing(null);
+      setResult(null);
+      setEdited(`기록을 고쳤어요. 뒤 기록까지 다시 계산해서 지금 잔여는 ${formatPercent(r.task.remaining_percent)}예요 · 계획도 다시 맞췄어요`);
       await load();
       await loadDay().catch(() => undefined);
     });
@@ -257,16 +278,75 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
             <span className="label">수행률</span>
             <span className="label">잔여</span>
             <span className="label">메모</span>
-            {detail.progress_records.map((r) => (
-              <div key={r.record_id} className="log-row">
-                <span className="num">{formatDayKey(kstDateKey(r.created_at))} {formatTime(r.created_at)}</span>
-                <span className="num">{r.progress_percent}%</span>
-                <span className="num">{formatPercent(r.remaining_before)} → {formatPercent(r.remaining_after)}</span>
-                <span className="muted">{r.note ?? ""}</span>
-              </div>
-            ))}
+            <span />
+            {detail.progress_records.map((r) => {
+              const when = (
+                <span className="num">
+                  {formatDayKey(kstDateKey(r.created_at))} {formatTime(r.created_at)}
+                  {r.edited_at && <span className="label"> · 수정됨</span>}
+                </span>
+              );
+              if (editing?.id === r.record_id) {
+                const p = Number(editing.percentText);
+                const ok = editing.percentText.trim() !== "" && Number.isInteger(p) && p >= 0 && p <= 100;
+                return (
+                  <div key={r.record_id} className="log-row editing">
+                    {when}
+                    <span className="num log-percent">
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={editing.percentText}
+                        onChange={(e) => setEditing({ ...editing, percentText: e.target.value })}
+                        aria-label="고칠 수행률"
+                        autoFocus
+                      />
+                      %
+                    </span>
+                    {/* 이 기록의 갱신 전 잔여는 그대로. 뒤 기록들은 저장할 때 다시 계산 */}
+                    <span className="num">{formatPercent(r.remaining_before)} → {ok ? formatPercent(applyProgress(r.remaining_before, p)) : "—"}</span>
+                    <input
+                      className="underline-input"
+                      value={editing.note}
+                      maxLength={2000}
+                      onChange={(e) => setEditing({ ...editing, note: e.target.value })}
+                      placeholder="메모 (선택)"
+                      aria-label="고칠 메모"
+                    />
+                    <span className="log-actions">
+                      <button className="primary sm" disabled={busy || !ok} onClick={saveEdit}>저장</button>
+                      <button className="ghost sm" disabled={busy} onClick={() => setEditing(null)}>취소</button>
+                    </span>
+                  </div>
+                );
+              }
+              return (
+                <div key={r.record_id} className="log-row">
+                  {when}
+                  <span className="num">{r.progress_percent}%</span>
+                  <span className="num">{formatPercent(r.remaining_before)} → {formatPercent(r.remaining_after)}</span>
+                  <span className="muted">{r.note ?? ""}</span>
+                  <span className="log-actions">
+                    <button
+                      className="sm"
+                      disabled={busy || editing !== null}
+                      onClick={() => {
+                        setEdited(null);
+                        setEditing({ id: r.record_id, percentText: String(r.progress_percent), note: r.note ?? "" });
+                      }}
+                    >
+                      수정
+                    </button>
+                  </span>
+                </div>
+              );
+            })}
             {detail.progress_records.length === 0 && <span className="muted small log-empty">아직 기록이 없어요</span>}
           </div>
+          {edited && <p className="notice ok small" style={{ marginTop: 14 }}>{edited}</p>}
+          {editing && <p className="label" style={{ marginTop: 10 }}>수행률을 고치면 이 기록 뒤의 기록들도 순서대로 다시 계산해요. 다른 기록의 수행률·메모는 그대로예요.</p>}
           <p className="label" style={{ marginTop: 16 }}>
             누적 학습 {formatDurationWords(detail.total_active_seconds)}
             {meta && ` · 남은 예상 ${remainingEstimate(meta.estimated_minutes, task.remaining_percent)}분`}
