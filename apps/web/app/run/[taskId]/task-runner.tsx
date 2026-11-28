@@ -10,6 +10,7 @@ import { computeActiveSeconds } from "@swan/db/timer";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { nextBlockAfter } from "@/lib/client/next-block";
 import { api, errorText } from "@/lib/client/api";
 import {
@@ -59,8 +60,6 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
   const [busy, setBusy] = useState(false);
   const [advance, setAdvance] = useState<Advance | null>(null);
   const router = useRouter();
-  // 안내가 처음 나타날 때 한 번만 화면 안으로 스크롤 (좁은 화면에서 아래에 가려지지 않게). 고정 콜백이라 카운트다운마다 다시 스크롤하지 않음
-  const showAdvance = useCallback((el: HTMLDivElement | null) => el?.scrollIntoView({ block: "nearest", behavior: "smooth" }), []);
 
   const load = useCallback(async () => {
     const d = await api<TaskDetail>(`/api/tasks/${taskId}`);
@@ -92,6 +91,14 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
     const t = setTimeout(() => setAdvance((a) => (a ? { ...a, left: a.left - 1 } : a)), 1000);
     return () => clearTimeout(t);
   }, [advance, router]);
+
+  // 팝업이 떠 있는 동안 Esc = 여기 머물기
+  useEffect(() => {
+    if (!advance) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setAdvance(null);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [advance]);
 
   useEffect(() => {
     if (session?.status !== "RUNNING") return;
@@ -280,23 +287,6 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
               </p>
             )}
             {result?.duplicate && <p className="label">이미 적용된 기록이라 다시 적용하지 않았어요.</p>}
-            {advance && (
-              <div className="advance" role="status" ref={showAdvance}>
-                <span className="label">{advance.left}초 뒤 {advance.block ? "다음 공부로" : "하루 마무리로"} 넘어가요</span>
-                {advance.block ? (
-                  <strong>
-                    {formatStudyRange(advance.block.start, advance.block.end, studyDayKey(advance.block.start))} ·{" "}
-                    {advance.block.task.instruction_text ?? advance.block.task.scope_labels.join(", ")}
-                  </strong>
-                ) : (
-                  <strong>오늘 남은 블록이 없어요</strong>
-                )}
-                <div className="row" style={{ gap: 10, marginTop: 10 }}>
-                  <button className="primary sm" onClick={() => router.push(advance.href)}>지금 가기</button>
-                  <button className="ghost sm" onClick={() => setAdvance(null)}>여기 머물기</button>
-                </div>
-              </div>
-            )}
           </section>
         </div>
 
@@ -324,6 +314,52 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
           </p>
         </section>
       </div>
+
+      {advance &&
+        // 기록 후 화면 가운데 팝업: 다음 배정(또는 하루 마무리)으로 넘어가기 전 안내. 페이지 레이아웃과 겹치지 않게 body에 띄움
+        createPortal(
+          <div className="advance-backdrop" onClick={(e) => e.target === e.currentTarget && setAdvance(null)}>
+            <div className="advance" role="dialog" aria-modal="true" aria-labelledby="advance-title">
+              {lastRecord && (
+                <span className="label">
+                  기록했어요 · 잔여 {formatPercent(lastRecord.remaining_before)} → {formatPercent(lastRecord.remaining_after)}
+                  {lastRecord.remaining_after === 0 && " (완료)"}
+                </span>
+              )}
+              {advance.block ? (
+                <>
+                  <div className="advance-stone">
+                    <Stone
+                      seed={advance.block.block_id}
+                      size={40}
+                      minutes={(Date.parse(advance.block.end) - Date.parse(advance.block.start)) / 60_000}
+                      fill={(100 - advance.block.task.remaining_percent) / 100}
+                      color={courseColor(advance.block.task.course_id)}
+                    />
+                  </div>
+                  <span className="label">다음 공부</span>
+                  <h2 id="advance-title" className="advance-title">{advance.block.task.instruction_text ?? advance.block.task.scope_labels.join(", ")}</h2>
+                  <span className="label num">
+                    {formatStudyRange(advance.block.start, advance.block.end, studyDayKey(advance.block.start))} · {advance.block.task.course_name} ·{" "}
+                    {ACTIVITY_LABEL[advance.block.task.activity]} {advance.block.task.round_no}차
+                  </span>
+                </>
+              ) : (
+                <>
+                  <h2 id="advance-title" className="advance-title">오늘 공부를 다 놓았어요</h2>
+                  <span className="label">오늘 남은 블록이 없어요. 하루 마무리로 가요.</span>
+                </>
+              )}
+              <div className="advance-bar" style={{ animationDuration: `${ADVANCE_SECONDS}s` }} aria-hidden />
+              <span className="label num">{advance.left}초 뒤 넘어가요</span>
+              <div className="row" style={{ gap: 10, marginTop: 14, justifyContent: "center" }}>
+                <button className="primary" autoFocus onClick={() => router.push(advance.href)}>지금 가기</button>
+                <button className="ghost" onClick={() => setAdvance(null)}>여기 머물기</button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

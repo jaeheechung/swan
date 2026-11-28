@@ -291,7 +291,16 @@ button.pill.on:hover:not(:disabled) { background: var(--ink); }
 .big-percent input:focus { outline: none; }
 .big-percent input::placeholder { color: var(--faint); }
 .big-percent span { font-size: 1.8rem; font-weight: 700; color: var(--ink-2); }
-.advance { margin-top: 14px; padding: 14px 16px; border: 1.8px solid var(--ink); border-radius: 14px; display: flex; flex-direction: column; gap: 4px; }
+/* 기록 후 다음 공부로 넘어가기 팝업 (화면 가운데) */
+.advance-backdrop { position: fixed; inset: 0; z-index: 50; background: rgba(74, 64, 56, 0.28); display: grid; place-items: center; padding: 16px; animation: advance-fade 0.18s ease-out; }
+.advance { width: min(420px, 100%); background: var(--bg); border: 2px solid var(--ink); border-radius: 22px; padding: 28px 28px 22px; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; box-shadow: 0 18px 50px rgba(74, 64, 56, 0.18); animation: advance-pop 0.22s ease-out; }
+.advance-stone { margin: 10px 0 6px; }
+.advance-title { font-size: 1.45rem; font-weight: 800; margin: 2px 0; }
+.advance-bar { width: 100%; height: 3px; margin: 16px 0 4px; border-radius: 2px; background: var(--ink); transform-origin: left; animation-name: advance-drain; animation-timing-function: linear; animation-fill-mode: forwards; }
+@keyframes advance-fade { from { opacity: 0; } }
+@keyframes advance-pop { from { opacity: 0; transform: translateY(8px) scale(0.98); } }
+@keyframes advance-drain { to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) { .advance-backdrop, .advance, .advance-bar { animation: none; } }
 .big-note { font-size: 1.15rem; font-weight: 700; margin: 18px 0; }
 input.range { width: 100%; margin: 8px 0 4px; }
 .ticks { display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }
