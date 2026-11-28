@@ -1,1 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#2557d6"/><text x="16" y="22" font-size="16" text-anchor="middle" fill="#fff" font-family="system-ui,sans-serif">S</text></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<!-- 브라우저 탭 아이콘: 진한 잉크색 둥근 사각 위 돌 백조 (작은 크기에서도 보이게 배경을 어둡게) -->
+<rect width="64" height="64" rx="14" fill="#4a4038"/><g transform="translate(6.41 13.40) scale(0.112) translate(-76 -146)"><ellipse cx="260" cy="424" rx="150" ry="72" fill="#ede7db" transform="rotate(-5 260 424)"/>
+<ellipse cx="112" cy="366" rx="36" ry="21" fill="#dcdcd8" transform="rotate(-28 112 366)"/>
+<ellipse cx="416" cy="354" rx="40" ry="28" fill="#e6e0d3" transform="rotate(32 416 354)"/>
+<ellipse cx="368" cy="300" rx="36" ry="26" fill="#dcdcd8" transform="rotate(-4 368 300)"/>
+<ellipse cx="388" cy="245" rx="33" ry="24" fill="#e6e0d3" transform="rotate(-34 388 245)"/>
+<ellipse cx="428" cy="180" rx="48" ry="34" fill="#efeae0" transform="rotate(-4 428 180)"/>
+<ellipse cx="505" cy="190" rx="28" ry="14" fill="#eba99c" transform="rotate(16 505 190)"/>
+<ellipse cx="483" cy="180" rx="12" ry="9" fill="#7a6656" transform="rotate(12 483 180)"/>
+<circle cx="440" cy="174" r="9" fill="#4a4038"/></g></svg>
