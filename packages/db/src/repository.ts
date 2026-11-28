@@ -899,6 +899,24 @@ function buildRepository(db: Db, scope: Scope) {
       return rows.map(toScheduleBlock);
     },
 
+    /**
+     * 실행 중(RUNNING·PAUSED) 세션 (#70). 배정과 무관 — 배정 시간을 넘겨 계속하거나, 지난 배정·배정 없이 시작한 세션도 포함.
+     * `last_event_at`은 마지막 타이머 이벤트(START·PAUSE·RESUME) 시각 — 재계획이 오래 방치된 세션을 가려내는 데 씀.
+     * 보호·방치 판정은 재계획(apps/web planning.ts)이 함.
+     */
+    async listActiveSessions(ownerId: string): Promise<{ task_id: string; status: "RUNNING" | "PAUSED"; last_event_at: string }[]> {
+      const rows = await c.executionSession.findMany({
+        where: { task: courseWhere(ownerId), status: { not: "ENDED" } },
+        orderBy: { task_id: "asc" },
+        select: { task_id: true, status: true, started_at: true, events: { orderBy: { at: "desc" }, take: 1, select: { at: true } } },
+      });
+      return rows.map((r) => ({
+        task_id: r.task_id,
+        status: r.status === "PAUSED" ? "PAUSED" : "RUNNING",
+        last_event_at: iso(r.events[0]?.at ?? r.started_at),
+      }));
+    },
+
     /** 같은 과목 연속 학습 상한 계산용 이력. [from, until)에 겹치는 실측 구간과 타이머가 없는 지난 배정의 추정 구간. */
     async listStudyHistory(ownerId: string, from: Date, until: Date) {
       const [sessions, estimates] = await Promise.all([

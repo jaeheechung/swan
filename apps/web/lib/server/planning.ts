@@ -92,12 +92,14 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  * - 이미 지난 시간은 가용시간이 아님 (스케줄러가 now로 자름)
  * - 완료 단원과 Task별 실제 완료 시각(#96, completedTaskEnds)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
  * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
- *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
+ *   실행 중 세션이 있는 Task는 배정과 무관하게 이번 배치에서 제외 (§11 "실행 중 과업 보호", #70 — 배정 시간을 넘겨 계속하거나
+ *   지난 배정·배정 없이 시작한 세션도). 단 마지막 타이머 이벤트가 STALE_SESSION_MINUTES보다 오래된 세션은 방치로 보고
+ *   보호하지 않음 — 그 Task는 다시 배치되거나 보류 후보가 됨. 앞으로의 배정 없이 RUNNING인 세션은 지금부터
+ *   RUNNING_SESSION_BUSY_MINUTES를 공부 중인 시간으로 봄 (activeSessionProtection)
  *
  * - 같은 사용자의 재계획·쓰기는 소유자 잠금으로 직렬화 (#84): 읽기~계산~저장이 한 트랜잭션이라
  *   동시에 와도 배정은 한 벌만 남음
  *
- * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
  */
@@ -130,12 +132,13 @@ export interface ReplanInput {
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, completions, calendarBusy, manualUnavailable, history] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
     r.listWeeklyAvailability(ownerId),
     r.listLockedBlocks(ownerId, nowIso),
+    r.listActiveSessions(ownerId),
     r.listTaskCompletions(ownerId),
     r.listCalendarBusy(ownerId),
     r.listManualUnavailable(ownerId),
@@ -143,7 +146,9 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
   ]);
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
-  const lockedTaskIds = new Set(locked.map((b) => b.task_id));
+  // 배정이 이미 끝났어도(추가시간) 세션이 실행 중이면 보호 (#70). 오래 방치된 세션은 보호하지 않음
+  const running = activeSessionProtection(activeSessions, locked, now);
+  const lockedTaskIds = new Set([...running.protectedTaskIds, ...locked.map((b) => b.task_id)]);
   const tasks = plan.tasks.filter((t) => !lockedTaskIds.has(t.task_id));
   const courseByTask = new Map(plan.tasks.map((t) => [t.task_id, t.course_id]));
   const metaById = new Map(meta.map((m) => [m.task_id, m]));
@@ -165,8 +170,8 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     completedUnitIds: completedUnitIds(plan.tasks),
     windows,
     weeklyWindows,
-    // 실행 중 배정과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
-    busy: [...locked, ...calendarBusy],
+    // 실행 중 배정·배정 밖에서 공부 중인 시간(#70)과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
+    busy: [...locked, ...running.studying, ...calendarBusy],
     // 학생이 직접 입력한 날짜별 불가 구간(#145)도 공부 가능 구간에서 뺌 — 캘린더 연동 여부와 무관
     manualUnavailable,
     preservedStudyBlocks: [
@@ -177,10 +182,43 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
         start: new Date(Math.max(now.getTime(), Date.parse(b.start))).toISOString(),
         end: b.end,
       })),
+      ...running.studying.map((b) => ({ course_id: courseByTask.get(b.task_id)!, start: b.start, end: b.end })),
     ],
   };
   const availability = listAvailableWindows({ windows, weeklyWindows, courses: plan.courses }, nowIso);
   return { input, plan, meta, availability };
+}
+
+/**
+ * 구현 가정: 마지막 타이머 이벤트(START·PAUSE·RESUME)로부터 이 시간이 지난 실행 중 세션은 방치된 것으로 보고 재계획에서
+ * 보호하지 않음 (#70 리뷰). 명세에 기준 없음(§11 "실행 중 과업 보호"의 세부 정책). 블록은 최대 60분이고 60분에 완료 확인을
+ * 띄우므로, 그 세 배 동안 아무 조작이 없으면 앱을 닫았거나 잊은 것으로 봄. 세션 자체는 끝내지 않음(실제 학습시간을
+ * 추측해 기록하지 않음) — 사용자가 돌아와 종료하면 보통 재계획으로 이어짐.
+ */
+export const STALE_SESSION_MINUTES = 180;
+/**
+ * 구현 가정: 앞으로의 배정 없이 RUNNING인 세션(배정 시간을 넘긴 추가시간·지난 배정·배정 없이 시작)은 지금부터 이 시간
+ * 동안 공부 중으로 보고 가용시간에서 빼고 같은 과목 연속 학습 시간에도 넣음 (§11 "실행 중 과업 보호" — 진행 중인 시간에
+ * 다른 배정이 겹치지 않음). 언제 끝낼지 모르므로 짧게 잡고, 세션을 끝내면(태스크 종료 트리거) 재계획이 다시 계산함.
+ * PAUSED 세션은 지금 공부 중이 아니므로 Task만 보호하고 시간은 비워 둠.
+ */
+export const RUNNING_SESSION_BUSY_MINUTES = 30;
+
+/** 실행 중 세션 중 보호할 Task와, 앞으로의 배정 밖에서 지금 공부 중인 시간 (#70) */
+export function activeSessionProtection(
+  sessions: { task_id: string; status: "RUNNING" | "PAUSED"; last_event_at: string }[],
+  locked: { task_id: string }[],
+  now: Date,
+): { protectedTaskIds: string[]; studying: { task_id: string; start: string; end: string }[] } {
+  const staleBefore = now.getTime() - STALE_SESSION_MINUTES * 60_000;
+  const fresh = sessions.filter((s) => Date.parse(s.last_event_at) >= staleBefore);
+  const lockedTaskIds = new Set(locked.map((b) => b.task_id));
+  const start = now.toISOString();
+  const end = new Date(now.getTime() + RUNNING_SESSION_BUSY_MINUTES * 60_000).toISOString();
+  return {
+    protectedTaskIds: fresh.map((s) => s.task_id),
+    studying: fresh.filter((s) => s.status === "RUNNING" && !lockedTaskIds.has(s.task_id)).map((s) => ({ task_id: s.task_id, start, end })),
+  };
 }
 
 /**
