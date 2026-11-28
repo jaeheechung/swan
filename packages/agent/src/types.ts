@@ -54,6 +54,19 @@ export interface InitialTaskOptions {
 export const UnitWorkload = z.object({ unit_id: Id, weeks: z.number().positive().max(52) }).strict();
 export type UnitWorkload = z.infer<typeof UnitWorkload>;
 
+/**
+ * 서비스 LLM 호출 한 번의 토큰 사용량 (#198, 호출 로그용). 모델을 실제로 부른 결과에만 있다(mock·규칙 기반은 없음).
+ * 다시 시도하다 실패한 시도는 응답이 없어 세지 않는다.
+ */
+export const AgentUsage = z.object({
+  model: z.string().min(1),
+  input_tokens: z.number().int().nonnegative(),
+  /** 응답 토큰 + 생각(thinking) 토큰. 둘 다 출력 요금으로 계산된다 */
+  output_tokens: z.number().int().nonnegative(),
+  total_tokens: z.number().int().nonnegative(),
+}).strict();
+export type AgentUsage = z.infer<typeof AgentUsage>;
+
 /** 해석·구성에 필요한 기존 계획 맥락 (전부 검증된 공통 스키마) */
 export interface PlanContext {
   courses: Course[];
@@ -70,18 +83,24 @@ export interface ParseSyllabusResult {
   warnings: string[];
   /** 실제 실라버스 직접 해석(readSyllabus)에서 원문에 적힌 중단원별 주 수 (#184). 적혀 있던 단원만 */
   workloads?: UnitWorkload[];
+  /** 모델을 부른 경우의 토큰 사용량 (#198) */
+  usage?: AgentUsage;
 }
 
 export interface ParseProblemListResult {
   problemSets: ProblemSet[];
   questions: QuestionItem[];
   warnings: string[];
+  /** 모델을 부른 경우의 토큰 사용량 (#198) */
+  usage?: AgentUsage;
 }
 
 export interface BuildTasksResult {
   tasks: Task[];
   /** tasks의 블록마다 정확히 하나 */
   meta: TaskBlockMeta[];
+  /** 모델을 부른 경우의 토큰 사용량 (#198). 지금 최초 과업(F04)은 규칙 기반이라 없다 */
+  usage?: AgentUsage;
 }
 
 /** 실제 실라버스 직접 해석(#166)에 받을 수 있는 파일 형식 */

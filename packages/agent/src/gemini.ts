@@ -7,6 +7,8 @@
  *
  * 구현 가정(#164 운영 한도 결정 전): 요청당 타임아웃 30초, 429·5xx·네트워크 오류만 1번 다시 시도,
  *   붙여넣은 텍스트는 최대 50,000자, 응답 최대 8,192토큰. 키와 원문은 기록하지 않는다.
+ * - 다시 시도해도 실패하면 종류별로 던진다(#198): 시간 초과 → AgentTimeoutError, 네트워크·429·5xx → AgentUnavailableError,
+ *   그 밖의 HTTP 오류(키·요청 형식 문제) → 일반 Error. 결과에는 토큰 사용량(usage)을 싣는다.
  * - 실제 실라버스(#166): 강의계획서 파일(PDF·이미지)·텍스트를 직접 읽는다. 파일은 요청 본문에 함께 보내고(inline),
  *   시험범위 입력 → 계획서에 적힌 범위 → 전체 순서로 범위를 정한다. 파일 요청은 시간이 더 걸려 타임아웃 90초(구현 가정).
  * TODO(LLM 파트): 최초 생성 전 자연어 요청(interpretRequest, #105) 연결.
@@ -15,8 +17,8 @@ import { randomUUID } from "node:crypto";
 import type { Chapter, Course, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
 import { z } from "zod";
 import { createRuleBasedAgent } from "./rule-based";
-import type { ParseProblemListResult, ParseSyllabusResult, PlanContext, SwanAgent, SyllabusFile, UnitWorkload } from "./types";
-import { AgentInputError, AgentOutputError } from "./validated";
+import type { AgentUsage, ParseProblemListResult, ParseSyllabusResult, PlanContext, SwanAgent, SyllabusFile, UnitWorkload } from "./types";
+import { AgentInputError, AgentOutputError, AgentTimeoutError, AgentUnavailableError } from "./validated";
 
 /** #5에서 정한 모델. `gemini-3.5-flash`는 다른 모델(3.6 Flash)로 넘어가므로 쓰지 않는다. */
 export const GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite";
@@ -32,14 +34,35 @@ export interface GeminiClientOptions {
 
 type Step = AgentOutputError["step"];
 
+interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
+}
+interface GeminiResponse {
+  candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[];
+  usageMetadata?: GeminiUsageMetadata;
+}
+
+/** Gemini usageMetadata → 토큰 사용량. 응답에 없으면 undefined */
+export function usageFromMetadata(model: string, m: GeminiUsageMetadata | undefined): AgentUsage | undefined {
+  if (!m) return undefined;
+  const count = (n: number | undefined) => (Number.isInteger(n) && n! > 0 ? n! : 0);
+  const input = count(m.promptTokenCount);
+  const output = count(m.candidatesTokenCount) + count(m.thoughtsTokenCount);
+  return { model, input_tokens: input, output_tokens: output, total_tokens: count(m.totalTokenCount) || input + output };
+}
+
 /** JSON 스키마로 응답 형식을 지정해 Gemini를 한 번 부르고, zod로 다시 확인한 값을 돌려준다. */
 export function createGeminiClient(opts: GeminiClientOptions) {
   if (!opts.apiKey) throw new Error("GEMINI_API_KEY가 비어 있습니다. 저장소 루트 .env에 키를 넣으세요");
   const model = opts.model || GEMINI_DEFAULT_MODEL;
   const doFetch = opts.fetch ?? fetch;
 
-  async function call(body: unknown, timeoutMs: number): Promise<unknown> {
+  async function call(body: unknown, timeoutMs: number): Promise<GeminiResponse> {
     for (let attempt = 0; ; attempt++) {
+      const last = attempt >= GEMINI_LIMITS.retries;
       let res: Response;
       try {
         res = await doFetch(`${API_BASE}/${model}:generateContent`, {
@@ -48,31 +71,38 @@ export function createGeminiClient(opts: GeminiClientOptions) {
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(timeoutMs),
         });
+        // 본문을 받는 도중에도 시간이 넘을 수 있어 같은 try 안에서 읽는다
+        if (res.ok) return (await res.json()) as GeminiResponse;
       } catch (e) {
-        if (attempt < GEMINI_LIMITS.retries) continue;
-        throw new Error(`Gemini 호출 실패(네트워크·시간 초과): ${(e as Error).message}`);
+        if (!last) continue;
+        if ((e as Error)?.name === "TimeoutError") {
+          throw new AgentTimeoutError(`Gemini 응답이 ${timeoutMs / 1000}초 안에 오지 않았습니다`, timeoutMs);
+        }
+        throw new AgentUnavailableError(`Gemini 호출 실패(네트워크): ${(e as Error)?.message ?? String(e)}`);
       }
-      if (res.ok) return res.json();
-      if ((res.status === 429 || res.status >= 500) && attempt < GEMINI_LIMITS.retries) continue;
+      const retryable = res.status === 429 || res.status >= 500;
+      if (retryable && !last) continue;
       const detail = await res.json().then((d: { error?: { status?: string; message?: string } }) => d.error, () => undefined);
-      throw new Error(`Gemini 호출 실패(HTTP ${res.status}${detail?.status ? ` ${detail.status}` : ""}): ${(detail?.message ?? "").slice(0, 200)}`);
+      const message = `Gemini 호출 실패(HTTP ${res.status}${detail?.status ? ` ${detail.status}` : ""}): ${(detail?.message ?? "").slice(0, 200)}`;
+      throw retryable ? new AgentUnavailableError(message, res.status) : new Error(message);
     }
   }
 
   return {
     model,
-    /** files가 있으면 텍스트 앞에 파일(PDF·이미지)을 함께 보낸다 */
-    async generateJson<T>(step: Step, schema: z.ZodType<T>, system: string, user: string, files: SyllabusFile[] = []): Promise<T> {
+    /** files가 있으면 텍스트 앞에 파일(PDF·이미지)을 함께 보낸다. 확인한 값과 토큰 사용량(#198)을 돌려준다 */
+    async generateJson<T>(step: Step, schema: z.ZodType<T>, system: string, user: string, files: SyllabusFile[] = []): Promise<{ value: T; usage?: AgentUsage }> {
       const { $schema: _, ...jsonSchema } = z.toJSONSchema(schema) as Record<string, unknown>;
       const fileParts = files.map((f) => ({ inlineData: { mimeType: f.mime_type, data: Buffer.from(f.data).toString("base64") } }));
       const data = (await call({
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ role: "user", parts: [...fileParts, { text: user }] }],
         generationConfig: { responseMimeType: "application/json", responseJsonSchema: jsonSchema, maxOutputTokens: GEMINI_LIMITS.maxOutputTokens },
-      }, files.length ? GEMINI_LIMITS.fileTimeoutMs : GEMINI_LIMITS.timeoutMs)) as { candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
+      }, files.length ? GEMINI_LIMITS.fileTimeoutMs : GEMINI_LIMITS.timeoutMs));
+      const usage = usageFromMetadata(model, data.usageMetadata);
       const candidate = data.candidates?.[0];
       const text = (candidate?.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
-      const fail = (message: string) => new AgentOutputError(step, [{ code: "SCHEMA", message }]);
+      const fail = (message: string) => new AgentOutputError(step, [{ code: "SCHEMA", message }], usage);
       if (!text) throw fail(`모델 응답이 비어 있습니다 (finishReason: ${candidate?.finishReason ?? "없음"})`);
       let json: unknown;
       try {
@@ -82,7 +112,7 @@ export function createGeminiClient(opts: GeminiClientOptions) {
       }
       const parsed = schema.safeParse(json);
       if (!parsed.success) throw fail(`모델 응답 형식 오류: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(" / ")}`);
-      return parsed.data;
+      return { value: parsed.data, ...(usage ? { usage } : {}) };
     },
   };
 }
@@ -212,10 +242,10 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
 
     async parseSyllabus(course, kind, text, ctx): Promise<ParseSyllabusResult> {
       requireLength(text);
-      const out = await opts.client.generateJson("parseSyllabus", SyllabusOutput, SYLLABUS_SYSTEM, `과목: ${course.name}\n\n${text}`);
+      const { value: out, usage } = await opts.client.generateJson("parseSyllabus", SyllabusOutput, SYLLABUS_SYSTEM, `과목: ${course.name}\n\n${text}`);
       const { chapters, units, warnings } = toSyllabus(course, ctx, out);
       if (kind === "PSEUDO_SYLLABUS") warnings.push("가상 실라버스(짭라버스)에서 만든 학습범위입니다. 실제 강의계획서와 다를 수 있습니다");
-      return { chapters, units, warnings };
+      return { chapters, units, warnings, ...(usage ? { usage } : {}) };
     },
 
     async readSyllabus(course, input, ctx): Promise<ParseSyllabusResult> {
@@ -227,7 +257,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         input.files.length ? `올린 파일: ${names}` : "",
         input.text?.trim() ? `붙여넣은 강의계획서 텍스트:\n${input.text.trim()}` : "",
       ].filter(Boolean).join("\n\n");
-      const out = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
+      const { value: out, usage } = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
       // 원문에 대단원이 없으면 모델이 묶은 방식·이름을 쓰지 않고, 과목명 한 묶음으로 정한다.
       // 같은 파일을 여러 번 넣어도 대단원이 매번 달라지던 문제(#166) 때문. 중단원 순서는 그대로 둔다.
       const grouped = out.chapters_in_source ? out : {
@@ -244,7 +274,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
       } else if (out.scope_source === "DOCUMENT" && !scope) {
         warnings.push("강의계획서에 적힌 시험범위를 따랐습니다");
       }
-      return { chapters, units, warnings, ...(workloads.length ? { workloads } : {}) };
+      return { chapters, units, warnings, ...(workloads.length ? { workloads } : {}), ...(usage ? { usage } : {}) };
     },
 
     async parseProblemList(course, text, ctx): Promise<ParseProblemListResult> {
@@ -255,7 +285,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
       }
       const refs = new Map(units.map((u, i) => [`U${i + 1}`, u.unit_id]));
       const unitList = units.map((u, i) => `U${i + 1}: ${u.name}`).join("\n");
-      const out = await opts.client.generateJson("parseProblemList", ProblemListOutput, PROBLEM_SYSTEM,
+      const { value: out, usage } = await opts.client.generateJson("parseProblemList", ProblemListOutput, PROBLEM_SYSTEM,
         `과목: ${course.name}\n\n중단원 목록:\n${unitList}\n\n문제 목록 텍스트:\n${text}`);
 
       const problemSets: ProblemSet[] = [];
@@ -288,7 +318,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         problemSets.push(problemSet);
         questions.push(...kept);
       }
-      return { problemSets, questions, warnings };
+      return { problemSets, questions, warnings, ...(usage ? { usage } : {}) };
     },
   };
 }
