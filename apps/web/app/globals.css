@@ -46,6 +46,10 @@ p { margin: 6px 0; }
   max-width: calc(var(--page) + 112px); margin: 0 auto; padding: 36px 56px 0;
   display: flex; align-items: flex-start; justify-content: space-between; gap: 24px;
 }
+.logo { flex: none; display: block; margin: -8px 4px 0 -6px; border-radius: 12px; }
+.logo img { display: block; width: 66px; height: auto; }
+.logo:hover img { transform: translateY(-1px); }
+.topbar-date { flex: 1; min-width: 0; padding-top: 6px; }
 .today { font-weight: 700; font-size: 1rem; color: var(--ink); text-decoration: none; display: inline-flex; gap: 14px; align-items: baseline; }
 .today .clock { font-weight: 500; color: var(--muted); font-size: 0.95rem; }
 .ddays { display: flex; flex-wrap: wrap; gap: 0 10px; margin-top: 4px; font-size: 0.82rem; color: var(--muted); }
@@ -65,7 +69,8 @@ p { margin: 6px 0; }
 .eyebrow { font-size: 0.8rem; font-weight: 500; color: var(--muted); letter-spacing: 0.02em; margin-bottom: 8px; }
 
 @media (max-width: 760px) {
-  .topbar { padding: 20px 16px 0; flex-direction: column; gap: 12px; }
+  .topbar { padding: 20px 16px 0; flex-wrap: wrap; gap: 12px; }
+  .topnav { width: 100%; }
   .topnav { gap: 20px; overflow-x: auto; }
   .content { padding: 28px 16px 64px; }
   h1 { font-size: 1.8rem; }

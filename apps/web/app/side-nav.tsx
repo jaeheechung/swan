@@ -1,5 +1,5 @@
 "use client";
-// 위쪽 머리글 (시안 공통): 왼쪽 오늘 날짜·시각과 과목별 시험 D-day, 오른쪽 화면 탭
+// 위쪽 머리글 (시안 공통): 왼쪽 SWAN 로고(누르면 홈 = 오늘 목록)·오늘 날짜·시각과 과목별 시험 D-day, 오른쪽 화면 탭
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -23,17 +23,21 @@ export default function SideNav() {
     return () => clearInterval(t);
   }, []);
 
-  // S04(/run)는 스케줄에서 들어가므로 스케줄을 활성으로 표시
-  const current = pathname.startsWith("/run") ? "/schedule" : pathname;
+  // 홈(/)은 로고로 가므로 탭에 없음. S04(/run)는 주로 홈의 오늘 목록에서 들어가므로 탭을 켜지 않음
+  const current = pathname;
   const todayKey = now ? kstDateKey(now.toISOString()) : null;
 
   return (
     <header className="topbar">
+      <Link href="/" className="logo" aria-label="SWAN 홈 (오늘)">
+        {/* eslint-disable-next-line @next/next/no-img-element -- 작은 정적 SVG라 next/image 최적화가 필요 없음 */}
+        <img src="/swan-logo-stones-transparent.svg" alt="SWAN" width={66} height={52} />
+      </Link>
       <div className="topbar-date">
-        <Link href="/" className="today">
+        <span className="today">
           {now ? formatDateLong(now) : "SWAN"}
           {now && <span className="clock num">{formatTime(now.toISOString())}</span>}
-        </Link>
+        </span>
         {todayKey && courses.length > 0 && (
           <div className="ddays">
             {courses.map((c, i) => (
