@@ -46,17 +46,19 @@ p { margin: 6px 0; }
   max-width: calc(var(--page) + 112px); margin: 0 auto; padding: 36px 56px 0;
   display: flex; align-items: flex-start; justify-content: space-between; gap: 24px;
 }
-.logo { flex: none; display: block; margin: -18px 8px -6px -10px; border-radius: 12px; }
-.logo img { display: block; width: 104px; height: auto; }
+.logo { flex: none; display: flex; align-items: flex-end; gap: 10px; margin: -12px 26px 0 -14px; border-radius: 8px; text-decoration: none; }
+.logo img { display: block; width: auto; }
+.logo .logo-swan { height: 130px; }
+.logo .logo-word { height: 68px; margin-bottom: 14px; margin-left: -30px; }
 .logo:hover img { transform: translateY(-1px); }
-.topbar-date { flex: 1; min-width: 0; padding-top: 6px; }
+.topbar-date { flex: 1; min-width: 0; padding-top: 47px; }
 .today { font-weight: 700; font-size: 1rem; color: var(--ink); text-decoration: none; display: inline-flex; gap: 14px; align-items: baseline; }
 .today .clock { font-weight: 500; color: var(--muted); font-size: 0.95rem; }
 .ddays { display: flex; flex-wrap: wrap; gap: 0 10px; margin-top: 4px; font-size: 0.82rem; color: var(--muted); }
 .dday { display: inline-flex; align-items: center; gap: 6px; }
 .dday .sep { margin-right: 4px; color: var(--faint); }
 .dday .dot { width: 9px; height: 9px; }
-.topnav { display: flex; gap: 32px; padding-top: 2px; }
+.topnav { display: flex; gap: 32px; padding-top: 51px; }
 .nav-link { color: var(--muted); font-weight: 500; text-decoration: none; padding-bottom: 6px; border-bottom: 2px solid transparent; }
 .nav-link:hover { color: var(--ink); }
 .nav-link.active { color: var(--ink); font-weight: 700; border-bottom-color: var(--ink); }
@@ -70,7 +72,11 @@ p { margin: 6px 0; }
 
 @media (max-width: 760px) {
   .topbar { padding: 20px 16px 0; flex-wrap: wrap; gap: 12px; }
-  .topnav { width: 100%; }
+  .topnav { width: 100%; padding-top: 0; }
+  .logo { margin: -4px 12px 0 -8px; gap: 6px; }
+  .logo .logo-swan { height: 82px; }
+  .logo .logo-word { height: 44px; margin-bottom: 8px; margin-left: -18px; }
+  .topbar-date { flex-basis: 100%; padding-top: 0; }
   .topnav { gap: 20px; overflow-x: auto; }
   .content { padding: 28px 16px 64px; }
   h1 { font-size: 1.8rem; }
