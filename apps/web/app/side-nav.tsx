@@ -31,7 +31,8 @@ export default function SideNav() {
     <header className="topbar">
       <Link href="/" className="logo" aria-label="SWAN 홈 (오늘)">
         {/* eslint-disable-next-line @next/next/no-img-element -- 작은 정적 SVG라 next/image 최적화가 필요 없음 */}
-        <img src="/swan-logo-stones-transparent.svg" alt="SWAN" width={66} height={52} />
+        <img src="/swan-logo-stones-transparent.svg" alt="" className="logo-swan" width={164} height={130} />
+        <img src="/swan-wordmark-brush.svg" alt="SWAN" className="logo-word" width={247} height={68} />
       </Link>
       <div className="topbar-date">
         <span className="today">
