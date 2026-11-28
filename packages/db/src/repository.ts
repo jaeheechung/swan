@@ -62,9 +62,12 @@ import {
   toTask,
   toTaskPlanMeta,
 } from "./mappers";
-import { type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
+import { AGENT_CALL_LOCK_NAMESPACE, type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
 import { activeStudyIntervals, computeActiveSeconds, nextStatus } from "./timer";
 import {
+  AgentCallReservation,
+  type AgentCallReserveResult,
+  AgentCallResult,
   type AvailabilityWindow,
   type CalendarBusyInterval,
   type ManualUnavailable,
@@ -706,6 +709,47 @@ function buildRepository(db: Db, scope: Scope) {
     async listUnitWorkloads(ownerId: string): Promise<UnitWorkload[]> {
       const rows = await c.unitWorkload.findMany({ where: { unit: { chapter: { course: { owner_id: ownerId } } } }, orderBy: { unit_id: "asc" } });
       return rows.map((r) => UnitWorkload.parse({ unit_id: r.unit_id, weeks: r.weeks }));
+    },
+
+    /**
+     * 에이전트 호출 예약 (#85): LLM을 부르기 **전에** 상한을 확인하고 "진행 중" 행(ok = null)을 남김.
+     * 확인과 INSERT를 사용자별 advisory 잠금(AGENT_CALL_LOCK_NAMESPACE) 안 한 트랜잭션에서 해서
+     * 동시 요청이 함께 통과하지 못함. 진행 중 행도 세므로, 함수가 강제 종료돼 결과를 못 쓴 호출도 상한에 남음.
+     * 구현 가정: 데모 초기화(resetUserData)는 호출 기록을 지우지 않음 — 초기화로 호출 상한을 우회하지 못하게.
+     */
+    async reserveAgentCall(ownerId: string, input: AgentCallReservation): Promise<AgentCallReserveResult> {
+      const r = AgentCallReservation.parse(input);
+      const since = new Date(r.since);
+      const windowMs = new Date(r.started_at).getTime() - since.getTime();
+      return lockedTransaction(
+        db,
+        ownerId,
+        async (tx) => {
+          const where = { user_id: ownerId, counted: true, started_at: { gte: since } };
+          const used = await tx.agentCall.count({ where });
+          if (used >= r.limit) {
+            // 창 안의 가장 오래된 호출이 창을 벗어나면 한 건 자리가 남
+            const oldest = await tx.agentCall.findFirst({ where, orderBy: { started_at: "asc" }, select: { started_at: true } });
+            return { reserved: false, retry_at: new Date((oldest?.started_at ?? new Date(r.started_at)).getTime() + windowMs).toISOString() };
+          }
+          const call_id = newId("call");
+          await tx.agentCall.create({ data: { call_id, user_id: ownerId, step: r.step, started_at: new Date(r.started_at) } });
+          return { reserved: true, call_id };
+        },
+        {},
+        AGENT_CALL_LOCK_NAMESPACE,
+      );
+    },
+
+    /** 예약한 호출의 결과 기록 (#85). 한 행 UPDATE라 잠금 없음 */
+    async finishAgentCall(ownerId: string, callId: string, result: AgentCallResult): Promise<void> {
+      const { usage, ...r } = AgentCallResult.parse(result);
+      await c.agentCall.updateMany({ where: { call_id: callId, user_id: ownerId }, data: { ...r, ...(usage ?? {}) } });
+    },
+
+    /** since 이후 시작해 상한에 세는 에이전트 호출 수 (#85, 진행 중 포함). 잠금 없는 사전 확인용 */
+    async countAgentCalls(ownerId: string, since: Date): Promise<number> {
+      return c.agentCall.count({ where: { user_id: ownerId, counted: true, started_at: { gte: since } } });
     },
 
     async listTaskMeta(ownerId: string): Promise<TaskPlanMeta[]> {

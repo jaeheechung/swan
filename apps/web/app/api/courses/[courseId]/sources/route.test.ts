@@ -17,6 +17,7 @@ vi.mock("@/lib/server/repo", () => ({
     return state.repo;
   },
   getAgent: () => state.agent,
+  getGuardedAgent: () => state.agent,
   currentUserId: async () => OWNER,
 }));
 

@@ -6,11 +6,14 @@ import { StudyIntensity } from "@swan/agent";
 import { z } from "zod";
 import { handler, readJson } from "@/lib/server/http";
 import { buildInitialPlan } from "@/lib/server/planning";
-import { currentUserId, getAgent, getRepo } from "@/lib/server/repo";
+import { currentUserId, getGuardedAgent, getRepo } from "@/lib/server/repo";
 
 // 요청마다 DB를 읽으므로 정적 생성하지 않음 (next build가 DB에 접속하지 않도록)
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+// LLM(Gemini)을 부르므로 실행 시간 상한을 늘림 (#85).
+// 구현 가정: Vercel Fluid compute 기본 플랜 상한 300초 — 파일 해석 90초 × (1회 + 재시도 1회) + DB 여유
+export const maxDuration = 300;
 
 const Body = z.object({
   course_ids: z.array(z.string().min(1)).max(50).optional(),
@@ -20,5 +23,5 @@ const Body = z.object({
 export const POST = handler(async (req) => {
   const { course_ids, intensity } = await readJson(req, Body);
   const userId = await currentUserId();
-  return Response.json({ schedule: await buildInitialPlan(getRepo(), getAgent(), userId, course_ids, new Date(), { intensity }) }, { status: 201 });
+  return Response.json({ schedule: await buildInitialPlan(getRepo(), getGuardedAgent(userId), userId, course_ids, new Date(), { intensity }) }, { status: 201 });
 });

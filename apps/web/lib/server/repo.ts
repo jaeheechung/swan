@@ -6,6 +6,7 @@
  */
 import { createSwanAgent, type SwanAgent } from "@swan/agent";
 import { createRepository, DEMO_USER_ID, DEMO_USER_NAME, getPrisma, type Repository } from "@swan/db";
+import { type GuardedAgent, guardAgent } from "./agent-guard";
 
 let repo: Repository | undefined;
 let agent: SwanAgent | undefined;
@@ -23,7 +24,21 @@ export function getAgent(): SwanAgent {
   return agent;
 }
 
-/** 데모 사용자를 프로세스당 한 번만 만들고 ID를 돌려줍니다. 실패하면 다음 요청에서 다시 시도 */
+/**
+ * LLM을 부르는 라우트용: 사용자당 호출 상한·호출 로그를 붙인 에이전트 (#85, agent-guard.ts).
+ * 구현 가정: userId가 언제나 데모 사용자 한 명(currentUserId)이라 상한은 모든 방문자가 함께 쓰는 서비스 전체 상한
+ *   (기본 시간당 30회, AGENT_CALL_LIMIT_PER_HOUR로 조정·0이면 끔). 로그인이 붙으면 세션 사용자별 상한이 됨.
+ */
+export function getGuardedAgent(userId: string): GuardedAgent {
+  return guardAgent(getAgent(), getRepo(), userId);
+}
+
+/**
+ * 데모 사용자를 프로세스당 한 번만 만들고 ID를 돌려줍니다. 실패하면 다음 요청에서 다시 시도.
+ * 구현 가정: 로그인 전이라 모든 방문자가 같은 사용자 — 데이터뿐 아니라 에이전트 호출 상한(#85)도 함께 씀.
+ *   방문자별 키(IP·쿠키)로 상한만 나누지 않음: 데이터가 이미 한 사용자로 공유되고, IP는 Vercel 밖에서 위조·학교 NAT로 공유되며,
+ *   쿠키는 지우면 바로 우회됨. TODO(백엔드 파트): 로그인 도입 시 세션 사용자로 교체
+ */
 export async function currentUserId(): Promise<string> {
   demoUserReady ??= getRepo()
     .ensureUser(DEMO_USER_ID, DEMO_USER_NAME)
