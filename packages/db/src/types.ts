@@ -58,15 +58,31 @@ export const UnitWorkload = z.object({ unit_id: Id, weeks: z.number().positive()
 export type UnitWorkload = z.infer<typeof UnitWorkload>;
 
 /**
- * 구현 가정(#85): 서비스 에이전트 호출 기록 한 건 (단계·시간·성공 여부·토큰 수). 원문·키는 담지 않음.
- * error_code는 실패한 에러 종류(예: AGENT_INPUT·AGENT_OUTPUT·Error), 성공이면 null
+ * 구현 가정(#85): 서비스 에이전트 호출 예약 — LLM을 부르기 전에 "진행 중" 행을 먼저 남김.
+ * 같은 사용자의 최근 1시간 예약(진행 중 포함)이 limit 이상이면 남기지 않고 거부.
  */
-export const AgentCallRecord = z.object({
+export const AgentCallReservation = z.object({
   step: z.string().min(1).max(50),
   started_at: IsoDateTime,
+  /** 이 시각 이후 시작한 호출을 셈 (보통 started_at − 1시간) */
+  since: IsoDateTime,
+  limit: z.number().int().min(1),
+});
+export type AgentCallReservation = z.infer<typeof AgentCallReservation>;
+
+/** 예약 결과: 남긴 행의 call_id, 또는 상한 초과(가장 오래된 호출이 창을 벗어나는 시각) */
+export type AgentCallReserveResult = { reserved: true; call_id: string } | { reserved: false; retry_at: string };
+
+/**
+ * 구현 가정(#85): 끝난 호출의 결과 (소요 시간·성공 여부·토큰 수). 원문·키는 담지 않음.
+ * error_code는 실패한 에러 종류(예: AGENT_INPUT·AGENT_OUTPUT·AGENT_TIMEOUT·Error), 성공이면 null.
+ * counted=false는 모델을 부르지 않은 것으로 확인된 호출(입력 거부, 모델 없이 끝난 성공) — 상한에 세지 않음
+ */
+export const AgentCallResult = z.object({
   duration_ms: z.number().int().min(0),
   ok: z.boolean(),
   error_code: z.string().max(100).nullable(),
+  counted: z.boolean(),
   /** 토큰 사용량 (#202). 모델을 부르지 않았거나 응답이 없으면 null */
   usage: z
     .object({
@@ -78,7 +94,7 @@ export const AgentCallRecord = z.object({
     .nullable()
     .default(null),
 });
-export type AgentCallRecord = z.input<typeof AgentCallRecord>;
+export type AgentCallResult = z.input<typeof AgentCallResult>;
 
 /** 구현 가정: 7번 Task에 없는 계획용 보조값 */
 export const TaskPlanMeta = z.object({

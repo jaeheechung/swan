@@ -47,6 +47,7 @@ import {
   type WindowInput,
 } from "@swan/db";
 import { listAvailableWindows, type ScheduleInput, type SchedulePlan, type ScheduleResult, schedule } from "@swan/scheduler";
+import type { GuardedAgent } from "./agent-guard";
 import { recentStudyHistory } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
@@ -355,6 +356,11 @@ export interface SourceSubmitResult {
   removed: SourceRemovedCounts;
 }
 
+/** 호출 상한(#85)이 붙은 에이전트면 원문 저장 전에 상한만 미리 확인 (상한이면 429 AgentRateLimitError) */
+async function preflightAgent(agent: SwanAgent | GuardedAgent, step: Parameters<GuardedAgent["assertAvailable"]>[0]): Promise<void> {
+  if ("assertAvailable" in agent) await agent.assertAvailable(step);
+}
+
 /**
  * 원문을 보관하고, 에이전트(검증 래퍼)로 3·4번 스키마로 해석해 저장합니다 (F02·F03).
  *
@@ -363,7 +369,8 @@ export interface SourceSubmitResult {
  *  - 문제 목록: 그 과목의 문제 자료·문항만 교체 (단원은 그대로)
  *  - 지울 것이 있는데 그 과목에 실행 기록·블록이 있으면 409(COURSE_HAS_RECORDS → COURSE_HAS_BLOCKS 순, #80과 같은 판정).
  *    지울 것이 없으면(처음 제출, 계획 후 문제 목록 첫 제출) 지금처럼 더함
- *  - 원문은 지우지 않음. 저장 시점은 지금과 같음(잠금 밖 사전 확인 뒤·LLM 전, 잠금 없음) — LLM 실패·잠금 안 409여도 남음
+ *  - 원문은 지우지 않음. 저장 시점은 지금과 같음(잠금 밖 사전 확인 뒤·LLM 전, 잠금 없음) — LLM 실패·잠금 안 409여도 남음.
+ *    다만 호출 상한(#85)에 걸리면 LLM을 부르지도 않으므로 원문을 저장하기 전에 먼저 확인해 429로 끝냄(재시도마다 원문이 쌓이지 않게)
  *
  * 동시성(#84, buildInitialPlan과 같은 재확인 패턴): ① 과목·교체 가능 여부를 잠금 밖에서 빠르게 확인(LLM 비용 전에 실패)
  * ② LLM은 잠금 밖 ③ repo.replaceCourseSource가 소유자 잠금 안에서 404·409·validatePlanData를 최신 상태로 다시 확인하고 교체.
@@ -377,6 +384,7 @@ export async function submitExternalSource(
   input: { course_id: string; kind: ExternalSourceKind; text: string },
 ): Promise<SourceSubmitResult> {
   const { course, ctx } = await prepareSourceReplacement(repo, ownerId, input.course_id, input.kind);
+  await preflightAgent(agent, input.kind === "RECALL_PROBLEM_LIST" ? "parseProblemList" : "parseSyllabus");
   const source_id = await repo.saveExternalSource(ownerId, course.course_id, input.kind, input.text);
 
   if (input.kind === "RECALL_PROBLEM_LIST") {
@@ -408,6 +416,7 @@ export async function submitSyllabusUpload(
   input: { course_id: string } & ReadSyllabusInput,
 ): Promise<SourceSubmitResult> {
   const { course, ctx } = await prepareSourceReplacement(repo, ownerId, input.course_id, "SYLLABUS");
+  await preflightAgent(agent, "readSyllabus");
   const source_id = await repo.saveSyllabusUpload(ownerId, course.course_id, {
     files: input.files.map((f) => ({
       name: f.name,
