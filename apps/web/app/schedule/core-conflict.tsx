@@ -2,16 +2,14 @@
 // F11 핵심 충돌 — 두 안 비교·선택 (#102). 디자인: docs/design/stone (08 시간 부족 선택)
 // 스케줄러가 중요도·시험일·회차·활동이 같은 핵심 과업 둘 중 하나만 넣을 수 있다고 알려 주면(#101) 두 안을 나란히 보여 주고 고르게 함.
 // 비교·선택만 함: 배정·보류 계산은 서버(scheduler) 결과 그대로. 보류된 쪽은 지우지 않음 (보류 ≠ 삭제).
-import type { Activity, Course } from "@swan/contracts";
+import type { Course } from "@swan/contracts";
 import { useState } from "react";
-import { ApiError, api, errorText } from "@/lib/client/api";
+import { type ConflictNotice, type ConflictOption as Option, appliedOptionIndex, optionStones, submitConflictChoice } from "@/lib/client/core-conflict";
 import { ACTIVITY_LABEL, formatDayKey, formatMinutes, minutesBetween } from "@/lib/client/format";
-import type { CoreConflictView, ScheduleView, TaskSummary } from "@/lib/server/views";
+import type { ScheduleView, TaskSummary } from "@/lib/server/views";
 import { useCourseColor } from "../course-colors";
 import { Stone } from "../stone";
 
-type Option = CoreConflictView["options"][number];
-const ACTIVITIES: Activity[] = ["LEARN", "RECALL", "REVIEW"];
 const LETTER = ["A", "B"] as const;
 
 const scopeOf = (t: TaskSummary | null) => (t && t.scope_labels.length > 0 ? t.scope_labels.join(", ") : null);
@@ -20,54 +18,46 @@ const taskName = (t: TaskSummary | null) => (t ? `${scopeOf(t) ?? t.course_name}
 /** "금융공학 · 배리어 옵션 학습 1차" */
 const fullName = (t: TaskSummary | null) => (t ? `${t.course_name} · ${taskName(t)}` : taskName(t));
 
-export default function CoreConflictPanel({ view, courses, onChange }: { view: ScheduleView; courses: Course[]; onChange: (v: ScheduleView) => void }) {
+/**
+ * notice·onNotice: 고른 뒤의 안내는 ScheduleList가 들고 있음. 이 패널은 conflict_id로 다시 그려지고
+ * applied:false·409면 충돌이 바뀌거나 사라지므로, 패널 안 상태로 두면 안내가 함께 사라짐
+ */
+export default function CoreConflictPanel({
+  view,
+  courses,
+  notice,
+  onChange,
+  onNotice,
+}: {
+  view: ScheduleView;
+  courses: Course[];
+  notice: ConflictNotice | null;
+  onChange: (v: ScheduleView) => void;
+  onNotice: (n: ConflictNotice | null) => void;
+}) {
   const conflict = view.core_conflict!;
   const [optA, optB] = conflict.options as [Option, Option];
   const [busy, setBusy] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ kind: "error" | "warn"; text: string } | null>(null);
   // 이미 고른 충돌은 한 줄로 접어 두고, 원하면 다시 펼쳐 바꿀 수 있음
   const [open, setOpen] = useState(false);
 
   // 지금 놓인 안: 고른 게 있으면 그 과업을 남기는 안, 없으면 기본안(options[0])
-  const appliedIdx = Math.max(0, conflict.options.findIndex((o) => o.keep_task_id === (conflict.chosen_task_id ?? optA.keep_task_id)));
+  const appliedIdx = appliedOptionIndex(conflict);
   const decided = conflict.chosen_task_id !== null;
-
-  // 두 안의 배정에 나오는 과업 정보 (지금 배정 + 두 안의 남기는/보류 과업)
-  const tasks = new Map<string, TaskSummary>();
-  for (const b of view.blocks) tasks.set(b.task_id, b.task);
-  for (const o of conflict.options) {
-    if (o.task) tasks.set(o.task.task_id, o.task);
-    if (o.held_task) tasks.set(o.held_task.task_id, o.held_task);
-  }
   // 구현 가정: 두 과업은 시험일이 같음(스케줄러 동률 조건). 그 시험일 전까지의 돌만 비교 상자에 셈 — 과목 정보가 없으면 전체
   const keepCourse = courses.find((c) => c.course_id === optA.task?.course_id);
   const examDate = keepCourse?.exam_date ?? null;
 
   const choose = async (o: Option) => {
     setBusy(o.keep_task_id);
-    setNotice(null);
-    try {
-      const r = await api<{ applied: boolean; schedule: ScheduleView }>("/api/core-conflict/choice", {
-        method: "POST",
-        body: { conflict_id: conflict.conflict_id, keep_task_id: o.keep_task_id },
-      });
-      if (!r.applied) setNotice({ kind: "warn", text: "그사이 일정이 바뀌어서 이번에는 고른 안이 적용되지 않았어요. 같은 상황이 다시 생기면 고른 대로 놓을게요." });
+    onNotice(null);
+    const r = await submitConflictChoice(conflict, o.keep_task_id);
+    setBusy(null);
+    if (r.schedule) {
       setOpen(false);
       onChange(r.schedule);
-    } catch (e) {
-      if (e instanceof ApiError && e.code === "CONFLICT_STALE") {
-        // 화면이 들고 있던 충돌이 지났음 → 지금 일정을 다시 읽어 새 비교를 보여 줌
-        try {
-          const { schedule } = await api<{ schedule: ScheduleView }>("/api/schedule");
-          onChange(schedule);
-          setNotice({ kind: "warn", text: "그사이 일정이 바뀌었어요. 지금 상황으로 다시 불러왔어요." });
-        } catch (e2) {
-          setNotice({ kind: "error", text: errorText(e2) });
-        }
-      } else setNotice({ kind: "error", text: errorText(e) });
-    } finally {
-      setBusy(null);
     }
+    onNotice(r.notice);
   };
 
   const applied = conflict.options[appliedIdx]!;
@@ -105,7 +95,7 @@ export default function CoreConflictPanel({ view, courses, onChange }: { view: S
             letter={LETTER[i]!}
             applied={i === appliedIdx}
             decided={decided}
-            tasks={tasks}
+            tasks={conflict.tasks}
             examDate={examDate}
             busy={busy}
             onChoose={() => choose(o)}
@@ -134,17 +124,14 @@ function OptionCard({
   letter: string;
   applied: boolean;
   decided: boolean;
-  tasks: Map<string, TaskSummary>;
+  tasks: Record<string, TaskSummary>;
   examDate: string | null;
   busy: string | null;
   onChoose: () => void;
 }) {
   const courseColor = useCourseColor();
-  // 시험일(KST 날짜) 전까지 놓이는 돌. ISO 문자열 비교는 같은 형식(UTC Z)일 때만 맞으므로 시각으로 비교
-  const examMs = examDate ? Date.parse(`${examDate}T00:00:00+09:00`) : Infinity;
-  const before = option.blocks.filter((b) => Date.parse(b.start) < examMs);
-  const minutes = before.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
-  const groups = ACTIVITIES.map((a) => ({ a, blocks: before.filter((b) => tasks.get(b.task_id)?.activity === a) })).filter((g) => g.blocks.length > 0);
+  // 시험일 한국 시각 0시(스케줄러 마감과 같은 기준) 전까지 놓이는 돌
+  const { before, minutes, groups } = optionStones(option, tasks, examDate);
   const keptBlocks = option.blocks.filter((b) => b.task_id === option.keep_task_id);
   const keptMin = keptBlocks.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
   const held = option.held_task;
@@ -165,14 +152,16 @@ function OptionCard({
           <div key={g.a} className="conflict-group">
             <div className="conflict-stones">
               {g.blocks.map((b, j) => {
-                const t = tasks.get(b.task_id);
+                const t = tasks[b.task_id]!;
                 return (
                   <Stone
                     key={`${b.task_id}-${b.split_index}-${j}`}
                     seed={`${b.task_id}-${b.split_index}`}
                     size={15}
+                    minutes={minutesBetween(b.start, b.end)}
+                    lie
                     fill={0}
-                    color={t ? courseColor(t.course_id) : undefined}
+                    color={courseColor(t.course_id)}
                   />
                 );
               })}

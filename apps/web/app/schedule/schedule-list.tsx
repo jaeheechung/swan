@@ -23,6 +23,7 @@ import {
   minutesBetween,
   newRequestId,
 } from "@/lib/client/format";
+import type { ConflictNotice } from "@/lib/client/core-conflict";
 import { groupStudyDays, nextScheduleChange } from "@/lib/client/study-days";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone, stoneBox } from "../stone";
@@ -47,6 +48,8 @@ export default function ScheduleList() {
   const [tab, setTab] = useState<"today" | "period" | "dayend">("today");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 핵심 충돌 선택 뒤의 안내. 재계획으로 패널이 다시 그려지거나 사라져도 남도록 여기서 들고 있음
+  const [conflictNotice, setConflictNotice] = useState<ConflictNotice | null>(null);
 
   const load = useCallback(async (method: "GET" | "POST") => {
     setBusy(true);
@@ -110,7 +113,12 @@ export default function ScheduleList() {
       )}
 
       {view && pending.length > 0 && <ReviewPanel blocks={pending} todayKey={studyDayKey(view.now)} onDone={setView} />}
-      {view?.core_conflict && <CoreConflictPanel key={view.core_conflict.conflict_id} view={view} courses={courses} onChange={setView} />}
+      {view?.core_conflict ? (
+        <CoreConflictPanel key={view.core_conflict.conflict_id} view={view} courses={courses} notice={conflictNotice} onChange={setView} onNotice={setConflictNotice} />
+      ) : (
+        // 고른 뒤 충돌이 사라져 패널이 없어도 안내는 남김 (applied:false·409)
+        conflictNotice && <p className={`notice ${conflictNotice.kind}`}>{conflictNotice.text}</p>
+      )}
 
       {view && view.blocks.length > 0 && tab === "today" && <TodayLine view={view} onFinish={() => setTab("dayend")} />}
       {view && view.blocks.length > 0 && tab === "dayend" && <DayEnd view={view} courses={courses} onBack={() => setTab("today")} onTomorrow={() => setTab("period")} />}
@@ -232,6 +240,8 @@ function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: 
   const [requestId, setRequestId] = useState(newRequestId);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 핵심 충돌 선택 뒤의 안내. 재계획으로 패널이 다시 그려지거나 사라져도 남도록 여기서 들고 있음
+  const [conflictNotice, setConflictNotice] = useState<ConflictNotice | null>(null);
 
   const future = view.blocks.filter((b) => new Date(b.end).getTime() > nowMs);
   const futureMin = future.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
@@ -339,6 +349,8 @@ function ReviewPanel({ blocks, todayKey, onDone }: { blocks: Block[]; todayKey: 
   const [requestId, setRequestId] = useState(newRequestId);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 핵심 충돌 선택 뒤의 안내. 재계획으로 패널이 다시 그려지거나 사라져도 남도록 여기서 들고 있음
+  const [conflictNotice, setConflictNotice] = useState<ConflictNotice | null>(null);
   const shown = blocks.slice(0, 5);
   const ready = shown.filter((b) => answers[b.block_id]?.percent != null);
 
