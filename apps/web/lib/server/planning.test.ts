@@ -972,6 +972,9 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect(err).toBeInstanceOf(PlanValidationError);
       expect((await repo.loadPlanData(OWNER)).chapters.some((ch) => ch.course_id === c.course_id)).toBe(false);
       expect(await repo.listUnitWorkloads(OWNER)).toEqual([]);
+    });
+  });
+
   describe("실제 공부 시간으로 예상시간 보정 (F08, #185)", () => {
     /** 첫 학습을 타이머로 공부(분)한 뒤 수행률 응답 */
     const studyFirstLearn = async (activeMinutes: number, percent: number, requestId: string) => {
