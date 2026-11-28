@@ -11,6 +11,7 @@ import {
   StudyUnit,
   Task,
 } from "@swan/contracts";
+import { z } from "zod";
 import type * as P from "./generated/prisma/client";
 import {
   AvailabilityWindow,
@@ -30,8 +31,18 @@ export const toNumber = (d: Decimalish): number => Number(d.toString());
 export const iso = (d: Date): string => d.toISOString();
 /** DB의 DATE 열(UTC 자정) → YYYY-MM-DD */
 export const toIsoDate = (d: Date): string => d.toISOString().slice(0, 10);
-/** YYYY-MM-DD → DATE 열에 넣을 Date */
-export const fromIsoDate = (s: string): Date => new Date(`${s}T00:00:00.000Z`);
+/**
+ * YYYY-MM-DD → DATE 열에 넣을 Date.
+ * 달력에 없는 날짜(2026-02-30·2026-13-01 등)는 다른 날짜로 바뀌거나 Invalid Date가 되므로, 되돌린 값이 같은지 확인해
+ * 400(VALIDATION)으로 거부 (#76). 공통 IsoDate는 모양만 검사함 — 계약을 바꾸지 않고 저장 직전에 막음.
+ */
+export function fromIsoDate(s: string, path: (string | number)[] = ["exam_date"]): Date {
+  const d = new Date(`${s}T00:00:00.000Z`);
+  if (Number.isNaN(d.getTime()) || toIsoDate(d) !== s) {
+    throw new z.ZodError([{ code: "custom", path, message: "달력에 있는 날짜(YYYY-MM-DD)여야 합니다", input: s }]);
+  }
+  return d;
+}
 
 export function toCourse(row: P.Course): Course {
   return Course.parse({
