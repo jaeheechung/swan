@@ -11,11 +11,14 @@ import { ExternalSourceKind } from "@swan/db";
 import { z } from "zod";
 import { BadRequestError, handler, PathId, readJson } from "@/lib/server/http";
 import { submitExternalSource, submitSyllabusUpload } from "@/lib/server/planning";
-import { currentUserId, getAgent, getRepo } from "@/lib/server/repo";
+import { currentUserId, getGuardedAgent, getRepo } from "@/lib/server/repo";
 
 // 요청마다 DB를 읽으므로 정적 생성하지 않음 (next build가 DB에 접속하지 않도록)
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+// LLM(Gemini)을 부르므로 실행 시간 상한을 늘림 (#85).
+// 구현 가정: Vercel Fluid compute 기본 플랜 상한 300초 — 파일 해석 90초 × (1회 + 재시도 1회) + DB 여유
+export const maxDuration = 300;
 
 // 구현 가정: 붙여넣기 텍스트 최대 100,000자 (§11 LLM 운영·입력 상한 미정)
 const Body = z.object({
@@ -81,11 +84,11 @@ export const POST = handler(async (req, { params }: { params: Promise<{ courseId
   if (req.headers.get("content-type")?.toLowerCase().startsWith("multipart/form-data")) {
     const upload = await readUpload(req);
     const userId = await currentUserId();
-    const result = await submitSyllabusUpload(getRepo(), getAgent(), userId, { course_id: courseId, ...upload });
+    const result = await submitSyllabusUpload(getRepo(), getGuardedAgent(userId), userId, { course_id: courseId, ...upload });
     return Response.json(result, { status: 201 });
   }
   const body = await readJson(req, Body);
   const userId = await currentUserId();
-  const result = await submitExternalSource(getRepo(), getAgent(), userId, { course_id: courseId, ...body });
+  const result = await submitExternalSource(getRepo(), getGuardedAgent(userId), userId, { course_id: courseId, ...body });
   return Response.json(result, { status: 201 });
 });

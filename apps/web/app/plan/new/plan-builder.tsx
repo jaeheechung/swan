@@ -44,23 +44,29 @@ type SourceResult = {
 
 const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
 const PRIORITY_SIZE: Record<PriorityLevel, number> = { HIGH: 38, NORMAL: 31, LOW: 25 };
-type Week = boolean[][]; // [요일 0=월][시 0~23]
+// 구현 가정: 가용시간은 30분 단위로 받음 (하루 48칸)
+const SLOTS = 48;
+const SLOT_MIN = 30;
+type Week = boolean[][]; // [요일 0=월][30분 칸 0~47]
 
-const emptyWeek = (): Week => DAYS.map(() => Array.from({ length: 24 }, () => false));
+const emptyWeek = (): Week => DAYS.map(() => Array.from({ length: SLOTS }, () => false));
 // 구현 가정: 시간표가 비어 있으면 매일 19~22시를 기본값으로 보여줌
-const defaultWeek = (): Week => DAYS.map(() => Array.from({ length: 24 }, (_, h) => h >= 19 && h < 22));
+const defaultWeek = (): Week => DAYS.map(() => Array.from({ length: SLOTS }, (_, i) => i >= 38 && i < 44));
 /** KST 날짜 키 → 월=0 … 일=6 */
 const weekdayOf = (key: string) => (new Date(`${key}T00:00:00Z`).getUTCDay() + 6) % 7;
 const nextKey = (key: string) => new Date(Date.parse(`${key}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
-const hh = (h: number) => `${String(h).padStart(2, "0")}:00`;
+/** 칸 번호 → "HH:MM" */
+const slotTime = (i: number) => `${String(Math.floor((i * SLOT_MIN) / 60)).padStart(2, "0")}:${String((i * SLOT_MIN) % 60).padStart(2, "0")}`;
+/** "HH:MM" → 칸 번호 (내림·올림) */
+const toSlot = (hm: string, up = false) => { const m = Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5)); return up ? Math.ceil(m / SLOT_MIN) : Math.floor(m / SLOT_MIN); };
 
-/** 하루 24칸 → 연속 구간 [시작, 끝) */
+/** 하루 48칸 → 연속 구간 [시작 칸, 끝 칸) */
 function runsOf(day: boolean[]): [number, number][] {
   const out: [number, number][] = [];
-  for (let h = 0; h < 24; h++) {
+  for (let h = 0; h < SLOTS; h++) {
     if (!day[h]) continue;
     const s = h;
-    while (h < 24 && day[h]) h++;
+    while (h < SLOTS && day[h]) h++;
     out.push([s, h]);
   }
   return out;
@@ -74,9 +80,9 @@ function weekFromWindows(windows: { start: string; end: string }[]): Week | null
     if (new Date(w.end).getTime() <= Date.now()) continue;
     const key = kstDateKey(w.start);
     const d = weekdayOf(key);
-    const sh = Number(formatTime(w.start).slice(0, 2));
+    const sh = toSlot(formatTime(w.start));
     const endKey = kstDateKey(w.end);
-    const eh = endKey > key ? 24 : Math.ceil(Number(formatTime(w.end).slice(0, 2)) + Number(formatTime(w.end).slice(3, 5)) / 60);
+    const eh = endKey > key ? SLOTS : toSlot(formatTime(w.end), true);
     for (let h = sh; h < eh; h++) week[d]![h] = true;
     any = true;
   }
@@ -95,9 +101,9 @@ function windowsFromWeek(week: Week, lastExam: string | null): { start: string; 
   let key = todayKey;
   for (let i = 0; i < n; i++, key = nextKey(key)) {
     for (const [a, b] of runsOf(week[weekdayOf(key)]!)) {
-      const end = b === 24 ? kstToIso(nextKey(key), "00:00") : kstToIso(key, hh(b));
+      const end = b === SLOTS ? kstToIso(nextKey(key), "00:00") : kstToIso(key, slotTime(b));
       if (new Date(end).getTime() <= Date.now()) continue;
-      out.push({ start: kstToIso(key, hh(a)), end });
+      out.push({ start: kstToIso(key, slotTime(a)), end });
     }
   }
   return out.slice(0, 500);
@@ -284,7 +290,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
             </div>
             <div className="hair-line" />
             <div className="stats-row">
-              <div><span className="label">한 주</span><strong className="num">{week.flat().filter(Boolean).length}시간</strong></div>
+              <div><span className="label">한 주</span><strong className="num">{formatMinutes(week.flat().filter(Boolean).length * SLOT_MIN)}</strong></div>
               <div>
                 <span className="label">{lastExam ? `${formatDayKey(lastExam)} 시험까지` : "앞으로 2주"}</span>
                 <strong className="num">{formatMinutes(windows.reduce((s, w) => s + minutesBetween(w.start, w.end), 0))}</strong>
@@ -384,7 +390,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   );
 }
 
-/* 한 주 시간표 (시안 01): 열 = 요일, 세로 = 0~24시. 칸을 누르거나 끌어서 칠함 */
+/* 한 주 시간표 (시안 01): 열 = 요일, 세로 = 0~24시를 30분 칸으로. 칸을 누르거나 끌어서 칠함 */
 function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void }) {
   const [paint, setPaint] = useState<boolean | null>(null);
   useEffect(() => {
@@ -406,21 +412,21 @@ function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void 
   return (
     <div className="week">
       <div className="week-hours">
-        {[0, 3, 6, 9, 12, 15, 18, 21, 24].map((h) => <span key={h} className="num" style={{ top: `${(h / 24) * 100}%` }}>{h}</span>)}
+        {Array.from({ length: 25 }, (_, h) => h).map((h) => <span key={h} className={`num${h % 6 === 0 ? " major" : ""}`} style={{ top: `${(h / 24) * 100}%` }}>{h}</span>)}
       </div>
       {DAYS.map((name, d) => (
         <div key={name} className="week-col">
           <span className={`week-day${d > 4 ? " weekend" : ""}`}>{name}</span>
           <div className="week-track">
-            {[3, 6, 9, 12, 15, 18, 21].map((h) => <i key={h} className={`week-guide${h % 6 === 0 ? " major" : ""}`} style={{ top: `${(h / 24) * 100}%` }} />)}
+            {Array.from({ length: 23 }, (_, i) => i + 1).map((h) => <i key={h} className={`week-guide${h % 6 === 0 ? " major" : ""}`} style={{ top: `${(h / 24) * 100}%` }} />)}
             {runsOf(week[d]!).map(([a, b]) => (
-              <span key={a} className="week-run" style={{ top: `calc(${(a / 24) * 100}% + 2px)`, height: `calc(${((b - a) / 24) * 100}% - 4px)` }} />
+              <span key={a} className="week-run" style={{ top: `calc(${(a / SLOTS) * 100}% + 1px)`, height: `calc(${((b - a) / SLOTS) * 100}% - 2px)` }} />
             ))}
             {week[d]!.map((_, h) => (
               <button
                 key={h}
                 className="week-cell"
-                aria-label={`${name}요일 ${h}시`}
+                aria-label={`${name}요일 ${slotTime(h)}`}
                 aria-pressed={week[d]![h]}
                 onPointerDown={down(d, h)}
                 onPointerEnter={() => paint !== null && setCell(d, h, paint)}
@@ -471,7 +477,7 @@ function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: Sched
             {courses.filter((c) => c.exam_date === d).map((c) => <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험</span></span>)}
             <span className="col-stones">
               {(byDay.get(d)?.starts ?? []).map((b) => (
-                <Stone key={b.block_id} seed={b.block_id} size={20} fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} />
+                <Stone key={b.block_id} seed={b.block_id} size={20} minutes={minutesBetween(b.start, b.end)} lie fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} />
               ))}
             </span>
             <span className="col-date num">{formatDayKey(d)}</span>

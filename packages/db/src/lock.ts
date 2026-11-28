@@ -21,6 +21,11 @@ export type Tx = Prisma.TransactionClient;
  * 불필요하게 기다릴 뿐 정합성 문제는 없음.
  */
 export const LOCK_NAMESPACE = 0x5357414e;
+/**
+ * 에이전트 호출 상한 확인+예약(#85) 전용 첫 번째 키. 쓰기 잠금(LOCK_NAMESPACE)과 따로 둬서
+ * 재계획이 잠금을 오래 쥐고 있어도 호출 예약이 기다리지 않게 함. 구현 가정: 0x53574143 = "SWAC"
+ */
+export const AGENT_CALL_LOCK_NAMESPACE = 0x53574143;
 
 export interface ExclusiveOptions {
   /** 잠금 대기 상한(ms). 넘으면 LockTimeoutError(409) */
@@ -66,7 +71,13 @@ export function isLockTimeout(e: unknown, depth = 0): boolean {
  * REPEATABLE READ·SERIALIZABLE이면 스냅샷이 트랜잭션 첫 문장(set_config)에서 잡혀, 잠금을 기다린 뒤에도
  * 앞 요청의 커밋을 못 봐 직렬화가 무의미해집니다.
  */
-export async function lockedTransaction<T>(db: Db, ownerId: string, fn: (tx: Tx) => Promise<T>, opts: ExclusiveOptions = {}): Promise<T> {
+export async function lockedTransaction<T>(
+  db: Db,
+  ownerId: string,
+  fn: (tx: Tx) => Promise<T>,
+  opts: ExclusiveOptions = {},
+  namespace: number = LOCK_NAMESPACE,
+): Promise<T> {
   if (lockContext.getStore()) throw new RepositoryError(NESTED_LOCK_MESSAGE);
   const lockTimeoutMs = opts.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   return db.$transaction(
@@ -74,7 +85,7 @@ export async function lockedTransaction<T>(db: Db, ownerId: string, fn: (tx: Tx)
       // 트랜잭션 로컬 설정 (커밋·롤백 후 원래 값으로 돌아감)
       await tx.$queryRaw`SELECT set_config('lock_timeout', ${`${Math.max(1, Math.floor(lockTimeoutMs))}ms`}, true)`;
       try {
-        await tx.$queryRaw`SELECT 1 AS ok FROM pg_advisory_xact_lock(${LOCK_NAMESPACE}::int4, hashtext(${ownerId}::text))`;
+        await tx.$queryRaw`SELECT 1 AS ok FROM pg_advisory_xact_lock(${namespace}::int4, hashtext(${ownerId}::text))`;
       } catch (e) {
         if (isLockTimeout(e)) throw new LockTimeoutError();
         throw e;

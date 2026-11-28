@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { Chapter, Course, Id, ProblemSet, QuestionItem, StudyUnit, type Task, validatePlanData } from "@swan/contracts";
 import { z } from "zod";
-import { type BuildTasksResult, DEFAULT_STUDY_INTENSITY, type PlanContext, StudyIntensity, type TaskBlockMeta } from "./types";
+import { type BuildTasksResult, DEFAULT_STUDY_INTENSITY, type PlanContext, StudyIntensity, type TaskBlockMeta, UnitWorkload } from "./types";
 import { AgentInputError, checkTasks } from "./validated";
 
 export const INITIAL_TASK_POLICY = Object.freeze({
@@ -18,6 +18,15 @@ export const INITIAL_TASK_POLICY = Object.freeze({
   maxMinutes: 60,
   // 구현 가정(#90): 최초 과업의 예상시간은 10분 단위. 재계획 때 잔여분 올림은 스케줄러 담당.
   minuteStep: 10,
+  // 구현 가정(#184, #132 팀 확정 전): 분량 근거가 없을 때의 기본값과, 근거로 계산할 때의 기준·상하한.
+  // 학습 = 기준 × (단원 주 수 ÷ 과목 평균 주 수), 30~180분. 복습 = 학습의 1/2, 20~60분 (근거 없을 때의 60→30과 맞춤).
+  learnMinutes: 60,
+  reviewMinutes: 30,
+  questionMinutes: 20,
+  learnMinMinutes: 30,
+  learnMaxMinutes: 180,
+  reviewRatio: 0.5,
+  reviewMinMinutes: 20,
 });
 
 /**
@@ -53,6 +62,8 @@ export const InitialTaskPreferences = z.object({
   // TODO(LLM 파트): 공통 계약에 자료 종류가 없어 현재는 요청 해석 결과로만 받는다. 저장 방식은 #91·#108에서 합의.
   exam_set_ids: z.array(Id).default([]),
   question_minutes: z.array(z.object({ question_id: Id, estimated_minutes: Minutes }).strict()).default([]),
+  // #184: 실라버스에 적힌 중단원별 주 수. 시간이 아니라 원문의 사실이며, 예상시간은 아래 정책이 비율로 계산한다.
+  unit_workloads: z.array(UnitWorkload).default([]),
 }).strict();
 export type InitialTaskPreferences = z.output<typeof InitialTaskPreferences>;
 export type InitialTaskPreferencesInput = z.input<typeof InitialTaskPreferences>;
@@ -67,7 +78,7 @@ export type PolicyGroup =
   | { task_id: string; kind: "EXAM"; problem_set_id: string };
 
 export interface PolicyDiagnostic {
-  code: "NO_EXAM" | "EMPTY_PROBLEM_SET" | "UNITS_WITHOUT_QUESTIONS" | "PRACTICE_IN_REVIEW";
+  code: "NO_EXAM" | "EMPTY_PROBLEM_SET" | "UNITS_WITHOUT_QUESTIONS" | "PRACTICE_IN_REVIEW" | "NO_WORKLOAD";
   scope_id: string;
   message: string;
   question_ids?: string[];
@@ -127,6 +138,7 @@ function validatePreferences(ctx: PlanContext, raw: unknown): InitialTaskPrefere
   unique(prefs.units.map((u) => u.unit_id), "단원 설정");
   unique(prefs.exam_set_ids, "기출 자료 지정");
   unique(prefs.question_minutes.map((q) => q.question_id), "문항 예상시간");
+  unique(prefs.unit_workloads.map((w) => w.unit_id), "단원 분량 근거");
   const requireIds = (requested: string[], known: string[], name: string) => {
     const ids = new Set(known);
     if (requested.some((id) => !ids.has(id))) throw new AgentInputError(`${name}에 존재하지 않는 참조가 있습니다`);
@@ -134,6 +146,7 @@ function validatePreferences(ctx: PlanContext, raw: unknown): InitialTaskPrefere
   requireIds(prefs.units.map((u) => u.unit_id), ctx.units.map((u) => u.unit_id), "단원 설정");
   requireIds(prefs.exam_set_ids, ctx.problemSets.map((p) => p.problem_set_id), "기출 자료 지정");
   requireIds(prefs.question_minutes.map((q) => q.question_id), ctx.questions.map((q) => q.question_id), "문항 예상시간");
+  requireIds(prefs.unit_workloads.map((w) => w.unit_id), ctx.units.map((u) => u.unit_id), "단원 분량 근거");
   return prefs;
 }
 
@@ -191,8 +204,9 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
       const diagnostics: PolicyDiagnostic[] = [];
       const unitPrefs = new Map(prefs.units.map((u) => [u.unit_id, u]));
       const minuteOverrides = new Map(prefs.question_minutes.map((q) => [q.question_id, q.estimated_minutes]));
-      // 구현 가정(mock 기준 추정): 학습 60분, 문항당 20분, 복습 30분. 내용 기반 추정은 추후 연결.
-      const questionMinutes = (q: QuestionItem) => minuteOverrides.get(q.question_id) ?? 20;
+      // 구현 가정(mock 기준 추정): 근거가 없으면 학습 60분, 문항당 20분, 복습 30분. 근거가 있으면 아래 단원별 계산(#184).
+      const questionMinutes = (q: QuestionItem) => minuteOverrides.get(q.question_id) ?? INITIAL_TASK_POLICY.questionMinutes;
+      const weeksOf = new Map(prefs.unit_workloads.map((w) => [w.unit_id, w.weeks]));
       const setMap = new Map(ctx.problemSets.map((p) => [p.problem_set_id, p]));
       const examSetIds = new Set(prefs.exam_set_ids);
       const questionText = (qs: QuestionItem[]) => qs.map((q) => `${q.label}번`).join(", ");
@@ -219,12 +233,50 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
         const allUnitIds = units.map((u) => u.unit_id);
         const lastLearn = new Map<string, string>();
 
+        // #184 단원별 시간: 강의에서 다룬 주 수의 비율로 계산한다. 근거가 없는 단원은 과목 평균(= 기본 60분)으로 본다.
+        const P = INITIAL_TASK_POLICY;
+        const known = units.map((u) => weeksOf.get(u.unit_id)).filter((w): w is number => w !== undefined);
+        const avgWeeks = known.length ? known.reduce((a, b) => a + b, 0) / known.length : undefined;
+        const round10 = (m: number) => Math.round(m / P.minuteStep) * P.minuteStep;
+        const learnMinutesOf = (unitId: string) => {
+          const w = weeksOf.get(unitId);
+          if (w === undefined || avgWeeks === undefined) return P.learnMinutes;
+          return Math.min(P.learnMaxMinutes, Math.max(P.learnMinMinutes, round10(P.learnMinutes * (w / avgWeeks))));
+        };
+        const reviewMinutesOf = (unitId: string) => weeksOf.has(unitId)
+          ? Math.min(P.maxMinutes, Math.max(P.reviewMinMinutes, round10(learnMinutesOf(unitId) * P.reviewRatio)))
+          : P.reviewMinutes;
+        const missing = units.filter((u) => !weeksOf.has(u.unit_id));
+        if (missing.length) {
+          diagnostics.push({ code: "NO_WORKLOAD", scope_id: course.course_id, unit_ids: missing.map((u) => u.unit_id),
+            message: known.length
+              ? `${course.name}: 다음 중단원은 강의계획서에 분량 정보가 없어 기본 시간(학습 ${P.learnMinutes}분·복습 ${P.reviewMinutes}분)으로 잡았습니다 — ${missing.map((u) => u.name).join(", ")}`
+              : `${course.name}: 분량 정보가 없어 모든 중단원을 기본 시간(학습 ${P.learnMinutes}분·복습 ${P.reviewMinutes}분)으로 잡았습니다.` });
+        }
+        /** 60분을 넘는 학습은 10분 단위로 고르게 나눈다 (예: 90분 → 50+40분) */
+        const splitMinutes = (total: number) => {
+          const n = Math.ceil(total / P.maxMinutes);
+          const slots = total / P.minuteStep;
+          return Array.from({ length: n }, (_, i) => (Math.floor(slots / n) + (i < slots % n ? 1 : 0)) * P.minuteStep);
+        };
+        const learnRationale = (unitId: string, minutes: number) => {
+          const w = weeksOf.get(unitId);
+          if (w === undefined || avgWeeks === undefined) return "시험범위의 모든 중단원을 먼저 한 번씩 학습합니다.";
+          const avg = Math.round(avgWeeks * 10) / 10;
+          return `시험범위의 모든 중단원을 먼저 한 번씩 학습합니다. 강의에서 ${w}주 다룬 단원이라 ${minutes}분으로 잡았습니다(과목 평균 ${avg}주 = ${P.learnMinutes}분 기준).`;
+        };
+
         // ① 학습: 시험범위의 모든 중단원. 기출·복습은 이 과목의 모든 중단원을 선행조건으로 갖는다.
         for (const unit of units) {
-          const parts = unitPrefs.get(unit.unit_id)?.learning_parts ?? [{ instruction_text: `${unit.name} — 개념과 예제 학습`, estimated_minutes: 60 }];
+          const total = learnMinutesOf(unit.unit_id);
+          const pieces = splitMinutes(total);
+          const parts = unitPrefs.get(unit.unit_id)?.learning_parts ?? pieces.map((minutes, i) => ({
+            instruction_text: `${unit.name} — 개념과 예제 학습${pieces.length > 1 ? ` (${i + 1}/${pieces.length})` : ""}`,
+            estimated_minutes: minutes,
+          }));
           for (const part of parts) {
             const t = add(course.course_id, "LEARN", "CORE", [{ kind: "UNIT", id: unit.unit_id }], [],
-              part.instruction_text, part.estimated_minutes, "시험범위의 모든 중단원을 먼저 한 번씩 학습합니다.");
+              part.instruction_text, part.estimated_minutes, learnRationale(unit.unit_id, total));
             groups.push({ task_id: t.task_id, kind: "LEARN", unit_id: unit.unit_id });
             lastLearn.set(unit.unit_id, t.task_id);
           }
@@ -282,7 +334,7 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
             if (round > reviewCountOf(unit.unit_id)) continue;
             const practice = round === 1 ? practiceByUnit.get(unit.unit_id) : undefined;
             const t = add(course.course_id, "REVIEW", "EXTRA", [{ kind: "UNIT", id: unit.unit_id }], allUnitIds,
-              `${unit.name} — 핵심 개념 요약·재학습 (${round}차 복습)${practice ? ` · 연습문제: ${practice.join(" / ")}` : ""}`, 30,
+              `${unit.name} — 핵심 개념 요약·재학습 (${round}차 복습)${practice ? ` · 연습문제: ${practice.join(" / ")}` : ""}`, reviewMinutesOf(unit.unit_id),
               round === 1 ? `${usedQuestions.length ? "전체 학습과 기출문제풀이" : "전체 학습"} 뒤 남은 시간에 하는 기본 복습입니다. 가용시간에 따라 보류될 수 있습니다.`
                 : unitPrefs.get(unit.unit_id)?.review_count ? "구성 의견에서 요청한 추가 복습입니다."
                 : round <= INTENSITY_REVIEW_COUNT.STANDARD ? "1차 복습 뒤 간격을 두고 다시 보는 기본 2차 복습입니다. 가용시간에 따라 보류될 수 있습니다."

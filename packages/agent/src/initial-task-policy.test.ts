@@ -285,6 +285,72 @@ describe("복습 횟수와 학습 분할", () => {
   });
 });
 
+describe("단원별 예상시간: 강의에서 다룬 주 수의 비율 (#184)", () => {
+  const minutesOf = (r: InitialTaskPreview, kind: string, unitId: string) => {
+    const ids = new Set(groupsOf(r, kind, unitId).map((g) => g.task_id));
+    return r.plan.meta.filter((m) => ids.has(m.task_id)).map((m) => m.estimated_minutes);
+  };
+
+  it("주 수 3·1·2(평균 2) → 학습 90·30·60분, 복습은 학습의 절반(20~60분)이고 60분 넘는 학습은 고르게 나눈다", async () => {
+    const r = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { unit_workloads: [
+      { unit_id: "u1", weeks: 3 }, { unit_id: "u2", weeks: 1 }, { unit_id: "u3", weeks: 2 },
+    ] }, intensity: "FOCUSED" });
+    expect(minutesOf(r, "LEARN", "u1")).toEqual([50, 40]);
+    expect(minutesOf(r, "LEARN", "u2")).toEqual([30]);
+    expect(minutesOf(r, "LEARN", "u3")).toEqual([60]);
+    expect(minutesOf(r, "REVIEW", "u1")).toEqual([50]);
+    expect(minutesOf(r, "REVIEW", "u2")).toEqual([20]);
+    expect(minutesOf(r, "REVIEW", "u3")).toEqual([30]);
+    const learnU1 = tasksOf(r, "LEARN", "u1");
+    expect(r.plan.meta.find((m) => m.task_id === learnU1[0]!.task_id)!.instruction_text).toContain("(1/2)");
+    expect(r.plan.meta.find((m) => m.task_id === learnU1[0]!.task_id)!.rationale).toContain("강의에서 3주 다룬 단원이라 90분");
+    // 나눈 학습 뒤의 1차 복습은 마지막 학습 조각을 기준으로 삼는다
+    expect(tasksOf(r, "REVIEW", "u1")[0]!.review_anchor_task_id).toBe(learnU1.at(-1)!.task_id);
+    expect(r.diagnostics.some((d) => d.code === "NO_WORKLOAD")).toBe(false);
+  });
+
+  it("짧은 단원은 학습 30분·복습 20분 아래로, 긴 단원의 복습은 60분 위로 가지 않는다", async () => {
+    // 평균 7.33주: 20주 단원 164분 → 160분(60+50+50), 1주 단원 8분 → 하한 30분
+    const r = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { unit_workloads: [
+      { unit_id: "u1", weeks: 20 }, { unit_id: "u2", weeks: 1 }, { unit_id: "u3", weeks: 1 },
+    ] }, intensity: "FOCUSED" });
+    expect(minutesOf(r, "LEARN", "u1")).toEqual([60, 50, 50]);
+    expect(minutesOf(r, "LEARN", "u2")).toEqual([30]);
+    expect(minutesOf(r, "REVIEW", "u1")).toEqual([60]);
+    expect(minutesOf(r, "REVIEW", "u2")).toEqual([20]);
+  });
+
+  it("근거가 없으면 지금과 같은 기본 시간(학습 60·복습 30)이고 안내한다", async () => {
+    const r = await createInitialTaskPreviewer().preview(policyFixture(), { intensity: "FOCUSED" });
+    for (const u of ["u1", "u2", "u3"]) {
+      expect(minutesOf(r, "LEARN", u)).toEqual([60]);
+      expect(minutesOf(r, "REVIEW", u)).toEqual([30]);
+    }
+    expect(r.diagnostics).toContainEqual(expect.objectContaining({ code: "NO_WORKLOAD", scope_id: "ai", unit_ids: ["u1", "u2", "u3"] }));
+  });
+
+  it("일부 단원만 근거가 있으면 나머지는 과목 평균(= 60분)으로 보고, 그 단원을 안내한다", async () => {
+    const r = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: { unit_workloads: [
+      { unit_id: "u1", weeks: 4 }, { unit_id: "u2", weeks: 2 },
+    ] }, intensity: "FOCUSED" });
+    expect(minutesOf(r, "LEARN", "u1")).toEqual([40, 40]);
+    expect(minutesOf(r, "LEARN", "u2")).toEqual([40]);
+    expect(minutesOf(r, "LEARN", "u3")).toEqual([60]);
+    expect(r.diagnostics).toContainEqual(expect.objectContaining({ code: "NO_WORKLOAD", unit_ids: ["u3"] }));
+  });
+
+  it("직접 지정한 학습 분할이 주 수 계산보다 우선하고, 잘못된 근거는 거부한다", async () => {
+    const r = await createInitialTaskPreviewer().preview(policyFixture(), { preferences: {
+      unit_workloads: [{ unit_id: "u1", weeks: 5 }],
+      units: [{ unit_id: "u1", learning_parts: [{ instruction_text: "한 번에", estimated_minutes: 50 }] }],
+    }, intensity: "FOCUSED" });
+    expect(minutesOf(r, "LEARN", "u1")).toEqual([50]);
+    const planner = createInitialTaskPreviewer();
+    await expect(planner.preview(policyFixture(), { preferences: { unit_workloads: [{ unit_id: "missing", weeks: 1 }] } })).rejects.toThrow("존재하지 않는 참조");
+    await expect(planner.preview(policyFixture(), { preferences: { unit_workloads: [{ unit_id: "u1", weeks: 0 }] } })).rejects.toBeInstanceOf(AgentInputError);
+  });
+});
+
 describe("입력·참조 검증과 자연어 해석 연결점", () => {
   it("존재하지 않는 단원·자료·문항 설정을 거부한다", async () => {
     const planner = createInitialTaskPreviewer();

@@ -3,20 +3,22 @@
  *
  * - 외부 AI 텍스트 해석(F02·F03)을 Gemini로 한다. 응답은 JSON 스키마로 형식을 지정하고 zod로 다시 확인한다.
  * - ID는 모델이 아니라 코드가 만든다. 결과는 바깥의 withValidation(zod + validatePlanData)을 한 번 더 통과한다.
- * - 최초 과업(F04)은 규칙 기반 정책, 추가 요청(F09)은 아직 mock이다.
+ * - 최초 과업(F04)은 규칙 기반 정책이다. 사용자 추가 요청(F09)은 결정 #172로 제거했다.
  *
  * 구현 가정(#164 운영 한도 결정 전): 요청당 타임아웃 30초, 429·5xx·네트워크 오류만 1번 다시 시도,
  *   붙여넣은 텍스트는 최대 50,000자, 응답 최대 8,192토큰. 키와 원문은 기록하지 않는다.
+ * - 다시 시도해도 실패하면 종류별로 던진다(#198): 시간 초과 → AgentTimeoutError, 네트워크·429·5xx → AgentUnavailableError,
+ *   그 밖의 HTTP 오류(키·요청 형식 문제) → 일반 Error. 결과에는 토큰 사용량(usage)을 싣는다.
  * - 실제 실라버스(#166): 강의계획서 파일(PDF·이미지)·텍스트를 직접 읽는다. 파일은 요청 본문에 함께 보내고(inline),
  *   시험범위 입력 → 계획서에 적힌 범위 → 전체 순서로 범위를 정한다. 파일 요청은 시간이 더 걸려 타임아웃 90초(구현 가정).
- * TODO(LLM 파트): 추가 요청(F09)과 최초 생성 전 자연어 요청(interpretRequest, #105) 연결.
+ * TODO(LLM 파트): 최초 생성 전 자연어 요청(interpretRequest, #105) 연결.
  */
 import { randomUUID } from "node:crypto";
 import type { Chapter, Course, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
 import { z } from "zod";
 import { createRuleBasedAgent } from "./rule-based";
-import type { ParseProblemListResult, ParseSyllabusResult, PlanContext, SwanAgent, SyllabusFile } from "./types";
-import { AgentInputError, AgentOutputError } from "./validated";
+import type { AgentUsage, ParseProblemListResult, ParseSyllabusResult, PlanContext, SwanAgent, SyllabusFile, UnitWorkload } from "./types";
+import { AgentInputError, AgentOutputError, AgentTimeoutError, AgentUnavailableError } from "./validated";
 
 /** #5에서 정한 모델. `gemini-3.5-flash`는 다른 모델(3.6 Flash)로 넘어가므로 쓰지 않는다. */
 export const GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite";
@@ -32,14 +34,35 @@ export interface GeminiClientOptions {
 
 type Step = AgentOutputError["step"];
 
+interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
+}
+interface GeminiResponse {
+  candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[];
+  usageMetadata?: GeminiUsageMetadata;
+}
+
+/** Gemini usageMetadata → 토큰 사용량. 응답에 없으면 undefined */
+export function usageFromMetadata(model: string, m: GeminiUsageMetadata | undefined): AgentUsage | undefined {
+  if (!m) return undefined;
+  const count = (n: number | undefined) => (Number.isInteger(n) && n! > 0 ? n! : 0);
+  const input = count(m.promptTokenCount);
+  const output = count(m.candidatesTokenCount) + count(m.thoughtsTokenCount);
+  return { model, input_tokens: input, output_tokens: output, total_tokens: count(m.totalTokenCount) || input + output };
+}
+
 /** JSON 스키마로 응답 형식을 지정해 Gemini를 한 번 부르고, zod로 다시 확인한 값을 돌려준다. */
 export function createGeminiClient(opts: GeminiClientOptions) {
   if (!opts.apiKey) throw new Error("GEMINI_API_KEY가 비어 있습니다. 저장소 루트 .env에 키를 넣으세요");
   const model = opts.model || GEMINI_DEFAULT_MODEL;
   const doFetch = opts.fetch ?? fetch;
 
-  async function call(body: unknown, timeoutMs: number): Promise<unknown> {
+  async function call(body: unknown, timeoutMs: number): Promise<GeminiResponse> {
     for (let attempt = 0; ; attempt++) {
+      const last = attempt >= GEMINI_LIMITS.retries;
       let res: Response;
       try {
         res = await doFetch(`${API_BASE}/${model}:generateContent`, {
@@ -48,31 +71,38 @@ export function createGeminiClient(opts: GeminiClientOptions) {
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(timeoutMs),
         });
+        // 본문을 받는 도중에도 시간이 넘을 수 있어 같은 try 안에서 읽는다
+        if (res.ok) return (await res.json()) as GeminiResponse;
       } catch (e) {
-        if (attempt < GEMINI_LIMITS.retries) continue;
-        throw new Error(`Gemini 호출 실패(네트워크·시간 초과): ${(e as Error).message}`);
+        if (!last) continue;
+        if ((e as Error)?.name === "TimeoutError") {
+          throw new AgentTimeoutError(`Gemini 응답이 ${timeoutMs / 1000}초 안에 오지 않았습니다`, timeoutMs);
+        }
+        throw new AgentUnavailableError(`Gemini 호출 실패(네트워크): ${(e as Error)?.message ?? String(e)}`);
       }
-      if (res.ok) return res.json();
-      if ((res.status === 429 || res.status >= 500) && attempt < GEMINI_LIMITS.retries) continue;
+      const retryable = res.status === 429 || res.status >= 500;
+      if (retryable && !last) continue;
       const detail = await res.json().then((d: { error?: { status?: string; message?: string } }) => d.error, () => undefined);
-      throw new Error(`Gemini 호출 실패(HTTP ${res.status}${detail?.status ? ` ${detail.status}` : ""}): ${(detail?.message ?? "").slice(0, 200)}`);
+      const message = `Gemini 호출 실패(HTTP ${res.status}${detail?.status ? ` ${detail.status}` : ""}): ${(detail?.message ?? "").slice(0, 200)}`;
+      throw retryable ? new AgentUnavailableError(message, res.status) : new Error(message);
     }
   }
 
   return {
     model,
-    /** files가 있으면 텍스트 앞에 파일(PDF·이미지)을 함께 보낸다 */
-    async generateJson<T>(step: Step, schema: z.ZodType<T>, system: string, user: string, files: SyllabusFile[] = []): Promise<T> {
+    /** files가 있으면 텍스트 앞에 파일(PDF·이미지)을 함께 보낸다. 확인한 값과 토큰 사용량(#198)을 돌려준다 */
+    async generateJson<T>(step: Step, schema: z.ZodType<T>, system: string, user: string, files: SyllabusFile[] = []): Promise<{ value: T; usage?: AgentUsage }> {
       const { $schema: _, ...jsonSchema } = z.toJSONSchema(schema) as Record<string, unknown>;
       const fileParts = files.map((f) => ({ inlineData: { mimeType: f.mime_type, data: Buffer.from(f.data).toString("base64") } }));
       const data = (await call({
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ role: "user", parts: [...fileParts, { text: user }] }],
         generationConfig: { responseMimeType: "application/json", responseJsonSchema: jsonSchema, maxOutputTokens: GEMINI_LIMITS.maxOutputTokens },
-      }, files.length ? GEMINI_LIMITS.fileTimeoutMs : GEMINI_LIMITS.timeoutMs)) as { candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
+      }, files.length ? GEMINI_LIMITS.fileTimeoutMs : GEMINI_LIMITS.timeoutMs));
+      const usage = usageFromMetadata(model, data.usageMetadata);
       const candidate = data.candidates?.[0];
       const text = (candidate?.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
-      const fail = (message: string) => new AgentOutputError(step, [{ code: "SCHEMA", message }]);
+      const fail = (message: string) => new AgentOutputError(step, [{ code: "SCHEMA", message }], usage);
       if (!text) throw fail(`모델 응답이 비어 있습니다 (finishReason: ${candidate?.finishReason ?? "없음"})`);
       let json: unknown;
       try {
@@ -82,7 +112,7 @@ export function createGeminiClient(opts: GeminiClientOptions) {
       }
       const parsed = schema.safeParse(json);
       if (!parsed.success) throw fail(`모델 응답 형식 오류: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(" / ")}`);
-      return parsed.data;
+      return { value: parsed.data, ...(usage ? { usage } : {}) };
     },
   };
 }
@@ -96,7 +126,11 @@ const SyllabusOutput = z.object({
 });
 /** 실제 실라버스 직접 해석: 어느 근거로 시험범위를 정했는지 함께 받는다 */
 const SyllabusReadOutput = SyllabusOutput.extend({
+  // #184: 중단원이 진도표의 몇 주차 행에 나오는지(사실)만 받는다. 주 수 나눗셈·시간은 코드가 계산한다. 없으면 빈 배열
+  chapters: z.array(z.object({ name: Name, units: z.array(z.object({ name: Name, week_numbers: z.array(z.number()) })) })),
   scope_source: z.enum(["USER_INPUT", "DOCUMENT", "WHOLE_COURSE"]),
+  /** 원문에 대단원(장·Part 등 상위 구분)이 적혀 있었는지. false면 코드가 과목명 한 묶음으로 정한다 */
+  chapters_in_source: z.boolean(),
 });
 const ProblemListOutput = z.object({
   problem_sets: z.array(z.object({
@@ -118,17 +152,26 @@ const SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. �
 
 const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 올린 강의계획서(실라버스) 파일·텍스트를 직접 읽고, 시험범위에 해당하는 학습 내용을 대단원(chapters)과 중단원(units)으로 옮긴다.
 규칙:
-- 강의계획서의 단원명·순서를 유지한다. 주차만 나뉘어 있으면 각 주차의 학습 주제를 중단원으로 본다.
-- 대단원은 주제가 이어지는 중단원을 묶어 2~6개 정도로 만들고, 이름은 학습 주제로 짓는다(예: "탐색", "논리와 추론"). "기말고사 범위", "1장"처럼 주제가 아닌 이름은 쓰지 않는다. 계획서에 대단원이 따로 없어서 묶었으면 warnings에 "대단원은 주제가 이어지는 주차를 묶어 만들었습니다"라고 알린다.
+- 먼저 진도표가 어떤 방식으로 적혀 있는지 본다. 강의계획서의 순서를 유지한다.
+- (가) 교재의 장·절 번호로 진도가 적혀 있으면(예: "Chapter 1 (Vectors and matrices), sections 1, 2, 4, 5", "3.2 극한") 장이 대단원, 절이 중단원이다. chapters_in_source는 true.
+  - 대단원 이름: 원문의 장 표기에 장 제목이 있으면 번호 옆에 붙인다(예: "Chapter 1 Vectors and matrices"). 제목이 없으면 번호만 쓴다(예: "Chapter 3"). 원문에 장 표기 없이 절 번호만 있으면 "1장"처럼 장 번호만 쓴다.
+  - 중단원 이름: "장번호.절번호"로 쓰고, 원문에 그 절의 제목이 있으면 번호 옆에 붙인다(예: 제목 없음 "1.2", 제목 있음 "1.2 Partial derivatives"). 절이 범위로 적혀 있으면(예: "sections 1–3") 그 사이 절을 하나씩 넣는다.
+  - 절 없이 장만 적힌 주차는 그 장 이름 그대로 중단원 하나를 그 대단원 아래에 넣는다.
+  - 진도표에 적힌 절만 넣는다. 번호가 건너뛰어도(예: "sections 1, 2, 4, 5") 빠진 절(1.3)은 넣지 않는다. 범위 표기일 때만 사이를 채운다.
+  - 같은 장·절이 여러 주차에 나뉘어 나와도 한 번만 넣는다. 원문에 없는 장·절 제목을 교재 지식으로 채우지 않는다.
+- (나) 장·절 번호 없이 주차마다 학습 주제 이름만 있으면 그 주제가 중단원이다.
+  - 대단원: 원문에 중단원보다 한 단계 위의 이름 있는 구분(예: Part·단원군)이 명시되어 있으면 그 구분과 이름을 원문 그대로 쓰고 chapters_in_source는 true. 없으면 대단원을 새로 만들거나 주제별로 묶지 말고, 모든 중단원을 대단원 하나에 순서대로 넣고 chapters_in_source는 false(그 대단원 이름은 코드가 정한다).
+  - 주차 행 전체를 중단원 이름으로 쓰지 않는다.
 - 학습 단원에 넣지 않는 것: 강의 소개·오리엔테이션, 행정 안내, 출석·평가 방법, 휴강, 시험 주차 자체, 과제 공지.
 - 자료에 없는 내용을 그 과목의 일반 지식으로 보충하지 않는다. 읽을 수 없거나 서로 맞지 않는 부분은 warnings에 적는다.
-- 단원 이름은 원문 주제의 핵심 제목만 쓴다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수·교재 장 번호는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색").
+- 단원 이름의 제목 부분은 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자를 고치지 않는다. (가)의 장 제목을 감싼 괄호만 벗겨 번호 옆에 붙인다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색"). (나)에서는 교재 장 번호도 뺀다.
 - 시험범위 결정:
   1. 사용자가 적은 "시험범위"가 있으면 그 범위 안의 단원만 넣고 scope_source는 USER_INPUT. "기말고사"처럼 시험 이름만 적었으면 계획서에 적힌 그 시험의 범위를 쓴다.
   2. 사용자가 적지 않았고 계획서에 시험이 하나뿐이면 그 범위를 따르고 DOCUMENT.
   3. 사용자가 적지 않았는데 계획서에 시험이 여러 개(중간·기말 등)라 어느 시험인지 알 수 없거나, 범위가 아예 없으면 고르지 말고 WHOLE_COURSE. 이때는 시험 주차 앞뒤를 가리지 않고 첫 주부터 마지막 주까지 모든 학습 주제를 빠짐없이 넣는다(중간고사 뒤의 주제도 포함). 시험이 여러 개였다면 warnings에 "강의계획서에 중간·기말 범위가 따로 있어 어느 시험인지 정하지 않았습니다"처럼 알린다.
 - 사용자가 적은 범위가 계획서와 맞지 않거나 애매하면 가장 그럴듯하게 고르고, warnings에 어떻게 해석했는지 적는다.
 - 여러 파일이 있으면 함께 읽고 같은 단원을 두 번 넣지 않는다.
+- week_numbers: 각 중단원이 진도표의 몇 주차 행에 나오는지 주차 번호를 모두 적는다(예: 3주차와 4주차에 나오면 [3, 4], 1주차에 다른 절과 함께 나오면 [1]). 진도표가 없거나 주차를 알 수 없으면 빈 배열로 두고 추측하지 않는다. 주 수를 나누거나 걸리는 시간(분)을 계산하지 않는다(코드가 한다).
 - warnings는 한국어 한 문장씩. 없으면 빈 배열.`;
 
 const PROBLEM_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 붙여넣은 외부 AI의 문제 목록 텍스트를 문제 자료(problem_sets)와 문항(questions)으로 옮긴다.
@@ -152,12 +195,27 @@ const unitsOfCourse = (ctx: PlanContext, courseId: string) => {
   return ctx.units.filter((u) => chapterIds.has(u.chapter_id)).sort((a, b) => a.display_order - b.display_order);
 };
 
+/**
+ * 단원별 주 수 = 그 단원이 나온 주차마다 (1 ÷ 그 주차에 함께 나온 단원 수)의 합 (#184).
+ * 예: 1주차에 1.1·1.2·1.4·1.5가 함께 나오면 각각 0.25주. 모델은 주차 번호(사실)만 내고 나눗셈은 코드가 한다.
+ * 모델이 주 수를 직접 세게 하면 실행마다 달라지고, 한 주에 여러 절을 다루는 경우를 자주 틀렸다.
+ */
+export function workloadsFromWeekNumbers(units: StudyUnit[], weekNumbers: number[][]): UnitWorkload[] {
+  const weeksOfUnit = units.map((_, i) => [...new Set((weekNumbers[i] ?? []).filter((w) => Number.isInteger(w) && w >= 1))]);
+  const unitsInWeek = new Map<number, number>();
+  for (const ws of weeksOfUnit) for (const w of ws) unitsInWeek.set(w, (unitsInWeek.get(w) ?? 0) + 1);
+  return units.flatMap((u, i) => {
+    const weeks = Math.round(weeksOfUnit[i]!.reduce((sum, w) => sum + 1 / unitsInWeek.get(w)!, 0) * 100) / 100;
+    return weeks > 0 ? [{ unit_id: u.unit_id, weeks: Math.min(weeks, 52) }] : [];
+  });
+}
+
 export interface GeminiAgentOptions {
   client: GeminiClient;
   newId?: (prefix: string) => string;
 }
 
-/** 해석(F02·F03)은 Gemini, 최초 과업(F04)은 규칙 기반 정책, 추가 요청(F09)은 아직 mock. */
+/** 해석(F02·F03)은 Gemini, 최초 과업(F04)은 규칙 기반 정책. */
 export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
   const newId = opts.newId ?? ((prefix: string) => `${prefix}_${randomUUID()}`);
   const base = createRuleBasedAgent({ newId });
@@ -184,10 +242,10 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
 
     async parseSyllabus(course, kind, text, ctx): Promise<ParseSyllabusResult> {
       requireLength(text);
-      const out = await opts.client.generateJson("parseSyllabus", SyllabusOutput, SYLLABUS_SYSTEM, `과목: ${course.name}\n\n${text}`);
+      const { value: out, usage } = await opts.client.generateJson("parseSyllabus", SyllabusOutput, SYLLABUS_SYSTEM, `과목: ${course.name}\n\n${text}`);
       const { chapters, units, warnings } = toSyllabus(course, ctx, out);
       if (kind === "PSEUDO_SYLLABUS") warnings.push("가상 실라버스(짭라버스)에서 만든 학습범위입니다. 실제 강의계획서와 다를 수 있습니다");
-      return { chapters, units, warnings };
+      return { chapters, units, warnings, ...(usage ? { usage } : {}) };
     },
 
     async readSyllabus(course, input, ctx): Promise<ParseSyllabusResult> {
@@ -199,14 +257,24 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         input.files.length ? `올린 파일: ${names}` : "",
         input.text?.trim() ? `붙여넣은 강의계획서 텍스트:\n${input.text.trim()}` : "",
       ].filter(Boolean).join("\n\n");
-      const out = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
-      const { chapters, units, warnings } = toSyllabus(course, ctx, out);
+      const { value: out, usage } = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
+      // 원문에 대단원이 없으면 모델이 묶은 방식·이름을 쓰지 않고, 과목명 한 묶음으로 정한다.
+      // 같은 파일을 여러 번 넣어도 대단원이 매번 달라지던 문제(#166) 때문. 중단원 순서는 그대로 둔다.
+      const grouped = out.chapters_in_source ? out : {
+        ...out,
+        chapters: [{ name: course.name, units: out.chapters.flatMap((c) => c.units) }],
+      };
+      const { chapters, units, warnings } = toSyllabus(course, ctx, grouped);
+      // toSyllabus는 중단원이 없는 대단원을 건너뛰므로, 같은 순서로 펼쳐 단원 ID와 주차 번호를 짝짓는다
+      const sourceUnits = grouped.chapters.filter((c) => c.units.length).flatMap((c) => c.units);
+      const workloads = workloadsFromWeekNumbers(units, sourceUnits.map((u) => u.week_numbers));
+      if (!out.chapters_in_source && units.length) warnings.push(`강의계획서에 대단원 구분이 없어 중단원을 '${course.name}' 한 묶음으로 넣었습니다`);
       if (out.scope_source === "WHOLE_COURSE") {
         warnings.push("시험범위를 정하지 못해 강의계획서의 학습 단원을 모두 넣었습니다. 시험범위 칸에 '기말고사'·'3~7주차'처럼 적으면 그 범위만 넣습니다");
       } else if (out.scope_source === "DOCUMENT" && !scope) {
         warnings.push("강의계획서에 적힌 시험범위를 따랐습니다");
       }
-      return { chapters, units, warnings };
+      return { chapters, units, warnings, ...(workloads.length ? { workloads } : {}), ...(usage ? { usage } : {}) };
     },
 
     async parseProblemList(course, text, ctx): Promise<ParseProblemListResult> {
@@ -217,7 +285,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
       }
       const refs = new Map(units.map((u, i) => [`U${i + 1}`, u.unit_id]));
       const unitList = units.map((u, i) => `U${i + 1}: ${u.name}`).join("\n");
-      const out = await opts.client.generateJson("parseProblemList", ProblemListOutput, PROBLEM_SYSTEM,
+      const { value: out, usage } = await opts.client.generateJson("parseProblemList", ProblemListOutput, PROBLEM_SYSTEM,
         `과목: ${course.name}\n\n중단원 목록:\n${unitList}\n\n문제 목록 텍스트:\n${text}`);
 
       const problemSets: ProblemSet[] = [];
@@ -250,7 +318,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         problemSets.push(problemSet);
         questions.push(...kept);
       }
-      return { problemSets, questions, warnings };
+      return { problemSets, questions, warnings, ...(usage ? { usage } : {}) };
     },
   };
 }

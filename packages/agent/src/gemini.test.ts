@@ -1,18 +1,31 @@
 import { Course } from "@swan/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { createGeminiAgent, createGeminiClient, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS } from "./gemini";
-import { AgentInputError, AgentOutputError, createSwanAgent, type PlanContext, withValidation } from "./index";
+import { createGeminiAgent, createGeminiClient, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
+import {
+  AgentInputError,
+  AgentOutputError,
+  AgentTimeoutError,
+  AgentUnavailableError,
+  createSwanAgent,
+  type PlanContext,
+  type SwanAgent,
+  withValidation,
+} from "./index";
 
 const ai = Course.parse({ course_id: "c-ai", name: "인공지능", exam_date: "2026-12-10" });
 const empty = (): PlanContext => ({ courses: [ai], chapters: [], units: [], problemSets: [], questions: [] });
 
-/** Gemini generateContent 응답 모양의 가짜 fetch. 실제 API를 부르지 않는다. */
-function fakeFetch(...bodies: (unknown | { status: number; body?: unknown })[]) {
+/**
+ * Gemini generateContent 응답 모양의 가짜 fetch. 실제 API를 부르지 않는다.
+ * 항목: 모델 JSON 객체 | { status, body } (HTTP 오류) | 함수 (던지면 네트워크·시간 초과, Response를 돌려도 됨)
+ */
+function fakeFetch(...bodies: (unknown | { status: number; body?: unknown } | (() => Response))[]) {
   const calls: { url: string; init: RequestInit }[] = [];
   let i = 0;
   const fn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), init: init! });
     const next = bodies[Math.min(i++, bodies.length - 1)] as { status?: number; body?: unknown };
+    if (typeof next === "function") return (next as () => Response)();
     if (next && typeof next.status === "number") return new Response(JSON.stringify(next.body ?? {}), { status: next.status });
     return new Response(JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(next) }] } }] }), { status: 200 });
   });
@@ -55,6 +68,95 @@ describe("Gemini 클라이언트 (#164)", () => {
     const badKey = agentWith({ status: 400, body: { error: { status: "INVALID_ARGUMENT", message: "API key not valid" } } });
     await expect(badKey.agent.parseSyllabus(ai, "SYLLABUS", "x", empty())).rejects.toThrow("HTTP 400");
     expect(badKey.calls).toHaveLength(1);
+  });
+
+  it("다시 시도해도 429·5xx면 '잠깐 안 됨'(재시도 가능)으로 나눠 던진다 (#198)", async () => {
+    const quota = agentWith({ status: 429 }, { status: 429, body: { error: { status: "RESOURCE_EXHAUSTED", message: "quota" } } });
+    const e429 = await quota.agent.parseSyllabus(ai, "SYLLABUS", "x", empty()).catch((e: unknown) => e);
+    expect(e429).toBeInstanceOf(AgentUnavailableError);
+    expect(e429).toMatchObject({ code: "AGENT_UNAVAILABLE", retryable: true, status: 429 });
+    const down = agentWith({ status: 503 }, { status: 500 });
+    expect(await down.agent.parseSyllabus(ai, "SYLLABUS", "x", empty()).catch((e: unknown) => e)).toMatchObject({ status: 500 });
+    // 키·요청 형식 문제는 다시 시도해도 소용없는 우리 쪽 설정 문제라 일반 Error
+    const badKey = agentWith({ status: 400, body: { error: { status: "INVALID_ARGUMENT", message: "API key not valid" } } });
+    const e400 = await badKey.agent.parseSyllabus(ai, "SYLLABUS", "x", empty()).catch((e: unknown) => e);
+    expect(e400).toBeInstanceOf(Error);
+    expect(e400).not.toBeInstanceOf(AgentUnavailableError);
+    expect(e400).not.toBeInstanceOf(AgentTimeoutError);
+  });
+
+  it("네트워크 오류는 한 번 다시 시도하고, 그래도 실패하면 '잠깐 안 됨'으로 던진다 (#198)", async () => {
+    const offline = () => {
+      throw new TypeError("fetch failed");
+    };
+    const recovered = agentWith(offline, { chapters: [{ name: "탐색", units: [{ name: "A" }] }], warnings: [] });
+    await expect(recovered.agent.parseSyllabus(ai, "SYLLABUS", "x", empty())).resolves.toBeTruthy();
+    const failed = agentWith(offline, offline);
+    const err = await failed.agent.parseSyllabus(ai, "SYLLABUS", "x", empty()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect(err).toMatchObject({ status: null, retryable: true });
+    expect(failed.calls).toHaveLength(1 + GEMINI_LIMITS.retries);
+  });
+
+  it("시간 초과는 한 번 다시 시도하고, 그래도 넘으면 시간 초과로 던진다 (#198)", async () => {
+    const slow = () => {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    };
+    const { agent, calls } = agentWith(slow, slow);
+    const err = await agent.parseSyllabus(ai, "SYLLABUS", "x", empty()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AgentTimeoutError);
+    expect(err).toMatchObject({ code: "AGENT_TIMEOUT", retryable: true, timeoutMs: GEMINI_LIMITS.timeoutMs });
+    expect(calls).toHaveLength(1 + GEMINI_LIMITS.retries);
+    // 파일을 읽는 요청은 더 긴 시간 상한
+    const file = agentWith(slow, slow);
+    const input = { files: [{ name: "계획서.pdf", mime_type: "application/pdf" as const, data: new Uint8Array([1]) }] };
+    expect(await file.agent.readSyllabus(ai, input, empty()).catch((e: unknown) => e)).toMatchObject({ timeoutMs: GEMINI_LIMITS.fileTimeoutMs });
+  });
+
+  it("결과에 토큰 사용량을 싣는다. 생각 토큰은 출력에 더한다 (#198)", async () => {
+    const usageMetadata = { promptTokenCount: 1200, candidatesTokenCount: 300, thoughtsTokenCount: 50, totalTokenCount: 1550 };
+    const reply = (json: unknown) => () =>
+      new Response(JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(json) }] } }], usageMetadata }));
+    const expected = { model: GEMINI_DEFAULT_MODEL, input_tokens: 1200, output_tokens: 350, total_tokens: 1550 };
+
+    const syllabus = agentWith(reply({ chapters: [{ name: "탐색", units: [{ name: "A" }] }], warnings: [] }));
+    const parsed = await syllabus.agent.parseSyllabus(ai, "SYLLABUS", "x", empty());
+    expect(parsed.usage).toEqual(expected);
+
+    const read = agentWith(reply({ chapters_in_source: true, scope_source: "USER_INPUT", chapters: [{ name: "탐색", units: [{ name: "A", week_numbers: [1] }] }], warnings: [] }));
+    expect((await read.agent.readSyllabus(ai, { files: [], text: "1주 탐색" }, empty())).usage).toEqual(expected);
+
+    const ctx = { ...empty(), chapters: parsed.chapters, units: parsed.units };
+    const problems = agentWith(reply({ problem_sets: [{ label: "2025 기출", question_range_raw: "1", questions: [{ label: "1", unit_refs: ["U1"] }] }], warnings: [] }));
+    expect((await problems.agent.parseProblemList(ai, "2025 기출 1번", ctx)).usage).toEqual(expected);
+
+    // 응답에 사용량이 없으면 싣지 않는다
+    const none = agentWith({ chapters: [{ name: "탐색", units: [{ name: "A" }] }], warnings: [] });
+    expect(await none.agent.parseSyllabus(ai, "SYLLABUS", "x", empty())).not.toHaveProperty("usage");
+  });
+
+  it("사용량 계산: 빠진 값은 0, 합계가 없으면 더해서 채운다 (#198)", () => {
+    expect(usageFromMetadata("m", undefined)).toBeUndefined();
+    expect(usageFromMetadata("m", { promptTokenCount: 10, candidatesTokenCount: 4 })).toEqual({ model: "m", input_tokens: 10, output_tokens: 4, total_tokens: 14 });
+    expect(usageFromMetadata("m", {})).toEqual({ model: "m", input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  });
+
+  it("출력이 틀려 거부해도, 이미 쓴 토큰 사용량은 에러에 실어 보낸다 (#198)", async () => {
+    const usageMetadata = { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 };
+    const bad = agentWith(() =>
+      new Response(JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: '{"chapters":"아님"}' }] } }], usageMetadata })));
+    const e1 = await bad.agent.parseSyllabus(ai, "SYLLABUS", "x", empty()).catch((e: unknown) => e);
+    expect(e1).toBeInstanceOf(AgentOutputError);
+    expect((e1 as AgentOutputError).usage).toMatchObject({ input_tokens: 10, output_tokens: 2, total_tokens: 12 });
+
+    // 공통 검증(참조·소속)에서 거부된 경우도 같다
+    const usage = { model: "m", input_tokens: 5, output_tokens: 1, total_tokens: 6 };
+    const inner = {
+      parseSyllabus: async () => ({ chapters: [{ chapter_id: "ch1", course_id: "다른과목", name: "탐색" }], units: [], warnings: [], usage }),
+    } as unknown as SwanAgent;
+    const e2 = await withValidation(inner).parseSyllabus(ai, "SYLLABUS", "x", empty()).catch((e: unknown) => e);
+    expect(e2).toBeInstanceOf(AgentOutputError);
+    expect((e2 as AgentOutputError).usage).toEqual(usage);
   });
 
   it("형식이 틀린 모델 응답은 저장하지 않고 출력 오류로 알린다", async () => {
@@ -150,10 +252,15 @@ describe("앱 에이전트 선택 (LLM_PROVIDER)", () => {
 describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
   const pdf = (name = "강의계획서.pdf", bytes = 1024) => ({ name, mime_type: "application/pdf" as const, data: new Uint8Array(bytes).fill(37) });
   const png = (name = "목차.png") => ({ name, mime_type: "image/png" as const, data: new Uint8Array([137, 80, 78, 71]) });
-  const read = (scope_source: string, extra: object = {}) => ({
-    chapters: [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }],
-    warnings: [], scope_source, ...extra,
-  });
+  type ReadChapter = { name: string; units: { name: string; week_numbers?: number[] }[] };
+  const read = (scope_source: string, extra: { chapters?: ReadChapter[]; [k: string]: unknown } = {}) => {
+    const chapters = extra.chapters ?? [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }];
+    return {
+      warnings: [], scope_source, chapters_in_source: true, ...extra,
+      // 모델 응답에는 단원마다 week_numbers가 있다(없으면 빈 배열)
+      chapters: chapters.map((c) => ({ ...c, units: c.units.map((u) => ({ week_numbers: [], ...u })) })),
+    };
+  };
 
   it("파일을 본문 앞에 함께 보내고(base64), 시험범위와 파일 이름을 지시에 넣는다", async () => {
     const { agent, calls } = agentWith(read("USER_INPUT"));
@@ -174,6 +281,76 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     expect(whole.warnings).toContainEqual(expect.stringContaining("시험범위를 정하지 못해"));
     const doc = await agentWith(read("DOCUMENT")).agent.readSyllabus(ai, { files: [pdf()] }, empty());
     expect(doc.warnings).toContainEqual(expect.stringContaining("강의계획서에 적힌 시험범위"));
+  });
+
+  it("원문에 대단원이 없으면 모델이 묶은 방식을 버리고 과목명 한 묶음으로 넣는다 (같은 파일 → 같은 대단원)", async () => {
+    const { agent } = agentWith(read("USER_INPUT", {
+      chapters_in_source: false,
+      chapters: [
+        { name: "벡터와 함수", units: [{ name: "Vectors and matrices" }, { name: "Functions" }] },
+        { name: "미분", units: [{ name: "Differentiation" }] },
+      ],
+    }));
+    const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "중간고사" }, empty());
+    expect(r.chapters.map((c) => c.name)).toEqual(["인공지능"]);
+    expect(r.units.map((u) => [u.name, u.display_order])).toEqual([["Vectors and matrices", 1], ["Functions", 2], ["Differentiation", 3]]);
+    expect(r.warnings).toContainEqual(expect.stringContaining("대단원 구분이 없어"));
+  });
+
+  it("장·절 번호로 된 진도표는 장 = 대단원, 절 = 중단원이고, 제목은 번호 옆에 붙인다. 주제 이름만 있으면 지금 규칙 그대로", async () => {
+    const { agent, calls } = agentWith(read("WHOLE_COURSE", {
+      chapters: [
+        { name: "Chapter 1 Vectors and matrices", units: [{ name: "1.1" }, { name: "1.2" }] },
+        { name: "Chapter 3", units: [{ name: "3.2 Partial derivatives" }] },
+      ],
+    }));
+    const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+    expect(r.chapters.map((c) => c.name)).toEqual(["Chapter 1 Vectors and matrices", "Chapter 3"]);
+    expect(r.units.map((u) => u.name)).toEqual(["1.1", "1.2", "3.2 Partial derivatives"]);
+    const system = JSON.parse(String(calls[0]!.init.body)).systemInstruction.parts[0].text as string;
+    expect(system).toContain("장이 대단원, 절이 중단원");
+    expect(system).toContain('"1.2 Partial derivatives"');
+    expect(system).toContain("주차마다 학습 주제 이름만 있으면 그 주제가 중단원");
+  });
+
+  it("원문에 대단원이 있으면 그 구분을 그대로 쓴다", async () => {
+    const { agent } = agentWith(read("USER_INPUT"));
+    const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "기말고사" }, empty());
+    expect(r.chapters.map((c) => c.name)).toEqual(["1. 탐색"]);
+    expect(r.warnings.some((w) => w.includes("대단원 구분이 없어"))).toBe(false);
+  });
+
+  it("모델은 단원이 나온 주차 번호만 내고, 주 수는 코드가 그 주차에 함께 나온 단원 수로 나눠 계산한다 (#184)", async () => {
+    const { agent, calls } = agentWith(read("USER_INPUT", {
+      chapters: [{ name: "Chapter 1 Vectors and matrices", units: [
+        { name: "1.1", week_numbers: [1] }, { name: "1.2", week_numbers: [1] }, // 1주차에 둘이 함께 → 각 0.5주
+        { name: "1.4", week_numbers: [2, 3] }, // 2주차 혼자(1) + 3주차 둘이(0.5)
+        { name: "1.5", week_numbers: [3, 3] }, // 같은 주차를 두 번 적어도 한 번으로
+        { name: "1.8", week_numbers: [] }, // 진도표에 없음 → 근거 없음
+        { name: "1.9", week_numbers: [0, 2.5] }, // 주차가 아닌 값은 버림
+      ] }],
+    }));
+    const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+    const idOf = (name: string) => r.units.find((u) => u.name === name)!.unit_id;
+    expect(r.workloads).toEqual([
+      { unit_id: idOf("1.1"), weeks: 0.5 }, { unit_id: idOf("1.2"), weeks: 0.5 },
+      { unit_id: idOf("1.4"), weeks: 1.5 }, { unit_id: idOf("1.5"), weeks: 0.5 },
+    ]);
+    const schema = JSON.stringify(JSON.parse(String(calls[0]!.init.body)).generationConfig.responseJsonSchema);
+    expect(schema).toContain("week_numbers");
+    expect(schema).not.toContain("minutes");
+  });
+
+  it("세 단원이 한 주를 나누면 소수 둘째 자리로 맞춘다", () => {
+    const units = ["a", "b", "c"].map((id, i) => ({ unit_id: id, chapter_id: "ch", name: id, display_order: i + 1 }));
+    expect(workloadsFromWeekNumbers(units as never, [[1], [1], [1, 2]])).toEqual([
+      { unit_id: "a", weeks: 0.33 }, { unit_id: "b", weeks: 0.33 }, { unit_id: "c", weeks: 1.33 },
+    ]);
+  });
+
+  it("주 수가 하나도 없으면 workloads를 붙이지 않는다", async () => {
+    const r = await agentWith(read("USER_INPUT")).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+    expect(r.workloads).toBeUndefined();
   });
 
   it("파일 없이 붙여넣은 강의계획서 텍스트만으로도 읽는다", async () => {

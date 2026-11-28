@@ -100,7 +100,7 @@ export default function Overview() {
           <ul className="hold-list">
             {holds.map(({ course, task }) => (
               <li key={task.task_id}>
-                <Stone seed={task.task_id} size={22} fill={task.completion_percent / 100} color={courseColor(course.course_id)} hold />
+                <Stone seed={task.task_id} size={22} minutes={task.estimated_minutes} fill={task.completion_percent / 100} color={courseColor(course.course_id)} hold />
                 <div>
                   <Link href={`/run/${task.task_id}`} className="task-title">{task.instruction_text ?? task.scope_labels.join(", ")}</Link>
                   <span className="label">{course.name} · {ACTIVITY_LABEL[task.activity]} {task.round_no}차</span>
@@ -121,7 +121,7 @@ function TaskRow({ t, color }: { t: OverviewTask; color: string }) {
   const state = t.is_completed ? "완료" : `잔여 ${formatPercent(100 - t.completion_percent)}`;
   return (
     <li className={`task-item${t.is_completed ? " done" : ""}`}>
-      <Stone seed={t.task_id} size={18} fill={t.completion_percent / 100} color={color} hold={!!t.hold} memo={!!t.resume_note} />
+      <Stone seed={t.task_id} size={22} minutes={t.estimated_minutes} fill={t.completion_percent / 100} color={color} hold={!!t.hold} memo={!!t.resume_note} />
       <div className="task-main">
         <Link href={`/run/${t.task_id}`} className="task-title">
           {t.instruction_text ?? t.scope_labels.join(", ")}

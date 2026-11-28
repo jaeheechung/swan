@@ -3,6 +3,7 @@
  */
 import { applyProgress, type Course, type Task } from "@swan/contracts";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { Prisma } from "../src/generated/prisma/client";
 import {
   ConflictError,
@@ -90,6 +91,26 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect(saved.tasks.find((t) => t.task_id === "t-review")?.review_anchor_task_id).toBe("t-learn");
       expect(saved.tasks.every((t) => t.remaining_percent === 100)).toBe(true);
       expect(await repo.loadPlanData(OWNER)).toEqual(saved);
+    });
+
+    it("문항·과업의 단원 ID가 중복돼도 500이 아니라 순서를 지키며 하나로 합쳐 저장한다 (#122)", async () => {
+      const p = plan();
+      p.questions = p.questions!.map((q) => (q.question_id === "q5" ? { ...q, unit_ids: ["u2", "u1", "u2"] } : q));
+      p.tasks = p.tasks!.map((t) => (t.task_id === "t-recall" ? { ...t, required_unit_ids: ["u1", "u1", "u2"] } : t));
+      const saved = await repo.savePlanAdditions(OWNER, p);
+      expect(saved.questions.find((q) => q.question_id === "q5")?.unit_ids).toEqual(["u2", "u1"]);
+      expect(saved.tasks.find((t) => t.task_id === "t-recall")?.required_unit_ids).toEqual(["u1", "u2"]);
+    });
+
+    it("달력에 없는 시험일(2026-02-30·2026-13-01)은 다른 날짜로 저장하지 않고 400 검증 에러, 윤년 2월 29일은 통과 (#76)", async () => {
+      for (const exam_date of ["2026-02-30", "2026-13-01", "2026-02-29"]) {
+        const err = await repo.createCourse(OWNER, { name: "확률론", exam_date }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(z.ZodError);
+        expect((err as z.ZodError).issues[0]?.path).toEqual(["exam_date"]);
+        await expect(repo.updateCourse(OWNER, course.course_id, { exam_date })).rejects.toBeInstanceOf(z.ZodError);
+      }
+      expect((await repo.listCourses(OWNER)).map((c) => c.exam_date)).toEqual([course.exam_date]);
+      expect((await repo.createCourse(OWNER, { name: "윤년", exam_date: "2028-02-29" })).exam_date).toBe("2028-02-29");
     });
 
     it("다른 과목의 범위가 섞이면 validatePlanData에서 거부하고 아무것도 저장하지 않는다", async () => {

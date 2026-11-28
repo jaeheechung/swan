@@ -46,6 +46,7 @@ import {
   taskInclude,
   toAvailabilityWindow,
   toCalendarBusyInterval,
+  toManualUnavailable,
   toCoreConflict,
   toCoreConflictChoice,
   toChapter,
@@ -61,11 +62,15 @@ import {
   toTask,
   toTaskPlanMeta,
 } from "./mappers";
-import { type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
+import { AGENT_CALL_LOCK_NAMESPACE, type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
 import { activeStudyIntervals, computeActiveSeconds, nextStatus } from "./timer";
 import {
+  AgentCallReservation,
+  type AgentCallReserveResult,
+  AgentCallResult,
   type AvailabilityWindow,
   type CalendarBusyInterval,
+  type ManualUnavailable,
   type ConflictPlan,
   CoreConflictRecord,
   type CoreConflictChoice,
@@ -84,6 +89,7 @@ import {
   WeeklyAvailabilitySlot,
   TaskPlanMeta,
   type TimerEventType,
+  UnitWorkload,
 } from "./types";
 
 // ───────────────────────── 에러 ─────────────────────────
@@ -104,13 +110,20 @@ type Scope = { tx: Tx; ownerId: string } | null;
 
 // ───────────────────────── 입력 스키마 ─────────────────────────
 
-/** 기존 계획에 더할 공통 스키마 데이터 (과목은 createCourse로 따로 등록) */
+/** 순서를 지키며 중복 ID 제거 */
+const uniqueInOrder = (ids: string[]) => [...new Set(ids)];
+
+/**
+ * 기존 계획에 더할 공통 스키마 데이터 (과목은 createCourse로 따로 등록).
+ * 구현 가정(#122): 문항의 unit_ids·과업의 required_unit_ids에 같은 단원이 두 번 있으면(LLM 출력 등) 순서를 지키며 하나로 합쳐
+ *   저장 — 의미가 같고, 그대로 두면 하위 테이블 복합 PK에서 막혀 500이 남. 공통 계약 검증(validatePlanData)은 그대로.
+ */
 export const PlanAdditions = z.object({
   chapters: z.array(Chapter).default([]),
   units: z.array(StudyUnit).default([]),
   problemSets: z.array(ProblemSet).default([]),
-  questions: z.array(QuestionItem).default([]),
-  tasks: z.array(Task).default([]),
+  questions: z.array(QuestionItem.transform((q) => ({ ...q, unit_ids: uniqueInOrder(q.unit_ids) }))).default([]),
+  tasks: z.array(Task.transform((t) => ({ ...t, required_unit_ids: uniqueInOrder(t.required_unit_ids) }))).default([]),
   /** 새 Task마다 하나씩 필요 (구현 가정 테이블) */
   taskMeta: z.array(TaskPlanMeta).default([]),
 });
@@ -125,6 +138,8 @@ export const SourceReplacement = z.discriminatedUnion("kind", [
     kind: ExternalSourceKind.extract(["SYLLABUS", "PSEUDO_SYLLABUS"]),
     chapters: z.array(Chapter),
     units: z.array(StudyUnit),
+    /** 실라버스 해석이 돌려준 단원별 주 수(#191). 이번 결과의 단원만 가리킬 수 있고, 없으면 저장하지 않음 */
+    workloads: z.array(UnitWorkload).default([]),
   }),
   z.object({
     kind: ExternalSourceKind.extract(["RECALL_PROBLEM_LIST"]),
@@ -449,6 +464,7 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.scheduleBlock.deleteMany({ where: { user_id: userId } });
         await tx.availabilityWindow.deleteMany({ where: { user_id: userId } });
         await tx.calendarBusyInterval.deleteMany({ where: { user_id: userId } });
+        await tx.manualUnavailable.deleteMany({ where: { user_id: userId } });
         await tx.coreConflict.deleteMany({ where: { owner_id: userId } });
         await tx.coreConflictChoice.deleteMany({ where: { owner_id: userId } });
         await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: userId } });
@@ -621,6 +637,14 @@ function buildRepository(db: Db, scope: Scope) {
         for (const q of add.questions) {
           if (!newSetIds.has(q.problem_set_id)) issues.push({ code: "MISSING_REF", id: q.question_id, message: "문항이 이번 해석 결과의 문제 자료에 속하지 않습니다" });
         }
+        const workloads = inp.kind === "RECALL_PROBLEM_LIST" ? [] : inp.workloads;
+        const newUnitIds = new Set(add.units.map((u) => u.unit_id));
+        const seenWorkloads = new Set<string>();
+        for (const w of workloads) {
+          if (!newUnitIds.has(w.unit_id)) issues.push({ code: "MISSING_REF", id: w.unit_id, message: "단원 분량 근거가 이번 해석 결과의 단원을 가리키지 않습니다" });
+          if (seenWorkloads.has(w.unit_id)) issues.push({ code: "DUPLICATE_ID", id: w.unit_id, message: "같은 단원의 분량 근거가 두 번 있습니다" });
+          seenWorkloads.add(w.unit_id);
+        }
         const next: PlanData = {
           ...kept,
           chapters: [...kept.chapters, ...add.chapters],
@@ -633,8 +657,10 @@ function buildRepository(db: Db, scope: Scope) {
 
         // 문제 자료를 먼저 지워 단원 링크가 0개인 문항이 남지 않게 함 (QuestionItem.unit_ids는 1개 이상)
         if (removed.problemSets.length) await tx.problemSet.deleteMany({ where: { course_id: courseId } });
+        // 옛 단원의 분량 근거(unit_workload)는 단원과 함께 연쇄 삭제됨
         if (removed.chapters.length) await tx.chapter.deleteMany({ where: { course_id: courseId } });
         await insertPlanRows(tx, add);
+        if (workloads.length) await tx.unitWorkload.createMany({ data: workloads });
         return { removed: countRemoved(removed), kept_existing: false, plan: await loadPlanDataWith(tx, ownerId) };
       });
     },
@@ -677,6 +703,53 @@ function buildRepository(db: Db, scope: Scope) {
         await insertPlanRows(tx, add);
         return loadPlanDataWith(tx, ownerId);
       });
+    },
+
+    /** 소유자의 단원별 분량 근거(#191). 주 수가 적혀 있던 단원만 */
+    async listUnitWorkloads(ownerId: string): Promise<UnitWorkload[]> {
+      const rows = await c.unitWorkload.findMany({ where: { unit: { chapter: { course: { owner_id: ownerId } } } }, orderBy: { unit_id: "asc" } });
+      return rows.map((r) => UnitWorkload.parse({ unit_id: r.unit_id, weeks: r.weeks }));
+    },
+
+    /**
+     * 에이전트 호출 예약 (#85): LLM을 부르기 **전에** 상한을 확인하고 "진행 중" 행(ok = null)을 남김.
+     * 확인과 INSERT를 사용자별 advisory 잠금(AGENT_CALL_LOCK_NAMESPACE) 안 한 트랜잭션에서 해서
+     * 동시 요청이 함께 통과하지 못함. 진행 중 행도 세므로, 함수가 강제 종료돼 결과를 못 쓴 호출도 상한에 남음.
+     * 구현 가정: 데모 초기화(resetUserData)는 호출 기록을 지우지 않음 — 초기화로 호출 상한을 우회하지 못하게.
+     */
+    async reserveAgentCall(ownerId: string, input: AgentCallReservation): Promise<AgentCallReserveResult> {
+      const r = AgentCallReservation.parse(input);
+      const since = new Date(r.since);
+      const windowMs = new Date(r.started_at).getTime() - since.getTime();
+      return lockedTransaction(
+        db,
+        ownerId,
+        async (tx) => {
+          const where = { user_id: ownerId, counted: true, started_at: { gte: since } };
+          const used = await tx.agentCall.count({ where });
+          if (used >= r.limit) {
+            // 창 안의 가장 오래된 호출이 창을 벗어나면 한 건 자리가 남
+            const oldest = await tx.agentCall.findFirst({ where, orderBy: { started_at: "asc" }, select: { started_at: true } });
+            return { reserved: false, retry_at: new Date((oldest?.started_at ?? new Date(r.started_at)).getTime() + windowMs).toISOString() };
+          }
+          const call_id = newId("call");
+          await tx.agentCall.create({ data: { call_id, user_id: ownerId, step: r.step, started_at: new Date(r.started_at) } });
+          return { reserved: true, call_id };
+        },
+        {},
+        AGENT_CALL_LOCK_NAMESPACE,
+      );
+    },
+
+    /** 예약한 호출의 결과 기록 (#85). 한 행 UPDATE라 잠금 없음 */
+    async finishAgentCall(ownerId: string, callId: string, result: AgentCallResult): Promise<void> {
+      const { usage, ...r } = AgentCallResult.parse(result);
+      await c.agentCall.updateMany({ where: { call_id: callId, user_id: ownerId }, data: { ...r, ...(usage ?? {}) } });
+    },
+
+    /** since 이후 시작해 상한에 세는 에이전트 호출 수 (#85, 진행 중 포함). 잠금 없는 사전 확인용 */
+    async countAgentCalls(ownerId: string, since: Date): Promise<number> {
+      return c.agentCall.count({ where: { user_id: ownerId, counted: true, started_at: { gte: since } } });
     },
 
     async listTaskMeta(ownerId: string): Promise<TaskPlanMeta[]> {
@@ -796,6 +869,46 @@ function buildRepository(db: Db, scope: Scope) {
       return rows.map(toCalendarBusyInterval);
     },
 
+    // ── 날짜별 수동 불가 구간 (#145) — 한 건씩 추가·수정·삭제. 다른 날짜의 예외·주간 패턴·캘린더 일정은 그대로 ──
+
+    async listManualUnavailable(ownerId: string): Promise<ManualUnavailable[]> {
+      const rows = await c.manualUnavailable.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }, { unavailable_id: "asc" }] });
+      return rows.map(toManualUnavailable);
+    },
+
+    async createManualUnavailable(ownerId: string, window: WindowInput): Promise<ManualUnavailable> {
+      const w = WindowInput.parse(window);
+      return exclusive(ownerId, async (tx) => {
+        const row = await tx.manualUnavailable.create({
+          data: { unavailable_id: newId("unav"), user_id: ownerId, start_at: new Date(w.start), end_at: new Date(w.end) },
+        });
+        return toManualUnavailable(row);
+      });
+    },
+
+    /** 다른 사용자의 구간이나 없는 구간이면 NotFoundError(404) */
+    async updateManualUnavailable(ownerId: string, unavailableId: string, window: WindowInput): Promise<ManualUnavailable> {
+      const w = WindowInput.parse(window);
+      return exclusive(ownerId, async (tx) => {
+        const { count } = await tx.manualUnavailable.updateMany({
+          where: { unavailable_id: unavailableId, user_id: ownerId },
+          data: { start_at: new Date(w.start), end_at: new Date(w.end) },
+        });
+        if (count === 0) throw new NotFoundError(`불가 구간(${unavailableId})을 찾을 수 없습니다`);
+        return toManualUnavailable(await tx.manualUnavailable.findUniqueOrThrow({ where: { unavailable_id: unavailableId } }));
+      });
+    },
+
+    /** 다른 사용자의 구간이나 없는 구간이면 NotFoundError(404) */
+    async deleteManualUnavailable(ownerId: string, unavailableId: string): Promise<ManualUnavailable> {
+      return exclusive(ownerId, async (tx) => {
+        const row = await tx.manualUnavailable.findFirst({ where: { unavailable_id: unavailableId, user_id: ownerId } });
+        if (!row) throw new NotFoundError(`불가 구간(${unavailableId})을 찾을 수 없습니다`);
+        await tx.manualUnavailable.delete({ where: { unavailable_id: unavailableId } });
+        return toManualUnavailable(row);
+      });
+    },
+
     /** 요일별 패턴 교체 (#92, 설계 정리 D1). 펼치지 않고 그대로 저장 — 재계획 때 스케줄러가 시험일까지 펼침 */
     async replaceWeeklyAvailability(ownerId: string, slots: WeeklyAvailabilitySlot[]): Promise<WeeklyAvailabilitySlot[]> {
       const parsed = z.array(WeeklyAvailabilitySlot).parse(slots);
@@ -830,6 +943,24 @@ function buildRepository(db: Db, scope: Scope) {
       return rows.map(toScheduleBlock);
     },
 
+    /**
+     * 실행 중(RUNNING·PAUSED) 세션 (#70). 배정과 무관 — 배정 시간을 넘겨 계속하거나, 지난 배정·배정 없이 시작한 세션도 포함.
+     * `last_event_at`은 마지막 타이머 이벤트(START·PAUSE·RESUME) 시각 — 재계획이 오래 방치된 세션을 가려내는 데 씀.
+     * 보호·방치 판정은 재계획(apps/web planning.ts)이 함.
+     */
+    async listActiveSessions(ownerId: string): Promise<{ task_id: string; status: "RUNNING" | "PAUSED"; last_event_at: string }[]> {
+      const rows = await c.executionSession.findMany({
+        where: { task: courseWhere(ownerId), status: { not: "ENDED" } },
+        orderBy: { task_id: "asc" },
+        select: { task_id: true, status: true, started_at: true, events: { orderBy: { at: "desc" }, take: 1, select: { at: true } } },
+      });
+      return rows.map((r) => ({
+        task_id: r.task_id,
+        status: r.status === "PAUSED" ? "PAUSED" : "RUNNING",
+        last_event_at: iso(r.events[0]?.at ?? r.started_at),
+      }));
+    },
+
     /** 같은 과목 연속 학습 상한 계산용 이력. [from, until)에 겹치는 실측 구간과 타이머가 없는 지난 배정의 추정 구간. */
     async listStudyHistory(ownerId: string, from: Date, until: Date) {
       const [sessions, estimates] = await Promise.all([
@@ -861,6 +992,7 @@ function buildRepository(db: Db, scope: Scope) {
      * 재계획 결과 반영.
      * 구현 가정: 이미 끝난 배정(end ≤ now)은 기록으로 남기고, 앞으로의 배정 중 실행 중 세션이 없는 것만 새로 바꿉니다.
      * 진행 시간 중에 세션을 일찍 끝낸 배정은 지우지 않고 종료 시각을 now로 줄여 남깁니다.
+     * 시작 시각 전에 미리 실행을 끝낸 배정은 실제 실행 구간으로 옮겨 남깁니다 (#69).
      * 실행 기록(세션·수행률)은 배정이 지워져도 task_id로 남습니다.
      */
     async replaceSchedule(ownerId: string, input: ReplaceScheduleInput): Promise<{ blocks: ScheduleBlockRecord[]; holds: HoldCandidate[] }> {
@@ -882,6 +1014,19 @@ function buildRepository(db: Db, scope: Scope) {
           },
           data: { end_at: now },
         });
+        // 시작 시각 전에 미리 실행(세션)까지 끝낸 배정도 지우지 않고 실제 실행 구간(첫 세션 시작 ~ 마지막 세션 종료)으로
+        // 옮겨 기록으로 남김 (#69) — 화면이 들고 있는 배정 ID가 그대로 남아 같은 화면에서 이어서 시작할 수 있고,
+        // 세션·수행률 기록의 배정 연결도 끊기지 않음. 실행 구간은 now 이전이라 앞으로의 가용시간을 차지하지 않음.
+        const ranEarly = await tx.scheduleBlock.findMany({
+          where: { user_id: ownerId, start_at: { gte: now }, sessions: { some: {}, none: { status: { not: "ENDED" } } } },
+          select: { block_id: true, sessions: { select: { started_at: true, ended_at: true } } },
+        });
+        for (const b of ranEarly) {
+          const start = Math.min(...b.sessions.map((x) => x.started_at.getTime()));
+          const end = Math.min(now.getTime(), Math.max(...b.sessions.map((x) => (x.ended_at ?? now).getTime())));
+          // 구현 가정: 실행 구간이 0분이면(시작 즉시 종료) 남길 구간이 없어 지금처럼 지움 (세션 연결은 SET NULL)
+          if (start < end) await tx.scheduleBlock.update({ where: { block_id: b.block_id }, data: { start_at: new Date(start), end_at: new Date(end) } });
+        }
         await tx.scheduleBlock.deleteMany({
           where: { user_id: ownerId, end_at: { gt: now }, sessions: { none: { status: { not: "ENDED" } } } },
         });

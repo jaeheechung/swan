@@ -50,6 +50,52 @@ export const CourseUpdate = z
   .refine((o) => Object.values(o).some((v) => v !== undefined), "바꿀 항목(name·exam_date·priority_level)을 하나 이상 보내세요");
 export type CourseUpdate = z.infer<typeof CourseUpdate>;
 
+/**
+ * 구현 가정(#191): 실라버스 해석이 돌려준 중단원별 분량 근거(강의계획서의 주 수). 에이전트 UnitWorkload와 같은 모양·범위.
+ * 공통 StudyUnit이 아니라 DB 전용 보조값 — 최초 계획 때 buildInitialTasks의 unit_workloads로 넘김.
+ */
+export const UnitWorkload = z.object({ unit_id: Id, weeks: z.number().positive().max(52) });
+export type UnitWorkload = z.infer<typeof UnitWorkload>;
+
+/**
+ * 구현 가정(#85): 서비스 에이전트 호출 예약 — LLM을 부르기 전에 "진행 중" 행을 먼저 남김.
+ * 같은 사용자의 최근 1시간 예약(진행 중 포함)이 limit 이상이면 남기지 않고 거부.
+ */
+export const AgentCallReservation = z.object({
+  step: z.string().min(1).max(50),
+  started_at: IsoDateTime,
+  /** 이 시각 이후 시작한 호출을 셈 (보통 started_at − 1시간) */
+  since: IsoDateTime,
+  limit: z.number().int().min(1),
+});
+export type AgentCallReservation = z.infer<typeof AgentCallReservation>;
+
+/** 예약 결과: 남긴 행의 call_id, 또는 상한 초과(가장 오래된 호출이 창을 벗어나는 시각) */
+export type AgentCallReserveResult = { reserved: true; call_id: string } | { reserved: false; retry_at: string };
+
+/**
+ * 구현 가정(#85): 끝난 호출의 결과 (소요 시간·성공 여부·토큰 수). 원문·키는 담지 않음.
+ * error_code는 실패한 에러 종류(예: AGENT_INPUT·AGENT_OUTPUT·AGENT_TIMEOUT·Error), 성공이면 null.
+ * counted=false는 모델을 부르지 않은 것으로 확인된 호출(입력 거부, 모델 없이 끝난 성공) — 상한에 세지 않음
+ */
+export const AgentCallResult = z.object({
+  duration_ms: z.number().int().min(0),
+  ok: z.boolean(),
+  error_code: z.string().max(100).nullable(),
+  counted: z.boolean(),
+  /** 토큰 사용량 (#202). 모델을 부르지 않았거나 응답이 없으면 null */
+  usage: z
+    .object({
+      model: z.string().min(1),
+      input_tokens: z.number().int().nonnegative(),
+      output_tokens: z.number().int().nonnegative(),
+      total_tokens: z.number().int().nonnegative(),
+    })
+    .nullable()
+    .default(null),
+});
+export type AgentCallResult = z.input<typeof AgentCallResult>;
+
 /** 구현 가정: 7번 Task에 없는 계획용 보조값 */
 export const TaskPlanMeta = z.object({
   task_id: Id,
@@ -71,6 +117,12 @@ export const CalendarBusyInterval = z
   .object({ busy_id: Id, start: IsoDateTime, end: IsoDateTime })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type CalendarBusyInterval = z.infer<typeof CalendarBusyInterval>;
+
+/** 구현 가정(#145): 학생이 직접 입력한 날짜별 불가 구간. 재계획 때 스케줄러 manualUnavailable로 넘겨 가용시간에서 뺌 */
+export const ManualUnavailable = z
+  .object({ unavailable_id: Id, start: IsoDateTime, end: IsoDateTime })
+  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
+export type ManualUnavailable = z.infer<typeof ManualUnavailable>;
 
 /**
  * 구현 가정: 요일별 공부 가능 시간 패턴 한 구간 (#92, 설계 정리 D1). 날짜로 펼치는 일은 스케줄러(weeklyWindows)가 함.

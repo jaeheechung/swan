@@ -31,7 +31,7 @@ export type TaskBlockMeta = z.infer<typeof TaskBlockMeta>;
  * 학습 강도 (F04 최초 블록 구성 입력, #113). 공통 스키마가 아니라 에이전트 입력 옵션입니다.
  * 구현 가정(#109 결정 전): 제안 문구 "핵심 위주 / 기본 / 반복 강화" → FOCUSED / STANDARD / REINFORCED, 기본값 STANDARD.
  *  - 적용 범위: 최초 계획 요청 한 번에 하나(요청의 대상 과목 전체에 같은 값). 과목별 선택은 #109 결정 후
- *  - 저장하지 않음: 이번 생성 요청에만 쓰고 DB·재계획·추가 요청(F09)에는 남기지 않음
+ *  - 저장하지 않음: 이번 생성 요청에만 쓰고 DB·재계획에는 남기지 않음
  *  - 과목 중요도(priority_level)와 별개 — 중요도는 스케줄링 우선순위로만 씀
  * 강도별 생성 정책(필수 활동 유지, 단계별 추가 인출·복습과 상한)은 #114. TODO(LLM 파트)
  */
@@ -43,7 +43,29 @@ export const DEFAULT_STUDY_INTENSITY: StudyIntensity = "STANDARD";
 /** 최초 블록 구성(F04) 옵션. 생략하면 { intensity: DEFAULT_STUDY_INTENSITY } */
 export interface InitialTaskOptions {
   intensity: StudyIntensity;
+  /** 실라버스 해석이 돌려준 중단원별 분량 근거(#184). 있으면 단원별 예상시간을 비율로 계산한다 */
+  unit_workloads?: UnitWorkload[];
 }
+
+/**
+ * 강의계획서에 적힌 중단원별 분량 근거 (#184). 시간이 아니라 원문의 사실(그 단원을 다루는 주 수)만 담는다.
+ * 예상시간은 최초 과업 정책(코드)이 이 비율로 계산한다. 공통 계약이 아닌 에이전트 입출력이다.
+ */
+export const UnitWorkload = z.object({ unit_id: Id, weeks: z.number().positive().max(52) }).strict();
+export type UnitWorkload = z.infer<typeof UnitWorkload>;
+
+/**
+ * 서비스 LLM 호출 한 번의 토큰 사용량 (#198, 호출 로그용). 모델을 실제로 부른 결과에만 있다(mock·규칙 기반은 없음).
+ * 다시 시도하다 실패한 시도는 응답이 없어 세지 않는다.
+ */
+export const AgentUsage = z.object({
+  model: z.string().min(1),
+  input_tokens: z.number().int().nonnegative(),
+  /** 응답 토큰 + 생각(thinking) 토큰. 둘 다 출력 요금으로 계산된다 */
+  output_tokens: z.number().int().nonnegative(),
+  total_tokens: z.number().int().nonnegative(),
+}).strict();
+export type AgentUsage = z.infer<typeof AgentUsage>;
 
 /** 해석·구성에 필요한 기존 계획 맥락 (전부 검증된 공통 스키마) */
 export interface PlanContext {
@@ -59,28 +81,28 @@ export interface ParseSyllabusResult {
   units: StudyUnit[];
   /** 학습범위·참조가 빠졌거나 불명확한 부분 — 사용자 확인 UX로 전달 (세부 미정) */
   warnings: string[];
+  /** 실제 실라버스 직접 해석(readSyllabus)에서 원문에 적힌 중단원별 주 수 (#184). 적혀 있던 단원만 */
+  workloads?: UnitWorkload[];
+  /** 모델을 부른 경우의 토큰 사용량 (#198) */
+  usage?: AgentUsage;
 }
 
 export interface ParseProblemListResult {
   problemSets: ProblemSet[];
   questions: QuestionItem[];
   warnings: string[];
+  /** 모델을 부른 경우의 토큰 사용량 (#198) */
+  usage?: AgentUsage;
 }
 
 export interface BuildTasksResult {
   tasks: Task[];
   /** tasks의 블록마다 정확히 하나 */
   meta: TaskBlockMeta[];
+  /** 모델을 부른 경우의 토큰 사용량 (#198). 지금 최초 과업(F04)은 규칙 기반이라 없다 */
+  usage?: AgentUsage;
 }
 
-/**
- * 서비스 LLM이 하는 일 (딱 세 가지):
- *   1) 외부 AI 아웃풋 텍스트 → 3·4번 공통 스키마 해석   [F02·F03]
- *   2) 최초 태스크 블록(7번) 구성                       [F04]
- *   3) 사용자의 추가 학습 요청 → 새 태스크 블록 구성      [F09]
- *
- * ID는 LLM이 아니라 구현체의 코드가 생성합니다.
- */
 /** 실제 실라버스 직접 해석(#166)에 받을 수 있는 파일 형식 */
 export const SyllabusFileMime = z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp"]);
 export type SyllabusFileMime = z.infer<typeof SyllabusFileMime>;
@@ -107,6 +129,14 @@ export interface ReadSyllabusInput {
   exam_scope?: string;
 }
 
+/**
+ * 서비스 LLM이 하는 일 (딱 두 가지, AGENTS.md 1-4):
+ *   1) 학습 자료 해석 → 3·4번 공통 스키마      [F02·F03] 외부 AI 아웃풋 텍스트, 실제 실라버스 파일·텍스트(#166)
+ *   2) 최초 태스크 블록(7번) 구성               [F04]
+ * 사용자 추가 블록 요청(F09의 새 블록 생성)은 결정 #172로 제거했습니다. 재계획(기존 블록 재배정)은 스케줄러 코드입니다.
+ *
+ * ID는 LLM이 아니라 구현체의 코드가 생성합니다.
+ */
 export interface SwanAgent {
   /** F02: 실라버스·짭라버스 텍스트 → 3번 Chapter / StudyUnit (course 소속) */
   parseSyllabus(course: Course, kind: SyllabusKind, text: string, ctx: PlanContext): Promise<ParseSyllabusResult>;
@@ -116,6 +146,4 @@ export interface SwanAgent {
   parseProblemList(course: Course, text: string, ctx: PlanContext): Promise<ParseProblemListResult>;
   /** F04: 최초 블록 구성. ctx.courses 전체가 대상. options.intensity는 대상 과목 전체에 적용 (#113) */
   buildInitialTasks(ctx: PlanContext, options?: InitialTaskOptions): Promise<BuildTasksResult>;
-  /** F09: 추가 블록 요청. 기존 블록은 바꾸지 않고 새 블록만 돌려줌 */
-  buildExtraTasks(ctx: PlanContext, existing: Task[], userRequest: string): Promise<BuildTasksResult>;
 }

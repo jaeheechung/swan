@@ -31,6 +31,7 @@ import {
   type CourseUpdate,
   type ExternalSourceKind,
   type LockedRepository,
+  type ManualUnavailable,
   NotFoundError,
   type ProgressRecord,
   type ProgressSubmission,
@@ -46,6 +47,7 @@ import {
   type WindowInput,
 } from "@swan/db";
 import { listAvailableWindows, type ScheduleInput, type SchedulePlan, type ScheduleResult, schedule } from "@swan/scheduler";
+import type { GuardedAgent } from "./agent-guard";
 import { recentStudyHistory } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
@@ -91,12 +93,14 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  * - 이미 지난 시간은 가용시간이 아님 (스케줄러가 now로 자름)
  * - 완료 단원과 Task별 실제 완료 시각(#96, completedTaskEnds)을 엔진에 넘김 — 입력은 loadReplanInput이 만듦
  * - 구현 가정: 실행 중(RUNNING·PAUSED) 세션이 붙은 배정은 그대로 두고, 그 구간은 가용시간에서 빼며
- *   그 Task는 이번 배치에서 제외 (§11 "실행 중 과업 보호")
+ *   실행 중 세션이 있는 Task는 배정과 무관하게 이번 배치에서 제외 (§11 "실행 중 과업 보호", #70 — 배정 시간을 넘겨 계속하거나
+ *   지난 배정·배정 없이 시작한 세션도). 단 마지막 타이머 이벤트가 STALE_SESSION_MINUTES보다 오래된 세션은 방치로 보고
+ *   보호하지 않음 — 그 Task는 다시 배치되거나 보류 후보가 됨. 앞으로의 배정 없이 RUNNING인 세션은 지금부터
+ *   RUNNING_SESSION_BUSY_MINUTES를 공부 중인 시간으로 봄 (activeSessionProtection)
  *
  * - 같은 사용자의 재계획·쓰기는 소유자 잠금으로 직렬화 (#84): 읽기~계산~저장이 한 트랜잭션이라
  *   동시에 와도 배정은 한 벌만 남음
  *
- * TODO(백엔드 파트): 블록 없이 시작한 세션의 Task는 보호되지 않음
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
  */
@@ -123,24 +127,29 @@ export interface ReplanInput {
  * - completedTaskEnds: task_id → 실제 완료 시각 (설계 정리 D2). 잔여율을 처음 0으로 만든 기록 기준으로 종료 세션 →
  *   연결 배정 종료 → 기록 시각 순 (listTaskCompletions). now와 구분 — 0%·70% 응답·타이머만 끝낸 과업에는 생기지 않음
  * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료
- * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로 넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
+ * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로, 날짜별 수동 불가 구간(#145)은 manualUnavailable로
+ *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
  *   실행 중 Task는 inProgressTasks로 선행조건에 남김
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, completions, calendarBusy, history] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
     r.listWeeklyAvailability(ownerId),
     r.listLockedBlocks(ownerId, nowIso),
+    r.listActiveSessions(ownerId),
     r.listTaskCompletions(ownerId),
     r.listCalendarBusy(ownerId),
+    r.listManualUnavailable(ownerId),
     recentStudyHistory(r, ownerId, now),
   ]);
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
-  const lockedTaskIds = new Set(locked.map((b) => b.task_id));
+  // 배정이 이미 끝났어도(추가시간) 세션이 실행 중이면 보호 (#70). 오래 방치된 세션은 보호하지 않음
+  const running = activeSessionProtection(activeSessions, locked, now);
+  const lockedTaskIds = new Set([...running.protectedTaskIds, ...locked.map((b) => b.task_id)]);
   const tasks = plan.tasks.filter((t) => !lockedTaskIds.has(t.task_id));
   const courseByTask = new Map(plan.tasks.map((t) => [t.task_id, t.course_id]));
   const metaById = new Map(meta.map((m) => [m.task_id, m]));
@@ -162,8 +171,10 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     completedUnitIds: completedUnitIds(plan.tasks),
     windows,
     weeklyWindows,
-    // 실행 중 배정과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
-    busy: [...locked, ...calendarBusy],
+    // 실행 중 배정·배정 밖에서 공부 중인 시간(#70)과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
+    busy: [...locked, ...running.studying, ...calendarBusy],
+    // 학생이 직접 입력한 날짜별 불가 구간(#145)도 공부 가능 구간에서 뺌 — 캘린더 연동 여부와 무관
+    manualUnavailable,
     preservedStudyBlocks: [
       ...history,
       // 잠긴 배정의 남은 시간은 계획값, now까지의 시간은 위 타이머 이력으로 계산한다.
@@ -172,10 +183,43 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
         start: new Date(Math.max(now.getTime(), Date.parse(b.start))).toISOString(),
         end: b.end,
       })),
+      ...running.studying.map((b) => ({ course_id: courseByTask.get(b.task_id)!, start: b.start, end: b.end })),
     ],
   };
   const availability = listAvailableWindows({ windows, weeklyWindows, courses: plan.courses }, nowIso);
   return { input, plan, meta, availability };
+}
+
+/**
+ * 구현 가정: 마지막 타이머 이벤트(START·PAUSE·RESUME)로부터 이 시간이 지난 실행 중 세션은 방치된 것으로 보고 재계획에서
+ * 보호하지 않음 (#70 리뷰). 명세에 기준 없음(§11 "실행 중 과업 보호"의 세부 정책). 블록은 최대 60분이고 60분에 완료 확인을
+ * 띄우므로, 그 세 배 동안 아무 조작이 없으면 앱을 닫았거나 잊은 것으로 봄. 세션 자체는 끝내지 않음(실제 학습시간을
+ * 추측해 기록하지 않음) — 사용자가 돌아와 종료하면 보통 재계획으로 이어짐.
+ */
+export const STALE_SESSION_MINUTES = 180;
+/**
+ * 구현 가정: 앞으로의 배정 없이 RUNNING인 세션(배정 시간을 넘긴 추가시간·지난 배정·배정 없이 시작)은 지금부터 이 시간
+ * 동안 공부 중으로 보고 가용시간에서 빼고 같은 과목 연속 학습 시간에도 넣음 (§11 "실행 중 과업 보호" — 진행 중인 시간에
+ * 다른 배정이 겹치지 않음). 언제 끝낼지 모르므로 짧게 잡고, 세션을 끝내면(태스크 종료 트리거) 재계획이 다시 계산함.
+ * PAUSED 세션은 지금 공부 중이 아니므로 Task만 보호하고 시간은 비워 둠.
+ */
+export const RUNNING_SESSION_BUSY_MINUTES = 30;
+
+/** 실행 중 세션 중 보호할 Task와, 앞으로의 배정 밖에서 지금 공부 중인 시간 (#70) */
+export function activeSessionProtection(
+  sessions: { task_id: string; status: "RUNNING" | "PAUSED"; last_event_at: string }[],
+  locked: { task_id: string }[],
+  now: Date,
+): { protectedTaskIds: string[]; studying: { task_id: string; start: string; end: string }[] } {
+  const staleBefore = now.getTime() - STALE_SESSION_MINUTES * 60_000;
+  const fresh = sessions.filter((s) => Date.parse(s.last_event_at) >= staleBefore);
+  const lockedTaskIds = new Set(locked.map((b) => b.task_id));
+  const start = now.toISOString();
+  const end = new Date(now.getTime() + RUNNING_SESSION_BUSY_MINUTES * 60_000).toISOString();
+  return {
+    protectedTaskIds: fresh.map((s) => s.task_id),
+    studying: fresh.filter((s) => s.status === "RUNNING" && !lockedTaskIds.has(s.task_id)).map((s) => ({ task_id: s.task_id, start, end })),
+  };
 }
 
 /**
@@ -350,6 +394,11 @@ export interface SourceSubmitResult {
   removed: SourceRemovedCounts;
 }
 
+/** 호출 상한(#85)이 붙은 에이전트면 원문 저장 전에 상한만 미리 확인 (상한이면 429 AgentRateLimitError) */
+async function preflightAgent(agent: SwanAgent | GuardedAgent, step: Parameters<GuardedAgent["assertAvailable"]>[0]): Promise<void> {
+  if ("assertAvailable" in agent) await agent.assertAvailable(step);
+}
+
 /**
  * 원문을 보관하고, 에이전트(검증 래퍼)로 3·4번 스키마로 해석해 저장합니다 (F02·F03).
  *
@@ -358,7 +407,8 @@ export interface SourceSubmitResult {
  *  - 문제 목록: 그 과목의 문제 자료·문항만 교체 (단원은 그대로)
  *  - 지울 것이 있는데 그 과목에 실행 기록·블록이 있으면 409(COURSE_HAS_RECORDS → COURSE_HAS_BLOCKS 순, #80과 같은 판정).
  *    지울 것이 없으면(처음 제출, 계획 후 문제 목록 첫 제출) 지금처럼 더함
- *  - 원문은 지우지 않음. 저장 시점은 지금과 같음(잠금 밖 사전 확인 뒤·LLM 전, 잠금 없음) — LLM 실패·잠금 안 409여도 남음
+ *  - 원문은 지우지 않음. 저장 시점은 지금과 같음(잠금 밖 사전 확인 뒤·LLM 전, 잠금 없음) — LLM 실패·잠금 안 409여도 남음.
+ *    다만 호출 상한(#85)에 걸리면 LLM을 부르지도 않으므로 원문을 저장하기 전에 먼저 확인해 429로 끝냄(재시도마다 원문이 쌓이지 않게)
  *
  * 동시성(#84, buildInitialPlan과 같은 재확인 패턴): ① 과목·교체 가능 여부를 잠금 밖에서 빠르게 확인(LLM 비용 전에 실패)
  * ② LLM은 잠금 밖 ③ repo.replaceCourseSource가 소유자 잠금 안에서 404·409·validatePlanData를 최신 상태로 다시 확인하고 교체.
@@ -372,6 +422,7 @@ export async function submitExternalSource(
   input: { course_id: string; kind: ExternalSourceKind; text: string },
 ): Promise<SourceSubmitResult> {
   const { course, ctx } = await prepareSourceReplacement(repo, ownerId, input.course_id, input.kind);
+  await preflightAgent(agent, input.kind === "RECALL_PROBLEM_LIST" ? "parseProblemList" : "parseSyllabus");
   const source_id = await repo.saveExternalSource(ownerId, course.course_id, input.kind, input.text);
 
   if (input.kind === "RECALL_PROBLEM_LIST") {
@@ -403,6 +454,7 @@ export async function submitSyllabusUpload(
   input: { course_id: string } & ReadSyllabusInput,
 ): Promise<SourceSubmitResult> {
   const { course, ctx } = await prepareSourceReplacement(repo, ownerId, input.course_id, "SYLLABUS");
+  await preflightAgent(agent, "readSyllabus");
   const source_id = await repo.saveSyllabusUpload(ownerId, course.course_id, {
     files: input.files.map((f) => ({
       name: f.name,
@@ -439,7 +491,13 @@ async function saveSyllabusResult(
   source_id: string,
   out: ParseSyllabusResult,
 ): Promise<SourceSubmitResult> {
-  const res = await repo.replaceCourseSource(ownerId, course.course_id, { kind, chapters: out.chapters, units: out.units });
+  // 실라버스 직접 해석(readSyllabus)의 단원별 주 수(#191)도 함께 교체 저장 — 최초 계획에서 단원별 예상시간 근거로 씀
+  const res = await repo.replaceCourseSource(ownerId, course.course_id, {
+    kind,
+    chapters: out.chapters,
+    units: out.units,
+    workloads: out.workloads ?? [],
+  });
   return {
     source_id,
     kind,
@@ -469,6 +527,9 @@ async function saveSyllabusResult(
  * 학습 강도(#113): options.intensity를 대상 과목 전체의 에이전트 입력으로 그대로 넘김, 생략하면 DEFAULT_STUDY_INTENSITY.
  * 구현 가정(#109 결정 전): 요청 한 번에 하나, 저장하지 않음(재계획에는 쓰지 않음). 과목 중요도와 별개.
  * 허용하지 않은 값은 라우트의 zod 검증(400 VALIDATION)과 에이전트 래퍼(400 AGENT_INPUT)가 막음.
+ *
+ * 단원별 분량 근거(#191): 실라버스 해석 때 저장한 주 수 중 대상 과목 단원의 것만 unit_workloads로 넘김.
+ * 주 수가 없는 단원은 빠지고, 에이전트가 기본 시간으로 잡음. 하나도 없으면 넘기지 않음(지금과 같은 결과).
  */
 export async function buildInitialPlan(
   repo: Repository,
@@ -492,7 +553,12 @@ export async function buildInitialPlan(
     throw new ConflictError(`학습범위가 없는 과목이 있습니다: ${noScope.map((c) => c.name).join(", ")}. 실라버스(또는 짭라버스) 텍스트를 먼저 제출하세요`);
   }
 
-  const out = await agent.buildInitialTasks(ctx, { intensity: options.intensity ?? DEFAULT_STUDY_INTENSITY });
+  const unitIds = new Set(ctx.units.map((u) => u.unit_id));
+  const unit_workloads = (await repo.listUnitWorkloads(ownerId)).filter((w) => unitIds.has(w.unit_id));
+  const out = await agent.buildInitialTasks(ctx, {
+    intensity: options.intensity ?? DEFAULT_STUDY_INTENSITY,
+    ...(unit_workloads.length ? { unit_workloads } : {}),
+  });
 
   return repo.runExclusive(ownerId, async (r) => {
     // LLM을 기다리는 사이 같은 과목의 최초 계획이 먼저 저장됐을 수 있으므로 최신 상태로 다시 확인
@@ -631,6 +697,55 @@ export async function saveCalendarBusyAndReplan(
   return repo.runExclusive(ownerId, async (r) => {
     const busy = await r.replaceCalendarBusy(ownerId, intervals);
     return { busy, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+// ───────────────────────── 날짜별 수동 불가 구간 (#145) ─────────────────────────
+
+/**
+ * 날짜별 수동 불가 구간 추가·수정·삭제 → 재계획 (§4.5 트리거 "캘린더 일정 변경", F01·F09).
+ * 주간 패턴·날짜 구간 가용시간·캘린더 일정과 따로 저장되어 서로 덮어쓰지 않고, 재계획 때만 스케줄러가 합쳐 뺌
+ * (매주 수 19~22시 가능 + 이번 수요일만 19~20시 불가 → 그 주는 20시부터, 다음 주는 19시부터).
+ * Google 미연동 사용자도 이것만으로 동작. 겹치는 캘린더 일정이 있으면 둘을 합친 범위가 빠짐.
+ * 구현 가정: 저장과 재계획을 한 잠금 트랜잭션(#84) — 재계획이 실패하면 변경도 롤백되어 그대로 다시 요청하면 됨.
+ * 구현 가정: 지난 구간도 저장은 받음(지난 시간은 어차피 가용시간이 아님, 스케줄러가 now로 자름).
+ */
+export async function addManualUnavailableAndReplan(
+  repo: Repository,
+  ownerId: string,
+  window: WindowInput,
+  now: Date = new Date(),
+): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const unavailable = await r.createManualUnavailable(ownerId, window);
+    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/** 수정 → 재계획. 다른 사용자의 구간·없는 구간은 404 (addManualUnavailableAndReplan 참고) */
+export async function updateManualUnavailableAndReplan(
+  repo: Repository,
+  ownerId: string,
+  unavailableId: string,
+  window: WindowInput,
+  now: Date = new Date(),
+): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const unavailable = await r.updateManualUnavailable(ownerId, unavailableId, window);
+    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/** 삭제 → 재계획. 다른 사용자의 구간·없는 구간은 404 (addManualUnavailableAndReplan 참고) */
+export async function deleteManualUnavailableAndReplan(
+  repo: Repository,
+  ownerId: string,
+  unavailableId: string,
+  now: Date = new Date(),
+): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const unavailable = await r.deleteManualUnavailable(ownerId, unavailableId);
+    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
   });
 }
 
