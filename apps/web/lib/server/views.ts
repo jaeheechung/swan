@@ -105,6 +105,8 @@ export interface CoreConflictView {
   task_ids: [string, string];
   chosen_task_id: string | null;
   options: (ConflictPlan & { keep_task_id: string; hold_task_id: string; task: TaskSummary | null; held_task: TaskSummary | null })[];
+  /** 두 안의 배정에 나오는 모든 과업의 요약 (task_id → 요약). 적용되지 않은 안에만 있는 과업도 화면에서 그릴 수 있게 */
+  tasks: Record<string, TaskSummary>;
 }
 
 export interface ScheduleView {
@@ -162,7 +164,14 @@ function coreConflictView(conflict: CoreConflictRecord | null, summaries: Map<st
     const hold = keep === a ? b : a;
     return { ...o, keep_task_id: keep, hold_task_id: hold, task: summaries.get(keep) ?? null, held_task: summaries.get(hold) ?? null };
   });
-  return { conflict_id: conflict.conflict_id, task_ids: conflict.task_ids, chosen_task_id: conflict.chosen_task_id, options };
+  const tasks: Record<string, TaskSummary> = {};
+  for (const o of conflict.options) {
+    for (const id of [...o.blocks.map((x) => x.task_id), ...conflict.task_ids]) {
+      const t = summaries.get(id);
+      if (t) tasks[id] = t;
+    }
+  }
+  return { conflict_id: conflict.conflict_id, task_ids: conflict.task_ids, chosen_task_id: conflict.chosen_task_id, options, tasks };
 }
 
 export interface OverviewInput {

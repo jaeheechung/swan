@@ -244,6 +244,23 @@ button.col:hover:not(:disabled) { background: none; border-color: var(--hair); }
 .ask input { border: none; flex: 1; padding: 6px 0; min-width: 0; }
 .ask input:focus { outline: none; }
 
+/* ── 시간 부족 선택 · 핵심 충돌 두 안 (시안 08, #102) ── */
+.conflict { padding-bottom: 40px; margin-bottom: 40px; border-bottom: 1.5px dotted var(--hair); }
+.conflict.folded { padding-bottom: 18px; margin-bottom: 28px; }
+.conflict-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 28px; margin-top: 26px; }
+.conflict-card { border: 2px dashed var(--ink); border-radius: 22px; padding: 26px 28px 24px; display: flex; flex-direction: column; }
+.conflict-card.applied { border-style: solid; }
+.conflict-title { font-size: 1.55rem; font-weight: 800; margin: 6px 0 18px; }
+.conflict-box { background: var(--oat); border-radius: 16px; padding: 14px 16px 10px; margin: 8px 0 14px; display: flex; flex-wrap: wrap; gap: 6px 22px; }
+.conflict-group { display: flex; flex-direction: column; gap: 4px; }
+.conflict-stones { display: flex; flex-wrap: wrap; gap: 1px; max-width: 100%; }
+.conflict-hold { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.conflict-hold-title { font-size: 0.85rem; font-weight: 600; margin-right: 6px; }
+.conflict-rows { margin: 16px 0 0; flex: 1; }
+.conflict-rows > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 14px; padding: 12px 0; border-top: 1.5px dotted var(--hair); }
+.conflict-rows dt { color: var(--muted); font-size: 0.85rem; }
+.conflict-rows dd { margin: 0; font-weight: 500; }
+
 /* ── 하루 정리 (시안 09) ───────────────────────────── */
 .review { padding-bottom: 40px; margin-bottom: 40px; border-bottom: 1.5px dotted var(--hair); }
 .review-title { font-size: 2rem; margin: 6px 0 4px; }

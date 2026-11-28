@@ -9,7 +9,8 @@
     "start": "next start",
     "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "demo:data": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/demo-data.ts"
+    "demo:data": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/demo-data.ts",
+    "demo:conflict": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/demo-conflict.ts"
   },
   "dependencies": {
     "@swan/agent": "workspace:*",

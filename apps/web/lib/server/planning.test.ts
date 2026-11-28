@@ -1541,6 +1541,8 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect(conflict.options.map((o) => o.keep_task_id)).toEqual(conflict.task_ids);
       expect(conflict.options.map((o) => o.hold_task_id)).toEqual([...conflict.task_ids].reverse());
       expect(conflict.options[0]!.task?.task_id).toBe(conflict.task_ids[0]);
+      // 두 안의 배정에 나오는 과업 요약 — 적용 안 된 안에만 있는 과업도 화면이 그릴 수 있게
+      expect(Object.keys(conflict.tasks).sort()).toEqual([...conflict.task_ids].sort());
       expectMatchesOption(v, conflict.options[0]!);
       // 조회(GET /api/schedule)에도 같은 충돌
       expect((await getScheduleView(repo, CORE, NOW)).core_conflict).toEqual(conflict);
