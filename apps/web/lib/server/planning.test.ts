@@ -26,7 +26,10 @@ import {
   getOverview,
   getScheduleView,
   getTaskDetail,
+  addManualUnavailableAndReplan,
+  deleteManualUnavailableAndReplan,
   loadReplanInput,
+  updateManualUnavailableAndReplan,
   NotInConflictError,
   PROBLEM_LIST_REMOVED_WARNING,
   replan,
@@ -1336,6 +1339,73 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
 
       await repo.resetUserData(OWNER);
       expect(await repo.listCalendarBusy(OWNER)).toEqual([]);
+    });
+  });
+
+  describe("날짜별 수동 불가 구간 (F01·F09, #145)", () => {
+    const NOW = new Date("2026-12-07T00:00:00.000Z"); // KST 12-07(월) 09:00
+    const OTHER = "owner-web-other";
+    const WED_19_22 = [{ weekday: "WED" as const, start: "19:00", end: "22:00" }];
+    const kst = (date: string, hhmm: string) => new Date(`2026-12-${date}T${hhmm}:00+09:00`).toISOString();
+    /** 그날(KST) 첫 미래 배정의 시작 */
+    const firstStartOn = (v: ScheduleView, date: string) =>
+      v.blocks.filter((b) => !b.is_past && b.start >= kst(date, "00:00") && b.start < kst(date, "23:59")).map((b) => b.start).sort()[0];
+    const thisWed = { start: kst("09", "19:00"), end: kst("09", "20:00") };
+
+    beforeEach(async () => {
+      await saveWeeklyAvailabilityAndReplan(repo, OWNER, WED_19_22, NOW);
+    });
+
+    it("매주 수 19~22시 학생이 이번 수요일만 19~20시 불가 입력 → 다시 열어도 남고, 그 주는 20시·다음 주는 19시부터 배정", async () => {
+      const r = await addManualUnavailableAndReplan(repo, OWNER, thisWed, NOW);
+      expect(r.unavailable).toMatchObject({ start: thisWed.start, end: thisWed.end });
+      expect(await repo.listManualUnavailable(OWNER)).toEqual([r.unavailable]);
+      expect(firstStartOn(r.schedule, "09")).toBe(kst("09", "20:00"));
+      expect(firstStartOn(r.schedule, "16")).toBe(kst("16", "19:00"));
+      const { input } = await loadReplanInput(repo, OWNER, NOW);
+      expect(input.manualUnavailable).toEqual([r.unavailable]);
+      // 주간 기본 시간은 그대로
+      expect(await repo.listWeeklyAvailability(OWNER)).toEqual([{ weekday: 3, start_minute: 19 * 60, end_minute: 22 * 60 }]);
+    });
+
+    it("예외를 수정·삭제해도 다른 날짜의 예외와 주간 기본 시간은 유지되고, 다른 학생에게는 영향이 없다", async () => {
+      await repo.ensureUser(OTHER, "다른 학생");
+      const a = (await addManualUnavailableAndReplan(repo, OWNER, thisWed, NOW)).unavailable;
+      const b = (await addManualUnavailableAndReplan(repo, OWNER, { start: kst("16", "21:00"), end: kst("16", "22:00") }, NOW)).unavailable;
+      const others = (await addManualUnavailableAndReplan(repo, OTHER, thisWed, NOW)).unavailable;
+
+      const moved = await updateManualUnavailableAndReplan(repo, OWNER, a.unavailable_id, { start: kst("09", "19:00"), end: kst("09", "19:30") }, NOW);
+      expect(moved.unavailable).toMatchObject({ unavailable_id: a.unavailable_id, end: kst("09", "19:30") });
+      expect(firstStartOn(moved.schedule, "09")).toBe(kst("09", "19:30"));
+      expect((await repo.listManualUnavailable(OWNER)).map((w) => w.unavailable_id)).toEqual([a.unavailable_id, b.unavailable_id]);
+
+      const removed = await deleteManualUnavailableAndReplan(repo, OWNER, a.unavailable_id, NOW);
+      expect(removed.unavailable.unavailable_id).toBe(a.unavailable_id);
+      expect(firstStartOn(removed.schedule, "09")).toBe(kst("09", "19:00"));
+      expect(await repo.listManualUnavailable(OWNER)).toEqual([b]);
+      expect(await repo.listWeeklyAvailability(OWNER)).toHaveLength(1);
+      expect(await repo.listManualUnavailable(OTHER)).toEqual([others]);
+
+      // 다른 학생의 구간은 수정·삭제할 수 없음 (404), 그대로 남음
+      await expect(updateManualUnavailableAndReplan(repo, OWNER, others.unavailable_id, thisWed, NOW)).rejects.toBeInstanceOf(NotFoundError);
+      await expect(deleteManualUnavailableAndReplan(repo, OWNER, others.unavailable_id, NOW)).rejects.toBeInstanceOf(NotFoundError);
+      expect(await repo.listManualUnavailable(OTHER)).toEqual([others]);
+    });
+
+    it("같은 날 19:30~20:30 외부 일정이 겹치면 20:30부터, 외부 일정만 취소하면 수동 예외대로 20시부터 배정", async () => {
+      await addManualUnavailableAndReplan(repo, OWNER, thisWed, NOW);
+      const withBusy = await saveCalendarBusyAndReplan(repo, OWNER, [{ start: kst("09", "19:30"), end: kst("09", "20:30") }], NOW);
+      expect(firstStartOn(withBusy.schedule, "09")).toBe(kst("09", "20:30"));
+      const cancelled = await saveCalendarBusyAndReplan(repo, OWNER, [], NOW);
+      expect(firstStartOn(cancelled.schedule, "09")).toBe(kst("09", "20:00"));
+    });
+
+    it("재계획이 실패하면 추가되지 않고, 데모 초기화로 지워진다", async () => {
+      await expect(addManualUnavailableAndReplan(failingReplanOnce(repo), OWNER, thisWed, NOW)).rejects.toThrow("재계획 실패 주입");
+      expect(await repo.listManualUnavailable(OWNER)).toEqual([]);
+      await addManualUnavailableAndReplan(repo, OWNER, thisWed, NOW);
+      await repo.resetUserData(OWNER);
+      expect(await repo.listManualUnavailable(OWNER)).toEqual([]);
     });
   });
 
