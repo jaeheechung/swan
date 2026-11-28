@@ -3,7 +3,8 @@
  * zod 공통 스키마 + validatePlanData(참조·소속·중복)를 통과해야만 밖으로 나갑니다.
  * 실패하면 AgentOutputError를 던지고, 잘못된 결과는 저장·스케줄러로 넘어가지 않습니다.
  *
- * 구현 가정: 재시도·호출 횟수 상한은 아직 없음 (§11 LLM 운영 미정). TODO(LLM 파트)
+ * 모델 호출 실패는 종류별로 나눠 던집니다(#198): 잠깐 닿지 못함(AgentUnavailableError), 시간 초과(AgentTimeoutError).
+ * 다시 시도는 Gemini 클라이언트가 한 번 하고, 사용자당 호출 상한은 백엔드(apps/web agent-guard)가 맡습니다.
  */
 import {
   Chapter,
@@ -18,6 +19,7 @@ import {
 } from "@swan/contracts";
 import { z } from "zod";
 import {
+  AgentUsage,
   type BuildTasksResult,
   DEFAULT_STUDY_INTENSITY,
   type ParseProblemListResult,
@@ -34,6 +36,31 @@ import {
 
 export class AgentInputError extends Error {}
 
+/**
+ * 서비스 LLM에 잠깐 닿지 못함 (#198): 네트워크 오류, 모델 쪽 429(호출 한도 초과)·5xx.
+ * 한 번 다시 시도한 뒤에도 실패한 경우다. 조금 뒤 다시 시도하면 될 수 있다. 메시지에 키·원문을 넣지 않는다.
+ * (키가 틀렸거나 요청 형식이 잘못된 400·403 등은 우리 쪽 설정 문제라 일반 Error로 둔다)
+ */
+export class AgentUnavailableError extends Error {
+  readonly code = "AGENT_UNAVAILABLE";
+  readonly retryable = true;
+  /** 모델 쪽 HTTP 상태. 네트워크 오류로 응답이 없었으면 null */
+  constructor(message: string, readonly status: number | null = null) {
+    super(message);
+    this.name = "AgentUnavailableError";
+  }
+}
+
+/** 서비스 LLM 응답이 정해진 시간 안에 오지 않음 (#198). 한 번 다시 시도한 뒤에도 시간 초과인 경우 */
+export class AgentTimeoutError extends Error {
+  readonly code = "AGENT_TIMEOUT";
+  readonly retryable = true;
+  constructor(message: string, readonly timeoutMs: number) {
+    super(message);
+    this.name = "AgentTimeoutError";
+  }
+}
+
 /** validatePlanData의 이슈 + 이 파일의 추가 검사(SCHEMA·META_MISMATCH·NOT_FRESH·WRONG_COURSE) */
 export interface AgentIssue {
   code: ValidationIssue["code"] | "SCHEMA" | "META_MISMATCH" | "NOT_FRESH" | "WRONG_COURSE";
@@ -45,6 +72,8 @@ export class AgentOutputError extends Error {
   constructor(
     public readonly step: "parseSyllabus" | "readSyllabus" | "parseProblemList" | "buildInitialTasks",
     public readonly issues: AgentIssue[],
+    /** 모델을 부른 뒤 출력이 틀려 거부한 경우의 토큰 사용량 (#198). 실패한 호출도 비용이라 로그에 남길 수 있게 */
+    public readonly usage?: AgentUsage,
   ) {
     super(`에이전트 출력 검증 실패(${step}): ${issues.map((i) => i.message).join(" / ")}`);
   }
@@ -65,6 +94,17 @@ function parseOrThrow<T>(step: AgentOutputError["step"], schema: z.ZodType<T>, v
 function checkPlan(step: AgentOutputError["step"], data: PlanData, extra: AgentIssue[] = []) {
   const issues: AgentIssue[] = [...validatePlanData(data), ...extra];
   if (issues.length > 0) throw new AgentOutputError(step, issues);
+}
+
+/** 결과 검증이 실패해도, 이미 모델을 부른 토큰 사용량은 에러에 실어 보낸다 (#198) */
+function keepUsage<T>(raw: { usage?: unknown } | null | undefined, check: () => T): T {
+  try {
+    return check();
+  } catch (e) {
+    const usage = AgentUsage.safeParse(raw?.usage);
+    if (e instanceof AgentOutputError && !e.usage && usage.success) throw new AgentOutputError(e.step, e.issues, usage.data);
+    throw e;
+  }
 }
 
 const emptyPlan = (ctx: PlanContext): PlanData => ({ ...ctx, tasks: [] });
@@ -102,7 +142,10 @@ function requireSyllabusInput(input: ReadSyllabusInput) {
 function checkSyllabus(step: "parseSyllabus" | "readSyllabus", course: Course, ctx: PlanContext, raw: unknown): ParseSyllabusResult {
   const out = parseOrThrow<ParseSyllabusResult>(
     step,
-    z.object({ chapters: z.array(Chapter), units: z.array(StudyUnit), warnings: Warnings, workloads: z.array(UnitWorkload).optional() }),
+    z.object({
+      chapters: z.array(Chapter), units: z.array(StudyUnit), warnings: Warnings,
+      workloads: z.array(UnitWorkload).optional(), usage: AgentUsage.optional(),
+    }),
     raw,
   );
   const newUnitIds = new Set(out.units.map((u) => u.unit_id));
@@ -124,9 +167,29 @@ function checkSyllabus(step: "parseSyllabus" | "readSyllabus", course: Course, c
   return out;
 }
 
+/** 문제 목록 해석 결과: 형식, 참조, 요청한 과목 소속을 확인 */
+function checkProblemList(course: Course, ctx: PlanContext, raw: unknown): ParseProblemListResult {
+  const out = parseOrThrow<ParseProblemListResult>(
+    "parseProblemList",
+    z.object({ problemSets: z.array(ProblemSet), questions: z.array(QuestionItem), warnings: Warnings, usage: AgentUsage.optional() }),
+    raw,
+  );
+  checkPlan(
+    "parseProblemList",
+    { ...emptyPlan(ctx), problemSets: [...ctx.problemSets, ...out.problemSets], questions: [...ctx.questions, ...out.questions] },
+    [
+      ...wrongCourse("자료", out.problemSets.map((p) => ({ id: p.problem_set_id, course_id: p.course_id })), course),
+      ...out.questions
+        .filter((q) => !out.problemSets.some((p) => p.problem_set_id === q.problem_set_id))
+        .map((q): AgentIssue => ({ code: "WRONG_COURSE", id: q.question_id, message: `문항(${q.label})이 이번 해석 결과의 자료에 속하지 않습니다` })),
+    ],
+  );
+  return out;
+}
+
 /** agent 내부 생성 경로가 공유하는 과업 출력 검증. */
 export function checkTasks(step: AgentOutputError["step"], ctx: PlanContext, existing: Task[], raw: BuildTasksResult): BuildTasksResult {
-  const out = parseOrThrow(step, z.object({ tasks: z.array(Task), meta: z.array(TaskBlockMeta) }), raw);
+  const out = parseOrThrow(step, z.object({ tasks: z.array(Task), meta: z.array(TaskBlockMeta), usage: AgentUsage.optional() }), raw);
   const extra: AgentIssue[] = [];
   const metaIds = out.meta.map((m) => m.task_id);
   for (const t of out.tasks) {
@@ -151,33 +214,20 @@ export function withValidation(inner: SwanAgent): SwanAgent {
   return {
     async parseSyllabus(course, kind, text, ctx) {
       requireText(text);
-      return checkSyllabus("parseSyllabus", course, ctx, await inner.parseSyllabus(course, kind, text, ctx));
+      const raw = await inner.parseSyllabus(course, kind, text, ctx);
+      return keepUsage(raw, () => checkSyllabus("parseSyllabus", course, ctx, raw));
     },
 
     async readSyllabus(course, input, ctx) {
       requireSyllabusInput(input);
-      return checkSyllabus("readSyllabus", course, ctx, await inner.readSyllabus(course, input, ctx));
+      const raw = await inner.readSyllabus(course, input, ctx);
+      return keepUsage(raw, () => checkSyllabus("readSyllabus", course, ctx, raw));
     },
 
     async parseProblemList(course, text, ctx) {
       requireText(text);
       const raw = await inner.parseProblemList(course, text, ctx);
-      const out = parseOrThrow<ParseProblemListResult>(
-        "parseProblemList",
-        z.object({ problemSets: z.array(ProblemSet), questions: z.array(QuestionItem), warnings: Warnings }),
-        raw,
-      );
-      checkPlan(
-        "parseProblemList",
-        { ...emptyPlan(ctx), problemSets: [...ctx.problemSets, ...out.problemSets], questions: [...ctx.questions, ...out.questions] },
-        [
-          ...wrongCourse("자료", out.problemSets.map((p) => ({ id: p.problem_set_id, course_id: p.course_id })), course),
-          ...out.questions
-            .filter((q) => !out.problemSets.some((p) => p.problem_set_id === q.problem_set_id))
-            .map((q): AgentIssue => ({ code: "WRONG_COURSE", id: q.question_id, message: `문항(${q.label})이 이번 해석 결과의 자료에 속하지 않습니다` })),
-        ],
-      );
-      return out;
+      return keepUsage(raw, () => checkProblemList(course, ctx, raw));
     },
 
     async buildInitialTasks(ctx, options) {

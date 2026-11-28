@@ -21,7 +21,7 @@ export * from "./types";
 export { createMockAgent, type MockAgentOptions } from "./mock";
 export { createRuleBasedAgent } from "./rule-based";
 export { createGeminiAgent, createGeminiClient, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, type GeminiClient } from "./gemini";
-export { AgentInputError, AgentOutputError, type AgentIssue, withValidation } from "./validated";
+export { AgentInputError, AgentOutputError, AgentTimeoutError, AgentUnavailableError, type AgentIssue, withValidation } from "./validated";
 
 /**
  * 앱이 쓰는 에이전트. 항상 검증 래퍼를 거칩니다. 환경변수 `LLM_PROVIDER`로 고릅니다 (#164).
