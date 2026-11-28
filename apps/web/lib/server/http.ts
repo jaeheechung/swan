@@ -3,7 +3,7 @@
  *
  * 응답 에러 형태: { error: { code, message, issues? } }
  */
-import { AgentInputError, AgentOutputError } from "@swan/agent";
+import { AgentInputError, AgentOutputError, AgentTimeoutError, AgentUnavailableError } from "@swan/agent";
 import { InvalidProgressError } from "@swan/contracts";
 import {
   ConflictError,
@@ -59,6 +59,9 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
   if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);
   if (e instanceof AgentOutputError) return fail(422, "AGENT_OUTPUT", "에이전트 출력 검증에 실패했습니다", e.issues);
+  // 서비스 LLM 연결 실패·시간 초과(#85, #202): 잠시 뒤 같은 요청을 다시 보내면 됨. 원인 메시지(모델 응답 일부)는 내보내지 않음
+  if (e instanceof AgentUnavailableError) return fail(502, e.code, "AI 서비스에 잠시 연결하지 못했습니다. 잠시 뒤 다시 시도하세요");
+  if (e instanceof AgentTimeoutError) return fail(504, e.code, "AI 응답이 늦어 중단했습니다. 잠시 뒤 다시 시도하세요");
   // 사용자당 에이전트 호출 상한(#85) — Retry-After 뒤에 다시 시도
   if (e instanceof AgentRateLimitError) return fail(429, e.code, e.message, undefined, { "retry-after": String(e.retryAfterSeconds) });
   console.error("[api] 처리하지 못한 에러", e);

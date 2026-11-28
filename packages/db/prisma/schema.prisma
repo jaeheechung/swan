@@ -274,7 +274,7 @@ model UnitWorkload {
   @@map("unit_workload")
 }
 
-/// 구현 가정(#85): 서비스 에이전트(LLM) 호출 기록 — 단계·소요 시간·성공 여부만, 원문·키는 남기지 않음.
+/// 구현 가정(#85): 서비스 에이전트(LLM) 호출 기록 — 단계·소요 시간·성공 여부·토큰 수만, 원문·키는 남기지 않음.
 /// 사용자당 호출 상한(시간당)을 서버리스 인스턴스와 무관하게 세는 데에도 씀. error_code는 실패한 에러 종류(성공이면 null)
 model AgentCall {
   call_id     String   @id
@@ -284,6 +284,11 @@ model AgentCall {
   duration_ms Int
   ok          Boolean
   error_code  String?
+  /// 토큰 사용량 (#202). 모델을 실제로 부른 호출만(성공, 또는 출력이 틀려 거부된 경우). mock·규칙 기반·연결 실패는 null
+  model         String?
+  input_tokens  Int?
+  output_tokens Int?
+  total_tokens  Int?
 
   user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 

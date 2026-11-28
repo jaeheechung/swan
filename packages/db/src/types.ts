@@ -58,7 +58,7 @@ export const UnitWorkload = z.object({ unit_id: Id, weeks: z.number().positive()
 export type UnitWorkload = z.infer<typeof UnitWorkload>;
 
 /**
- * 구현 가정(#85): 서비스 에이전트 호출 기록 한 건. 원문·키는 담지 않음.
+ * 구현 가정(#85): 서비스 에이전트 호출 기록 한 건 (단계·시간·성공 여부·토큰 수). 원문·키는 담지 않음.
  * error_code는 실패한 에러 종류(예: AGENT_INPUT·AGENT_OUTPUT·Error), 성공이면 null
  */
 export const AgentCallRecord = z.object({
@@ -67,8 +67,18 @@ export const AgentCallRecord = z.object({
   duration_ms: z.number().int().min(0),
   ok: z.boolean(),
   error_code: z.string().max(100).nullable(),
+  /** 토큰 사용량 (#202). 모델을 부르지 않았거나 응답이 없으면 null */
+  usage: z
+    .object({
+      model: z.string().min(1),
+      input_tokens: z.number().int().nonnegative(),
+      output_tokens: z.number().int().nonnegative(),
+      total_tokens: z.number().int().nonnegative(),
+    })
+    .nullable()
+    .default(null),
 });
-export type AgentCallRecord = z.infer<typeof AgentCallRecord>;
+export type AgentCallRecord = z.input<typeof AgentCallRecord>;
 
 /** 구현 가정: 7번 Task에 없는 계획용 보조값 */
 export const TaskPlanMeta = z.object({

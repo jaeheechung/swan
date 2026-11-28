@@ -7,6 +7,10 @@ CREATE TABLE "agent_call" (
     "duration_ms" INTEGER NOT NULL,
     "ok" BOOLEAN NOT NULL,
     "error_code" TEXT,
+    "model" TEXT,
+    "input_tokens" INTEGER,
+    "output_tokens" INTEGER,
+    "total_tokens" INTEGER,
 
     CONSTRAINT "agent_call_pkey" PRIMARY KEY ("call_id")
 );

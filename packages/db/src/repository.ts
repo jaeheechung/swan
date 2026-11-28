@@ -714,8 +714,8 @@ function buildRepository(db: Db, scope: Scope) {
      * 구현 가정: 데모 초기화(resetUserData)는 호출 기록을 지우지 않음 — 초기화로 호출 상한을 우회하지 못하게.
      */
     async recordAgentCall(ownerId: string, record: AgentCallRecord): Promise<void> {
-      const r = AgentCallRecord.parse(record);
-      await c.agentCall.create({ data: { call_id: newId("call"), user_id: ownerId, ...r, started_at: new Date(r.started_at) } });
+      const { usage, ...r } = AgentCallRecord.parse(record);
+      await c.agentCall.create({ data: { call_id: newId("call"), user_id: ownerId, ...r, ...(usage ?? {}), started_at: new Date(r.started_at) } });
     },
 
     /** since 이후 시작한 에이전트 호출 수 (#85 사용자당 상한). excludeErrors의 에러로 끝난 호출(예: 입력 거부)은 세지 않음 */

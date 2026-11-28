@@ -1,5 +1,5 @@
 /** 에이전트 호출 상한·호출 로그 (#85). 기록은 테스트 DB(agent_call)에 남김 */
-import { AgentInputError, createMockAgent, type SwanAgent, withValidation } from "@swan/agent";
+import { AgentInputError, AgentOutputError, AgentTimeoutError, AgentUnavailableError, createMockAgent, type SwanAgent, withValidation } from "@swan/agent";
 import type { Course } from "@swan/contracts";
 import { createPrismaClient, createRepository } from "@swan/db";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -49,7 +49,7 @@ describe.skipIf(!testDbUrl)("에이전트 호출 상한·로그 (#85)", () => {
     const { agent } = counting();
     await parse(guardAgent(agent, repo, OWNER, opts()));
     expect(lines).toHaveLength(1);
-    expect(JSON.parse(lines[0]!)).toEqual({ event: "agent_call", step: "parseSyllabus", user_id: OWNER, duration_ms: 0, ok: true, error: null });
+    expect(JSON.parse(lines[0]!)).toEqual({ event: "agent_call", step: "parseSyllabus", user_id: OWNER, duration_ms: 0, ok: true, error: null, usage: null });
     expect(lines[0]).not.toContain(SECRET_TEXT);
     const rows = await db.agentCall.findMany({ where: { user_id: OWNER } });
     expect(rows).toEqual([expect.objectContaining({ step: "parseSyllabus", ok: true, error_code: null, duration_ms: 0 })]);
@@ -94,6 +94,41 @@ describe.skipIf(!testDbUrl)("에이전트 호출 상한·로그 (#85)", () => {
     await expect(parse(guardAgent(ok.agent, repo, OWNER, opts(1)))).rejects.toBeInstanceOf(AgentRateLimitError);
     // 다른 사용자는 아직 0회
     await expect(guardAgent(ok.agent, repo, OTHER, opts(1)).parseSyllabus(course, "SYLLABUS", "x", { courses: [course], chapters: [], units: [], problemSets: [], questions: [] })).resolves.toBeDefined();
+  });
+
+  it("토큰 사용량을 로그·DB에 남긴다 — 성공은 결과의 usage, 출력이 틀려 거부된 호출은 AgentOutputError.usage (#202)", async () => {
+    const usage = { model: "gemini-3.5-flash-lite", input_tokens: 1200, output_tokens: 300, total_tokens: 1500 };
+    const mock = createMockAgent();
+    const ok: SwanAgent = { ...mock, parseSyllabus: async (...args) => ({ ...(await mock.parseSyllabus(...args)), usage }) };
+    await parse(guardAgent(ok, repo, OWNER, opts()));
+    const bad: SwanAgent = { ...mock, parseSyllabus: async () => Promise.reject(new AgentOutputError("parseSyllabus", [{ code: "SCHEMA", message: "x" }], usage)) };
+    await expect(parse(guardAgent(bad, repo, OWNER, opts()))).rejects.toBeInstanceOf(AgentOutputError);
+
+    expect(lines.map((l) => JSON.parse(l))).toEqual([
+      expect.objectContaining({ ok: true, error: null, usage }),
+      expect.objectContaining({ ok: false, error: "AGENT_OUTPUT", usage }),
+    ]);
+    const rows = await db.agentCall.findMany({ where: { user_id: OWNER }, orderBy: { ok: "desc" } });
+    expect(rows.map((r) => [r.ok, r.model, r.input_tokens, r.output_tokens, r.total_tokens])).toEqual([
+      [true, usage.model, 1200, 300, 1500],
+      [false, usage.model, 1200, 300, 1500],
+    ]);
+  });
+
+  it("연결 실패·시간 초과는 에러 종류로 기록하고 상한에 세며, 502·504로 응답한다 (#202)", async () => {
+    const mock = createMockAgent();
+    const failing = (e: Error): SwanAgent => ({ ...mock, parseSyllabus: async () => Promise.reject(e) });
+    const down = await parse(guardAgent(failing(new AgentUnavailableError("Gemini 503", 503)), repo, OWNER, opts(2))).catch((e: unknown) => e);
+    const slow = await parse(guardAgent(failing(new AgentTimeoutError("시간 초과", 30_000)), repo, OWNER, opts(2))).catch((e: unknown) => e);
+    expect(lines.map((l) => JSON.parse(l).error)).toEqual(["AGENT_UNAVAILABLE", "AGENT_TIMEOUT"]);
+    await expect(parse(guardAgent(mock, repo, OWNER, opts(2)))).rejects.toBeInstanceOf(AgentRateLimitError);
+
+    const r502 = toErrorResponse(down);
+    expect(r502.status).toBe(502);
+    expect(await r502.json()).toEqual({ error: { code: "AGENT_UNAVAILABLE", message: expect.stringContaining("다시 시도") } });
+    const r504 = toErrorResponse(slow);
+    expect(r504.status).toBe(504);
+    expect(((await r504.json()) as { error: { code: string } }).error.code).toBe("AGENT_TIMEOUT");
   });
 
   it("기록 저장이 실패해도 요청 결과는 그대로 돌려준다", async () => {
