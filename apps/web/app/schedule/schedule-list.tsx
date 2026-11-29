@@ -1,5 +1,5 @@
 "use client";
-// S02 스케줄 — 디자인: docs/design/stone (04 오늘 목록 · 06 전체 기간 · 09 전날 미기록)
+// S02 홈(오늘)·스케줄(전체 기간) — 디자인: docs/design/stone (04 오늘 목록 · 06 전체 기간 · 09 전날 미기록)
 // - 오늘: 점선 길 위에 블록마다 돌 하나. 지금 블록은 크게, 빈 시간은 "N시간 비어 있음"
 // - 전체 기간: 날마다 돌을 쌓은 기둥, 고른 날의 블록 목록, 추가 블록 요청(F09)
 // - 지난 배정의 기록이 없으면(UNRECORDED) 위에 하루 정리 패널 (§4.7, 미기록 ≠ 미수행, 자동 0% 없음)
@@ -7,6 +7,7 @@
 import { studyDayKey } from "@swan/scheduler/study-day";
 import type { Course } from "@swan/contracts";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
 import {
@@ -42,10 +43,15 @@ const blockMinutes = (b: Block) => minutesBetween(b.start, b.end);
 const needsReview = (b: Block) => b.review_status === "UNRECORDED" && b.task.remaining_percent > 0;
 const titleOf = (b: Block) => b.task.instruction_text ?? b.task.scope_labels.join(", ");
 
-export default function ScheduleList() {
+/**
+ * home: 홈(/) — 오늘 목록과 하루 마무리. period: 스케줄(/schedule) — 전체 기간.
+ * 기록 안 한 배정 정리·핵심 충돌 선택은 두 화면 모두 위에 띄움
+ */
+export default function ScheduleList({ mode }: { mode: "home" | "period" }) {
+  const router = useRouter();
   const [view, setView] = useState<ScheduleView | null>(null);
   const [courses, setCourses] = useState<Course[]>([]);
-  const [tab, setTab] = useState<"today" | "period" | "dayend">("today");
+  const [tab, setTab] = useState<"today" | "period" | "dayend">(mode === "home" ? "today" : "period");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // 핵심 충돌 선택 뒤의 안내. 재계획으로 패널이 다시 그려지거나 사라져도 남도록 여기서 들고 있음
@@ -64,10 +70,12 @@ export default function ScheduleList() {
     }
   }, []);
 
-  // 수행 화면에서 오늘 마지막 블록을 기록하고 넘어오면 하루 마무리 탭으로 (/schedule?tab=dayend)
+  // ?tab=dayend → 하루 마무리 (수행 화면에서 오늘 마지막 블록을 기록하고 넘어올 때). 하루 마무리는 홈에 있으므로 스케줄에서 오면 홈으로 보냄
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get("tab") === "dayend") setTab("dayend");
-  }, []);
+    if (new URLSearchParams(window.location.search).get("tab") !== "dayend") return;
+    if (mode === "home") setTab("dayend");
+    else router.replace("/?tab=dayend");
+  }, [mode, router]);
 
   useEffect(() => {
     void load("GET");
@@ -100,8 +108,7 @@ export default function ScheduleList() {
   return (
     <div className="page">
       <div className="tabs">
-        <button className={`tab${tab === "today" ? " on" : ""}`} onClick={() => setTab("today")}>오늘</button>
-        <button className={`tab${tab === "period" ? " on" : ""}`} onClick={() => setTab("period")}>전체 기간</button>
+        <span className="tab on">{mode === "home" ? (tab === "dayend" ? "하루 마무리" : "오늘") : "전체 기간"}</span>
         <span className="tabs-gap" />
         <button className="ghost small" disabled={busy} onClick={() => load("POST")}>↻ 다시 맞추기</button>
       </div>
@@ -126,7 +133,7 @@ export default function ScheduleList() {
       )}
 
       {view && view.blocks.length > 0 && tab === "today" && <TodayLine view={view} onFinish={() => setTab("dayend")} />}
-      {view && view.blocks.length > 0 && tab === "dayend" && <DayEnd view={view} courses={courses} onBack={() => setTab("today")} onTomorrow={() => setTab("period")} />}
+      {view && view.blocks.length > 0 && tab === "dayend" && <DayEnd view={view} courses={courses} onBack={() => setTab("today")} onTomorrow={() => router.push("/schedule")} />}
       {view && view.blocks.length > 0 && tab === "period" && <PeriodView view={view} courses={courses} onChange={setView} />}
     </div>
   );

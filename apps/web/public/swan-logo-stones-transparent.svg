@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="62 128 484 384" width="968" height="768">
+<!-- 돌을 쌓은 백조 · 배경 투명 · 선 없이 돌 색으로 구분 · 질감 없는 깔끔한 버전 -->
+<g>
+  <ellipse cx="260" cy="424" rx="150" ry="72" fill="#ede7db" transform="rotate(-5 260 424)"/>
+  <ellipse cx="112" cy="366" rx="36" ry="21" fill="#dcdcd8" transform="rotate(-28 112 366)"/>
+  <ellipse cx="416" cy="354" rx="40" ry="28" fill="#e6e0d3" transform="rotate(32 416 354)"/>
+  <ellipse cx="368" cy="300" rx="36" ry="26" fill="#dfdfdb" transform="rotate(-4 368 300)"/>
+  <ellipse cx="388" cy="245" rx="33" ry="24" fill="#e9e3d7" transform="rotate(-34 388 245)"/>
+  <ellipse cx="428" cy="180" rx="48" ry="34" fill="#efeae0" transform="rotate(-4 428 180)"/>
+</g>
+<!-- 부리도 살구색 조약돌 하나 (살구 위에서도 보이게 더 진한 결 자국) -->
+<ellipse cx="505" cy="190" rx="28" ry="14" fill="#eba99c" transform="rotate(16 505 190)"/>
+<!-- 혹: 부리 뿌리에 겹쳐 얹은 작은 갈색 돌 -->
+<ellipse cx="483" cy="180" rx="12" ry="9" fill="#7a6656" transform="rotate(12 483 180)"/>
+<circle cx="440" cy="174" r="7" fill="#4a4038"/>
+</svg>

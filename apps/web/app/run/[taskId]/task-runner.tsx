@@ -158,7 +158,7 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
       setNote("");
       if (fromTimer && !r.duplicate) {
         const nb = nextBlockAfter(r.schedule.blocks, taskId, r.schedule.now);
-        setAdvance({ href: nb ? `/run/${nb.task_id}?block=${nb.block_id}` : "/schedule?tab=dayend", block: nb, left: ADVANCE_SECONDS });
+        setAdvance({ href: nb ? `/run/${nb.task_id}?block=${nb.block_id}` : "/?tab=dayend", block: nb, left: ADVANCE_SECONDS });
       }
       await load();
       await loadDay().catch(() => undefined);
