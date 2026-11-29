@@ -14,6 +14,7 @@
  */
 import { randomUUID } from "node:crypto";
 import {
+  applyProgress,
   Chapter,
   Course,
   CourseInput,
@@ -80,6 +81,7 @@ import {
   type HoldCandidate,
   HoldReason,
   type ProgressRecord,
+  ProgressRecordEdit,
   ProgressSubmission,
   ResumeNoteUpdate,
   ReviewInput,
@@ -771,6 +773,56 @@ function buildRepository(db: Db, scope: Scope) {
         await assertTaskOwned(tx, ownerId, taskId);
         const row = await tx.task.update({ where: { task_id: taskId }, data: { resume_note: note?.trim() || null }, include: taskInclude });
         return toTask(row);
+      });
+    },
+
+    /**
+     * 수행 기록 정정 (구현 가정, 명세 §11 "기존 응답 정정"): 기록 하나의 수행률·메모를 고침.
+     * 잔여율은 코드로만 다시 계산 — 같은 Task의 기록을 원래 적용 순서대로 첫 기록의 갱신 전 잔여율부터 applyProgress로 다시 적용하고
+     * (고친 기록만 새 수행률), 각 기록의 갱신 전·후 잔여율과 Task 잔여율을 그 결과로 바꿈. 다른 기록의 수행률·메모는 그대로.
+     * - 고친 기록에 edited_at을 남김. 원래 값은 보관하지 않음 (구현 가정)
+     * - 마지막 기록의 메모를 고치면 이어할 메모(resume_note)도 그 메모로 (비우면 resume_note는 그대로 — 메모 없는 응답과 같은 원칙)
+     * - 세션·배정 연결·기록 시각은 그대로 → 하루 정리 판정(미기록 ≠ 미수행)은 수행률 0 ↔ 양수가 바뀔 때만 바뀜
+     * - 재계획은 부르는 쪽(apps/web planning)이 같은 잠금 안에서 함
+     */
+    async editProgressRecord(ownerId: string, taskId: string, recordId: string, edit: ProgressRecordEdit): Promise<{ task: Task; record: ProgressRecord }> {
+      const e = ProgressRecordEdit.parse(edit);
+      return exclusive(ownerId, async (tx) => {
+        await assertTaskOwned(tx, ownerId, taskId);
+        // listProgressRecords와 같은 순서 = 적용했던 순서
+        const rows = await tx.progressRecord.findMany({
+          where: { task_id: taskId },
+          orderBy: [{ created_at: "asc" }, { remaining_before: "desc" }, { remaining_after: "desc" }],
+        });
+        const target = rows.find((r) => r.record_id === recordId);
+        if (!target) throw new NotFoundError(`수행 기록(${recordId})을 찾을 수 없습니다`);
+
+        const note = e.note?.trim() || null;
+        let remaining = Number(rows[0]!.remaining_before);
+        for (const r of rows) {
+          const isTarget = r.record_id === recordId;
+          const percent = isTarget ? e.progress_percent : r.progress_percent;
+          const before = remaining;
+          remaining = applyProgress(before, percent);
+          const changed = isTarget || Number(r.remaining_before) !== before || Number(r.remaining_after) !== remaining;
+          if (!changed) continue;
+          await tx.progressRecord.update({
+            where: { record_id: r.record_id },
+            data: {
+              remaining_before: new Prisma.Decimal(before),
+              remaining_after: new Prisma.Decimal(remaining),
+              ...(isTarget ? { progress_percent: percent, note, edited_at: new Date() } : {}),
+            },
+          });
+        }
+        const isLast = rows.at(-1)!.record_id === recordId;
+        const task = await tx.task.update({
+          where: { task_id: taskId },
+          data: { remaining_percent: new Prisma.Decimal(remaining), ...(isLast && note ? { resume_note: note } : {}) },
+          include: taskInclude,
+        });
+        const record = await tx.progressRecord.findUniqueOrThrow({ where: { record_id: recordId } });
+        return { task: toTask(task), record: toProgressRecord(record) };
       });
     },
 

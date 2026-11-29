@@ -606,6 +606,24 @@ export async function submitProgressAndReplan(repo: Repository, ownerId: string,
   return { ...result, schedule: scheduleView };
 }
 
+/**
+ * 수행 기록 정정 (구현 가정, 명세 §11 "기존 응답 정정"): 기록 하나의 수행률·메모를 고치고 → 재계획.
+ * 잔여율은 저장소(editProgressRecord)가 같은 Task의 기록을 처음부터 applyProgress로 다시 적용해 계산 (코드, LLM 아님).
+ * 구현 가정: 정정 + 재계획을 한 잠금 트랜잭션 — 재계획이 실패하면 정정도 롤백 (기록은 이미 있던 것이라 잃는 응답이 없음).
+ */
+export async function editProgressAndReplan(
+  repo: Repository,
+  ownerId: string,
+  input: { task_id: string; record_id: string; progress_percent: number; note: string | null },
+  now: Date = new Date(),
+) {
+  return repo.runExclusive(ownerId, async (r) => {
+    const result = await r.editProgressRecord(ownerId, input.task_id, input.record_id, { progress_percent: input.progress_percent, note: input.note });
+    const schedule = await replanLocked(r, ownerId, now);
+    return { ...result, schedule };
+  });
+}
+
 // ───────────────────────── F07·§4.7 하루 정리 (#88) ─────────────────────────
 
 export interface ReviewResponse {

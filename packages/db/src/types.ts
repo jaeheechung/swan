@@ -242,8 +242,17 @@ export const ProgressRecord = z.object({
   remaining_after: RemainingPercent,
   note: z.string().nullable(),
   created_at: IsoDateTime,
+  /** 구현 가정(§11): 사용자가 고친 시각. 고친 적 없으면 null */
+  edited_at: IsoDateTime.nullable(),
 });
 export type ProgressRecord = z.infer<typeof ProgressRecord>;
+
+/** 구현 가정(§11 기존 응답 정정): 수행 기록 하나의 수행률·메모 고치기. 같은 Task의 기록을 처음부터 다시 적용해 잔여율을 다시 계산 */
+export const ProgressRecordEdit = z.strictObject({
+  progress_percent: z.number().int().min(0).max(100),
+  note: z.string().max(2000).nullable(),
+});
+export type ProgressRecordEdit = z.infer<typeof ProgressRecordEdit>;
 
 /**
  * Task의 실제 완료 시각 (#96, 재계획 입력 completedTaskEnds의 근거).

@@ -512,6 +512,8 @@ model ProgressRecord {
   /// 구현 가정(#88): 이 기록을 만든 하루 정리 요청 ID (사용자별, 재전송 판정용). 일반 수행률 응답은 null
   review_request_id String?
   created_at        DateTime @default(now()) @db.Timestamptz(3)
+  /// 구현 가정(§11 기존 응답 정정): 사용자가 이 기록의 수행률·메모를 고친 시각. 고친 적 없으면 null. 원래 값은 보관하지 않음
+  edited_at         DateTime? @db.Timestamptz(3)
 
   task    Task              @relation(fields: [task_id], references: [task_id], onDelete: Cascade)
   session ExecutionSession? @relation(fields: [session_id], references: [session_id], onDelete: SetNull)
