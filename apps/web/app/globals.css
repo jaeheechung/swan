@@ -475,3 +475,51 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .cal-panel { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; margin-top: 8px; padding: 12px 16px; border: 1.8px dashed var(--hair); border-radius: 16px; }
 .cal-account { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .cal-account strong { font-weight: 700; }
+
+/* ── 전체 일정 · 주차 상세 (#211·#212): Structured형 주간 타임라인 ── */
+.wk-legend { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center; }
+.wk-bar-sample { width: 7px; height: 18px; border-radius: 4px; border: 1.3px solid var(--ink-2); display: inline-block; }
+.wk-bar-sample.kind-CLASS, .wk-fixed.kind-CLASS .wk-bar { background: var(--sea); }
+.wk-bar-sample.kind-CALENDAR, .wk-fixed.kind-CALENDAR .wk-bar { background: var(--oat); }
+.wk-row { padding: 0 0 30px; margin-bottom: 34px; border-bottom: 1.5px dotted var(--hair); }
+.wk-row-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; text-decoration: none; margin-bottom: 14px; color: var(--ink); }
+.wk-row-head strong { font-size: 1.35rem; font-weight: 800; letter-spacing: -0.02em; }
+.wk-row-head .num { color: var(--ink-2); font-weight: 600; }
+.wk-row-head .wk-more { margin-left: auto; font-size: 0.85rem; color: var(--muted); }
+.wk-row-head:hover .wk-more { color: var(--ink); text-decoration: underline; }
+.wk-click { cursor: pointer; border-radius: 18px; }
+.wk-click:hover { background: rgba(74, 64, 56, 0.025); }
+.wk-grid { display: grid; grid-template-columns: 26px repeat(7, minmax(0, 1fr)); gap: 0 8px; }
+.wk-hours { position: relative; margin-top: 46px; height: var(--wk-h); }
+.wk-hours span { position: absolute; right: 2px; transform: translateY(-50%); font-size: 0.68rem; color: var(--faint); }
+.wk-col { min-width: 0; }
+.wk-head { min-height: 46px; display: flex; flex-direction: column; gap: 1px; padding-left: 4px; }
+.wk-date { display: flex; align-items: baseline; gap: 6px; font-size: 0.85rem; }
+.wk-date strong { font-weight: 700; }
+.wk-date .num { color: var(--muted); font-size: 0.78rem; }
+.wk-col.is-today .wk-date strong, .wk-col.is-today .wk-date .num { color: var(--ink); font-weight: 800; }
+.wk-col.is-past .wk-track { opacity: 0.6; }
+.wk-exam { display: inline-flex; align-items: center; gap: 4px; font-size: 0.7rem; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wk-exam .dot { width: 8px; height: 8px; }
+.wk-track { position: relative; border-radius: 12px; }
+.wk-col.is-today .wk-track { background: rgba(235, 229, 215, 0.45); }
+.wk-track::before { content: ""; position: absolute; left: 14px; top: 0; bottom: 0; border-left: 1.6px dashed var(--faint); }
+.wk-guide { position: absolute; left: 0; right: 0; border-top: 1px dotted rgba(74, 64, 56, 0.14); }
+.wk-guide.major { border-top-color: rgba(74, 64, 56, 0.26); }
+.wk-item { position: absolute; left: 0; right: 0; display: flex; align-items: center; gap: 5px; min-width: 0; text-decoration: none; color: var(--ink); z-index: 1; }
+.wk-fixed .wk-bar { flex: none; width: 7px; align-self: stretch; margin-left: 11px; border-radius: 4px; border: 1.3px solid var(--ink-2); }
+.wk-task .wk-stone { flex: none; width: 28px; display: flex; justify-content: center; align-items: center; height: 100%; }
+.wk-label { min-width: 0; display: flex; flex-direction: column; font-size: 0.7rem; line-height: 1.2; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wk-label.task { color: var(--ink-2); font-weight: 600; }
+.wk-sub { font-weight: 400; color: var(--faint); overflow: hidden; text-overflow: ellipsis; }
+a.wk-task:hover .wk-label { color: var(--ink); text-decoration: underline; }
+/* 상세 화면은 글자를 조금 크게 */
+.wk-detail .wk-label { font-size: 0.8rem; }
+.wk-detail .wk-date { font-size: 0.95rem; }
+@media (max-width: 760px) {
+  .wk-grid { grid-template-columns: 20px repeat(7, minmax(0, 1fr)); gap: 0 3px; }
+  .wk-label { display: none; }
+  .wk-track::before { left: 10px; }
+  .wk-fixed .wk-bar { margin-left: 7px; }
+  .wk-task .wk-stone { width: 20px; }
+}
