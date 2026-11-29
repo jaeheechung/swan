@@ -53,7 +53,8 @@ import type { GuardedAgent } from "./agent-guard";
 import { recentStudyHistory } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
-import { addDays, classBusyForPlanning, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
+import { addDays, classBusyForPlanning, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
+import { parseFixedEventId } from "@/lib/shared/fixed-schedule";
 import { EverytimeError, type EverytimeTimetable, fetchEverytimeTimetable, parseEverytimeUrl } from "./everytime";
 import {
   eventsToBusy,
@@ -149,7 +150,7 @@ export interface ReplanInput {
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples, classSlots] = await Promise.all([
+  const [plan, meta, savedWindows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples, classSlots, exclusions] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -162,9 +163,14 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     recentStudyHistory(r, ownerId, now),
     r.listStudySpeedSamples(ownerId),
     r.listClassSlots(ownerId),
+    r.listFixedExclusions(ownerId),
   ]);
-  // 에브리타임 수업(#209)은 매주 반복되는 고정 일정 — 어제 ~ 마지막 시험일로 펼쳐 busy로 넘김
-  const classBusy = classBusyForPlanning(classSlots, nowIso, plan.courses.map((c) => c.exam_date)).map(({ start, end }) => ({ start, end }));
+  // 에브리타임 수업(#209)은 매주 반복되는 고정 일정 — 어제 ~ 마지막 시험일로 펼쳐 busy로 넘김. 날짜별로 지운 수업(#212)은 뺌
+  const excludedClasses = new Set(exclusions.filter((x) => x.kind === "CLASS").map((x) => x.ref_key));
+  const classBusy = classBusyForPlanning(classSlots, nowIso, plan.courses.map((c) => c.exam_date), excludedClasses).map(({ start, end }) => ({ start, end }));
+  // 구현 가정(#212): 학생이 지운 고정 일정 구간은 "빈 공간" — 칠한 공부 시간 밖이어도 그 날짜의 가용시간으로 더함
+  //   (수업·약속 시간은 깨어 있는 시간이므로). 지난 구간은 스케줄러가 now로 자름
+  const windows = [...savedWindows, ...exclusions.map(({ start, end }) => ({ start, end }))];
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
   // 배정이 이미 끝났어도(추가시간) 세션이 실행 중이면 보호 (#70). 오래 방치된 세션은 보호하지 않음
@@ -820,7 +826,9 @@ export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: str
   }
   const courses = (await repo.loadPlanData(ownerId)).courses;
   const { timeMin, timeMax } = calendarSyncRange(courses.map((c) => c.exam_date), now);
-  const intervals = eventsToBusy(await listPrimaryEvents(accessToken, timeMin, timeMax, fetchImpl));
+  // 주차 상세에서 지운 캘린더 일정(#212)은 다시 동기화해도 넣지 않음
+  const dismissed = new Set((await repo.listFixedExclusions(ownerId)).filter((x) => x.kind === "CALENDAR").map((x) => x.ref_key));
+  const intervals = eventsToBusy(await listPrimaryEvents(accessToken, timeMin, timeMax, fetchImpl)).filter((b) => !b.event_key || !dismissed.has(b.event_key));
 
   return repo.runExclusive(ownerId, async (r) => {
     const busy = await r.replaceCalendarBusy(ownerId, intervals);
@@ -852,6 +860,41 @@ export async function disconnectGoogleCalendarAndReplan(repo: Repository, ownerI
     await r.replaceCalendarBusy(ownerId, []);
     return { schedule: await replanLocked(r, ownerId, now) };
   });
+}
+
+// ───────────────────────── 고정 일정 지우기 (#212) ─────────────────────────
+
+/**
+ * 주차 상세의 '지우기 → 선택 → 확정': 고른 고정 일정(수업은 그날 한 번, 캘린더 일정은 그 일정)을 지움.
+ * ids는 GET /api/fixed-schedule의 FixedEvent.id (class:<slot_id>:<날짜> · cal:<busy_id>). 형식이 틀리면 400, 없는 일정은 404.
+ * 지운 구간은 다음 재계획에서 빈 시간(가용시간)이 됨 — 재계획은 학생이 '리플래닝' 버튼으로 실행(#213), 여기서는 저장만.
+ */
+export async function removeFixedEvents(repo: Repository, ownerId: string, ids: string[]): Promise<{ removed: number }> {
+  const classes: { slot_id: string; date: string; start: string; end: string }[] = [];
+  const calendarBusyIds: string[] = [];
+  const slots = new Map((await repo.listClassSlots(ownerId)).map((s) => [s.slot_id, s]));
+  for (const id of new Set(ids)) {
+    const p = parseFixedEventId(id);
+    if (!p) throw new BadFixedEventIdError(id);
+    if (p.kind === "CALENDAR") {
+      calendarBusyIds.push(p.busy_id);
+      continue;
+    }
+    const slot = slots.get(p.slot_id);
+    if (!slot) throw new NotFoundError(`수업(${p.slot_id})을 찾을 수 없습니다`);
+    const [occ] = expandClasses([slot], p.date, p.date);
+    if (!occ) throw new NotFoundError(`${p.date}에는 ${slot.name} 수업이 없습니다`);
+    classes.push({ slot_id: slot.slot_id, date: p.date, start: occ.start, end: occ.end });
+  }
+  return repo.removeFixedEvents(ownerId, { classes, calendarBusyIds });
+}
+
+/** 고정 일정 키 형식이 틀림 → 400 */
+export class BadFixedEventIdError extends Error {
+  readonly code = "BAD_FIXED_EVENT_ID";
+  constructor(id: string) {
+    super(`고정 일정 키(${id})의 형식이 올바르지 않습니다`);
+  }
 }
 
 // ───────────────────────── 날짜별 수동 불가 구간 (#145) ─────────────────────────

@@ -346,3 +346,14 @@ export interface GoogleCalendarConnection {
   connected_at: string;
   last_synced_at: string | null;
 }
+
+/** 구현 가정(#212): 학생이 지운 고정 일정. 수업 ref_key = slot_id|YYYY-MM-DD, 캘린더 ref_key = 이벤트 키(없으면 busy:<busy_id>) */
+export const FixedEventExclusion = z.object({
+  exclusion_id: Id,
+  kind: z.enum(["CLASS", "CALENDAR"]),
+  ref_key: z.string().min(1),
+  title: z.string(),
+  start: IsoDateTime,
+  end: IsoDateTime,
+});
+export type FixedEventExclusion = z.infer<typeof FixedEventExclusion>;

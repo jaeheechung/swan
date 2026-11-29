@@ -17,6 +17,7 @@ import {
   AvailabilityWindow,
   CalendarBusyInterval,
   ClassSlot,
+  FixedEventExclusion,
   type GoogleCalendarConnection,
   TimetableSource,
   ManualUnavailable,
@@ -198,3 +199,6 @@ export const toGoogleCalendarConnection = (row: P.GoogleCalendarConnection): Goo
   connected_at: iso(row.connected_at),
   last_synced_at: row.last_synced_at ? iso(row.last_synced_at) : null,
 });
+
+export const toFixedEventExclusion = (row: P.FixedEventExclusion): FixedEventExclusion =>
+  FixedEventExclusion.parse({ exclusion_id: row.exclusion_id, kind: row.kind, ref_key: row.ref_key, title: row.title, start: iso(row.start_at), end: iso(row.end_at) });

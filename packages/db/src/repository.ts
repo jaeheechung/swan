@@ -47,6 +47,7 @@ import {
   toAvailabilityWindow,
   toCalendarBusyInterval,
   toClassSlot,
+  toFixedEventExclusion,
   toGoogleCalendarConnection,
   toTimetableSource,
   toManualUnavailable,
@@ -76,6 +77,7 @@ import {
   ClassSlotInput,
   type ClassSlot,
   type TimetableSource,
+  type FixedEventExclusion,
   type GoogleCalendarConnection,
   type ManualUnavailable,
   type ConflictPlan,
@@ -489,6 +491,7 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.classSlot.deleteMany({ where: { user_id: userId } });
         await tx.timetableSource.deleteMany({ where: { user_id: userId } });
         await tx.googleCalendarConnection.deleteMany({ where: { user_id: userId } });
+        await tx.fixedEventExclusion.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
     },
@@ -911,6 +914,8 @@ function buildRepository(db: Db, scope: Scope) {
       const parsed = z.array(ClassSlotInput).parse(slots);
       return exclusive(ownerId, async (tx) => {
         await tx.classSlot.deleteMany({ where: { user_id: ownerId } });
+        // 수업 ID가 새로 생기므로 날짜별로 지운 수업(#212)도 함께 비움
+        await tx.fixedEventExclusion.deleteMany({ where: { user_id: ownerId, kind: "CLASS" } });
         await tx.classSlot.createMany({ data: parsed.map((s) => ({ slot_id: newId("class"), user_id: ownerId, ...s })) });
         let saved: TimetableSource | null = null;
         if (source) {
@@ -974,8 +979,60 @@ function buildRepository(db: Db, scope: Scope) {
       });
     },
 
+    /** 연결 해제 — 지운 캘린더 일정 기록(#212)도 함께 지움 (다른 계정을 다시 연결할 수 있으므로) */
     async deleteGoogleCalendarConnection(ownerId: string): Promise<void> {
-      await c.googleCalendarConnection.deleteMany({ where: { user_id: ownerId } });
+      await exclusive(ownerId, async (tx) => {
+        await tx.googleCalendarConnection.deleteMany({ where: { user_id: ownerId } });
+        await tx.fixedEventExclusion.deleteMany({ where: { user_id: ownerId, kind: "CALENDAR" } });
+      });
+    },
+
+    // ── 고정 일정 지우기 (#212) ──
+    async listFixedExclusions(ownerId: string): Promise<FixedEventExclusion[]> {
+      const rows = await c.fixedEventExclusion.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { exclusion_id: "asc" }] });
+      return rows.map(toFixedEventExclusion);
+    },
+
+    /**
+     * 고른 고정 일정을 한 번에 지움 (지우기 → 선택 → 확정). 한 잠금 트랜잭션:
+     *  - 수업: 그날 한 번만 제외 기록 (다른 날짜 같은 수업은 그대로). 남의·없는 수업이면 NotFoundError
+     *  - 캘린더: 바쁜 구간 행을 지우고 이벤트 키로 제외 기록 → 다시 동기화해도 되살아나지 않음. 남의·없는 구간이면 NotFoundError
+     * 이미 지운 것을 다시 보내면 무시(중복 기록 없음). 돌려주는 값은 새로 지운 수.
+     */
+    async removeFixedEvents(
+      ownerId: string,
+      input: { classes: { slot_id: string; date: string; start: string; end: string }[]; calendarBusyIds: string[] },
+    ): Promise<{ removed: number }> {
+      return exclusive(ownerId, async (tx) => {
+        let removed = 0;
+        const slotIds = [...new Set(input.classes.map((x) => x.slot_id))];
+        const slots = await tx.classSlot.findMany({ where: { user_id: ownerId, slot_id: { in: slotIds } } });
+        const byId = new Map(slots.map((s) => [s.slot_id, s]));
+        for (const x of input.classes) {
+          const slot = byId.get(x.slot_id);
+          if (!slot) throw new NotFoundError(`수업(${x.slot_id})을 찾을 수 없습니다`);
+          const res = await tx.fixedEventExclusion.createMany({
+            data: [{ exclusion_id: newId("excl"), user_id: ownerId, kind: "CLASS", ref_key: `${x.slot_id}|${x.date}`, title: slot.name, start_at: new Date(x.start), end_at: new Date(x.end) }],
+            skipDuplicates: true,
+          });
+          removed += res.count;
+        }
+        const busyIds = [...new Set(input.calendarBusyIds)];
+        const rows = await tx.calendarBusyInterval.findMany({ where: { user_id: ownerId, busy_id: { in: busyIds } } });
+        if (rows.length !== busyIds.length) {
+          const found = new Set(rows.map((r) => r.busy_id));
+          throw new NotFoundError(`캘린더 일정(${busyIds.find((id) => !found.has(id))})을 찾을 수 없습니다`);
+        }
+        for (const row of rows) {
+          await tx.fixedEventExclusion.createMany({
+            data: [{ exclusion_id: newId("excl"), user_id: ownerId, kind: "CALENDAR", ref_key: row.event_key ?? `busy:${row.busy_id}`, title: row.title ?? "캘린더 일정", start_at: row.start_at, end_at: row.end_at }],
+            skipDuplicates: true,
+          });
+          await tx.calendarBusyInterval.delete({ where: { busy_id: row.busy_id } });
+          removed += 1;
+        }
+        return { removed };
+      });
     },
 
     // ── 날짜별 수동 불가 구간 (#145) — 한 건씩 추가·수정·삭제. 다른 날짜의 예외·주간 패턴·캘린더 일정은 그대로 ──

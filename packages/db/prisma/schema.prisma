@@ -56,6 +56,7 @@ model AppUser {
   class_slots    ClassSlot[]
   timetable      TimetableSource?
   google_calendar GoogleCalendarConnection?
+  fixed_exclusions FixedEventExclusion[]
   blocks         ScheduleBlock[]
   core_conflict  CoreConflict?
   core_choices   CoreConflictChoice[]
@@ -576,4 +577,25 @@ model GoogleCalendarConnection {
   user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 
   @@map("google_calendar_connection")
+}
+
+/// 구현 가정(#212): 주차 상세에서 학생이 지운 고정 일정. 수업은 그날 한 번만(ref_key = slot_id|날짜), 캘린더 일정은 이벤트 키로 기억해
+/// 다시 동기화해도 되살아나지 않게 함. 지운 구간(start_at~end_at)은 재계획 때 가용시간으로 더함("빈 공간으로 인식").
+/// 시간표를 다시 불러오면 수업 제외는, 캘린더 연결을 해제하면 캘린더 제외는 함께 지움
+model FixedEventExclusion {
+  exclusion_id String   @id
+  user_id      String
+  /// "CLASS" | "CALENDAR"
+  kind         String
+  ref_key      String
+  title        String
+  start_at     DateTime @db.Timestamptz(3)
+  end_at       DateTime @db.Timestamptz(3)
+  created_at   DateTime @default(now()) @db.Timestamptz(3)
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@unique([user_id, kind, ref_key])
+  @@index([user_id, start_at])
+  @@map("fixed_event_exclusion")
 }

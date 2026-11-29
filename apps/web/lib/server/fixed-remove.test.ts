@@ -1,0 +1,91 @@
+/** 고정 일정 지우기(#212) → 빈 시간으로 리플래닝, 다시 동기화해도 되살아나지 않음 — 테스트 DB 사용 */
+import { createMockAgent, withValidation } from "@swan/agent";
+import { createPrismaClient, createRepository } from "@swan/db";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getFixedSchedule } from "./fixed-schedule";
+import type { GoogleConfig } from "./google-calendar";
+import {
+  BadFixedEventIdError,
+  buildInitialPlan,
+  importEverytimeAndReplan,
+  removeFixedEvents,
+  replan,
+  submitExternalSource,
+  syncGoogleCalendarAndReplan,
+} from "./planning";
+
+const testDbUrl = process.env["TEST_DATABASE_URL"];
+const OWNER = "owner-fixed-remove";
+const overlaps = (a: { start: string; end: string }, b: { start: string; end: string }) => a.start < b.end && b.start < a.end;
+// 화요일 19:00–20:30 KST 수업. 공부 가능 시간은 매일 20:30–23:00 뿐 → 수업을 지우면 그 시간이 새로 생김
+const CLASS = { name: "금융공학개론", professor: null, place: "302호", weekday: 2, start_minute: 19 * 60, end_minute: 20 * 60 + 30 };
+const DEC1_CLASS = { start: "2026-12-01T10:00:00.000Z", end: "2026-12-01T11:30:00.000Z" };
+const DEC8_CLASS = { start: "2026-12-08T10:00:00.000Z", end: "2026-12-08T11:30:00.000Z" };
+
+describe.skipIf(!testDbUrl)("고정 일정 지우기 → 리플래닝 (#212)", () => {
+  const db = createPrismaClient(testDbUrl);
+  const repo = createRepository(db);
+  const agent = withValidation(createMockAgent());
+  const now = new Date("2026-11-30T15:00:00Z"); // 12-01 00:00 KST
+
+  afterAll(() => db.$disconnect());
+  beforeEach(async () => {
+    await repo.ensureUser(OWNER, "고정 일정 지우기");
+    await repo.resetUserData(OWNER);
+    const course = await repo.createCourse(OWNER, { name: "금융공학", exam_date: "2026-12-12", priority_level: "HIGH" });
+    await submitExternalSource(repo, agent, OWNER, { course_id: course.course_id, kind: "SYLLABUS", text: "Ch.3 파생상품 ..." });
+    await repo.replaceWeeklyAvailability(OWNER, [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, start_minute: 20 * 60 + 30, end_minute: 23 * 60 })));
+    await importEverytimeAndReplan(repo, OWNER, "https://everytime.kr/@abcDEF123456", now, async () => ({ label: null, slots: [CLASS] }));
+    await buildInitialPlan(repo, agent, OWNER, undefined, now);
+  });
+
+  it("이번 주 화요일 수업만 지우면 그날만 빠지고, 리플래닝하면 그 시간에 공부가 놓인다 (다음 주 화요일은 그대로)", async () => {
+    const before = await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-13");
+    expect(before.map((f) => f.date)).toEqual(["2026-12-01", "2026-12-08"]);
+    const before1 = (await replan(repo, OWNER, now)).blocks;
+    expect(before1.some((b) => overlaps(b, DEC1_CLASS))).toBe(false);
+
+    const id = before[0]!.id;
+    expect(await removeFixedEvents(repo, OWNER, [id])).toEqual({ removed: 1 });
+    // 같은 키를 다시 보내도 중복 기록 없음
+    expect(await removeFixedEvents(repo, OWNER, [id])).toEqual({ removed: 0 });
+    const after = await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-13");
+    expect(after.map((f) => f.date)).toEqual(["2026-12-08"]);
+
+    const view = await replan(repo, OWNER, now);
+    expect(view.blocks.some((b) => overlaps(b, DEC1_CLASS))).toBe(true); // 빈 공간으로 인식돼 활용
+    expect(view.blocks.some((b) => overlaps(b, DEC8_CLASS))).toBe(false); // 다음 주 수업은 그대로 고정
+  });
+
+  it("지운 캘린더 일정은 바쁜 시간에서 빠지고, 다시 동기화해도 되살아나지 않는다", async () => {
+    await repo.saveGoogleCalendarConnection(OWNER, { email: null, refresh_token: "rt", access_token: "at", access_expires_at: "2026-12-31T00:00:00Z", connected_at: now.toISOString() });
+    const ev = { id: "e1", summary: "동아리", start: { dateTime: "2026-12-02T21:00:00+09:00" }, end: { dateTime: "2026-12-02T22:00:00+09:00" } };
+    const fetchImpl = vi.fn(async () => Response.json({ items: [ev] }));
+    const config: GoogleConfig = { clientId: "c", clientSecret: "s", redirectUri: null };
+    const synced = await syncGoogleCalendarAndReplan(repo, OWNER, now, { config, fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(synced.busy).toHaveLength(1);
+
+    expect(await removeFixedEvents(repo, OWNER, [`cal:${synced.busy[0]!.busy_id}`])).toEqual({ removed: 1 });
+    expect(await repo.listCalendarBusy(OWNER)).toEqual([]);
+    const again = await syncGoogleCalendarAndReplan(repo, OWNER, now, { config, fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(again.busy).toEqual([]);
+    expect(again.status.event_count).toBe(0);
+  });
+
+  it("시간표를 다시 불러오면 날짜별 제외도 비워진다", async () => {
+    const [first] = await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-06");
+    await removeFixedEvents(repo, OWNER, [first!.id]);
+    expect((await repo.listFixedExclusions(OWNER)).length).toBe(1);
+    await importEverytimeAndReplan(repo, OWNER, "https://everytime.kr/@abcDEF123456", now, async () => ({ label: null, slots: [CLASS] }));
+    expect(await repo.listFixedExclusions(OWNER)).toEqual([]);
+  });
+
+  it("키 형식이 틀리면 400, 없는 수업·날짜·일정은 404", async () => {
+    await expect(removeFixedEvents(repo, OWNER, ["oops"])).rejects.toBeInstanceOf(BadFixedEventIdError);
+    await expect(removeFixedEvents(repo, OWNER, ["class:nope:2026-12-01"])).rejects.toMatchObject({ name: expect.any(String) });
+    const [first] = await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-06");
+    await expect(removeFixedEvents(repo, OWNER, [`class:${first!.ref}:2026-12-02`])).rejects.toThrow(/수업이 없습니다/);
+    await expect(removeFixedEvents(repo, OWNER, ["cal:busy_none"])).rejects.toThrow(/찾을 수 없습니다/);
+    expect(await repo.listFixedExclusions(OWNER)).toEqual([]);
+  });
+});

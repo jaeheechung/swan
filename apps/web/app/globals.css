@@ -523,3 +523,23 @@ a.wk-task:hover .wk-label { color: var(--ink); text-decoration: underline; }
   .wk-fixed .wk-bar { margin-left: 7px; }
   .wk-task .wk-stone { width: 20px; }
 }
+
+/* ── 주차 상세 · 고정 일정 지우기 (#212) ── */
+.ghost-link { border-color: transparent; color: var(--muted); }
+.ghost-link:hover { color: var(--ink); background: transparent !important; }
+.wk-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px 16px; margin: 0 0 16px; border: 1.8px dashed var(--hair); border-radius: 16px; }
+.wk-toolbar.on { border: 2px solid var(--ink); background: rgba(235, 229, 215, 0.4); }
+.wk-toolbar-hint { font-size: 0.88rem; color: var(--ink-2); }
+.wk-picked { list-style: none; display: flex; flex-wrap: wrap; gap: 6px 10px; margin: -4px 0 16px; padding: 0; }
+.wk-picked li { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; padding: 2px 4px 2px 10px; border: 1.5px dashed var(--storm); border-radius: 999px; text-decoration: line-through; text-decoration-color: var(--storm); }
+.wk-picked li button { padding: 0 8px; text-decoration: none; }
+.wk-picked .wk-bar-sample { height: 12px; }
+button.wk-item.editable { border: none; padding: 0; border-radius: 6px; background: transparent; justify-content: flex-start; font-weight: 400; font-size: inherit; cursor: pointer; }
+button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0.14); }
+.wk-editing .wk-fixed.editable .wk-bar { outline: 1.5px dashed var(--storm); outline-offset: 2px; }
+.wk-fixed.sel .wk-bar { background: repeating-linear-gradient(45deg, var(--storm) 0 1.4px, #fff 1.4px 4px) !important; border-style: dashed; }
+.wk-fixed.sel .wk-label { text-decoration: line-through; color: var(--storm-ink); }
+.wk-editing .wk-task { opacity: 0.45; pointer-events: none; }
+.wk-sticky { position: sticky; top: 0; z-index: 5; background: var(--bg); padding-top: 8px; margin-top: -8px; }
+.wk-picked { min-height: 30px; align-items: center; }
+.wk-picked li.empty { border: none; text-decoration: none; color: var(--faint); padding-left: 2px; }
