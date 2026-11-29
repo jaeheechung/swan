@@ -12,6 +12,7 @@ import { type FixedEvent, planWeeks, weekDays } from "@/lib/shared/fixed-schedul
 import type { ScheduleView } from "@/lib/server/views";
 import { useCourseColors } from "../course-colors";
 import WeekTimeline, { WeekLegend } from "./week-timeline";
+import ReplanButton from "../replan-button";
 
 export default function WeeksView() {
   const router = useRouter();
@@ -49,6 +50,7 @@ export default function WeeksView() {
       <div className="tabs">
         <span className="tab on">전체 일정</span>
         <span className="tabs-gap" />
+        {view && <ReplanButton view={view} onDone={setView} />}
       </div>
       {error && <p className="notice error">{error}</p>}
       {!view && !error && <p className="muted">불러오는 중…</p>}

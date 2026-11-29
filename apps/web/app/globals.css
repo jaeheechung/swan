@@ -543,3 +543,11 @@ button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0
 .wk-sticky { position: sticky; top: 0; z-index: 5; background: var(--bg); padding-top: 8px; margin-top: -8px; }
 .wk-picked { min-height: 30px; align-items: center; }
 .wk-picked li.empty { border: none; text-decoration: none; color: var(--faint); padding-left: 2px; }
+
+/* ── 리플래닝 버튼 (#213) ── */
+.replan { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.replan-msg { font-size: 0.8rem; color: var(--ink-2); }
+.replan-msg.error { color: var(--storm-ink); }
+.spin { animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }

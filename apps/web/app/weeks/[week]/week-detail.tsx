@@ -12,6 +12,7 @@ import { type FixedEvent, weekDays } from "@/lib/shared/fixed-schedule";
 import type { ScheduleView } from "@/lib/server/views";
 import { useCourseColors } from "../../course-colors";
 import WeekTimeline, { WeekLegend } from "../week-timeline";
+import ReplanButton, { replanSummary } from "../../replan-button";
 
 export default function WeekDetail({ monday }: { monday: string }) {
   const { courses } = useCourseColors();
@@ -23,6 +24,8 @@ export default function WeekDetail({ monday }: { monday: string }) {
   const [selected, setSelected] = useState<Map<string, FixedEvent>>(new Map());
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ type: "ok" | "error"; text: string } | null>(null);
+  // 고정 일정을 지운 뒤 아직 리플래닝하지 않음 → 알림에 '지금 리플래닝' 버튼
+  const [removedPending, setRemovedPending] = useState(false);
 
   const loadFixed = useCallback(
     () => api<{ items: FixedEvent[] }>(`/api/fixed-schedule?from=${monday}&to=${sunday}`).then((r) => setFixed(r.items)),
@@ -74,6 +77,7 @@ export default function WeekDetail({ monday }: { monday: string }) {
       setEditing(false);
       setSelected(new Map());
       setMessage({ type: "ok", text: `고정 일정 ${r.removed}개를 지웠어요. 지운 시간은 빈 시간이 돼요 — 리플래닝을 누르면 그 시간에 공부를 다시 놓아요` });
+      setRemovedPending(r.removed > 0);
     } catch (e) {
       setMessage({ type: "error", text: errorText(e) });
     } finally {
@@ -89,6 +93,7 @@ export default function WeekDetail({ monday }: { monday: string }) {
         <Link href="/weeks" className="tab" style={{ textDecoration: "none" }}>← 전체 일정</Link>
         <span className="tab on">주차 상세</span>
         <span className="tabs-gap" />
+        {view && <ReplanButton view={view} onDone={setView} />}
         <Link href={`/weeks/${addDays(monday, -7)}`} className="btn small ghost-link">‹ 지난 주</Link>
         <Link href={`/weeks/${addDays(monday, 7)}`} className="btn small ghost-link">다음 주 ›</Link>
       </div>
@@ -136,7 +141,32 @@ export default function WeekDetail({ monday }: { monday: string }) {
         </ul>
       )}
       </div>
-      {message && <p className={`notice ${message.type}`}>{message.text}</p>}
+      {message && (
+        <div className={`notice ${message.type} row spread`}>
+          <span>{message.text}</span>
+          {removedPending && view && (
+            <button
+              className="primary sm"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const r = await api<{ schedule: ScheduleView }>("/api/replan", { method: "POST" });
+                  setMessage({ type: "ok", text: `지운 시간을 반영해 ${replanSummary(view, r.schedule)}` });
+                  setView(r.schedule);
+                  setRemovedPending(false);
+                } catch (e) {
+                  setMessage({ type: "error", text: errorText(e) });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              지금 리플래닝
+            </button>
+          )}
+        </div>
+      )}
 
       {!view && !message && <p className="muted">불러오는 중…</p>}
       {view && (
