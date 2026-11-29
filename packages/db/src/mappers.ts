@@ -16,6 +16,8 @@ import type * as P from "./generated/prisma/client";
 import {
   AvailabilityWindow,
   CalendarBusyInterval,
+  ClassSlot,
+  TimetableSource,
   ManualUnavailable,
   CoreConflictChoice,
   CoreConflictRecord,
@@ -172,3 +174,17 @@ export const toProgressRecord = (row: P.ProgressRecord): ProgressRecord =>
     created_at: iso(row.created_at),
   });
 
+
+export const toClassSlot = (row: P.ClassSlot): ClassSlot =>
+  ClassSlot.parse({
+    slot_id: row.slot_id,
+    name: row.name,
+    place: row.place,
+    professor: row.professor,
+    weekday: row.weekday,
+    start_minute: row.start_minute,
+    end_minute: row.end_minute,
+  });
+
+export const toTimetableSource = (row: P.TimetableSource): TimetableSource =>
+  TimetableSource.parse({ provider: row.provider, url: row.url, label: row.label, imported_at: iso(row.imported_at) });

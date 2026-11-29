@@ -26,6 +26,8 @@ import {
   assertSourceReplaceable,
   type AvailabilityWindow,
   type CalendarBusyInterval,
+  type ClassSlot,
+  type TimetableSource,
   ConflictError,
   type ConflictPlan,
   type CourseUpdate,
@@ -51,6 +53,8 @@ import type { GuardedAgent } from "./agent-guard";
 import { recentStudyHistory } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
+import { classBusyForPlanning } from "@/lib/shared/class-schedule";
+import { EverytimeError, type EverytimeTimetable, fetchEverytimeTimetable, parseEverytimeUrl } from "./everytime";
 import {
   buildOverview,
   buildScheduleView,
@@ -129,12 +133,12 @@ export interface ReplanInput {
  * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료
  * - estimatedMinutes: 처음 예상시간 × 잔여율 × 과목·활동별 실측 속도(F08 #185, studySpeedFactors — 기록이 없으면 1)
  * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로, 날짜별 수동 불가 구간(#145)은 manualUnavailable로
- *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
+ *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1). 에브리타임 수업(#209)도 날짜로 펼쳐 busy로 넘김.
  *   실행 중 Task는 inProgressTasks로 선행조건에 남김
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples, classSlots] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -146,7 +150,10 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listManualUnavailable(ownerId),
     recentStudyHistory(r, ownerId, now),
     r.listStudySpeedSamples(ownerId),
+    r.listClassSlots(ownerId),
   ]);
+  // 에브리타임 수업(#209)은 매주 반복되는 고정 일정 — 어제 ~ 마지막 시험일로 펼쳐 busy로 넘김
+  const classBusy = classBusyForPlanning(classSlots, nowIso, plan.courses.map((c) => c.exam_date)).map(({ start, end }) => ({ start, end }));
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
   // 배정이 이미 끝났어도(추가시간) 세션이 실행 중이면 보호 (#70). 오래 방치된 세션은 보호하지 않음
@@ -176,7 +183,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     windows,
     weeklyWindows,
     // 실행 중 배정·배정 밖에서 공부 중인 시간(#70)과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
-    busy: [...locked, ...running.studying, ...calendarBusy],
+    busy: [...locked, ...running.studying, ...calendarBusy, ...classBusy],
     // 학생이 직접 입력한 날짜별 불가 구간(#145)도 공부 가능 구간에서 뺌 — 캘린더 연동 여부와 무관
     manualUnavailable,
     preservedStudyBlocks: [
@@ -701,6 +708,51 @@ export async function saveCalendarBusyAndReplan(
   return repo.runExclusive(ownerId, async (r) => {
     const busy = await r.replaceCalendarBusy(ownerId, intervals);
     return { busy, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+// ───────────────────────── 에브리타임 수업 시간표 (#209) ─────────────────────────
+
+export interface TimetableResult {
+  source: TimetableSource | null;
+  slots: ClassSlot[];
+  schedule: ScheduleView;
+}
+
+/**
+ * 에브리타임 공개 시간표 URL → 수업 시간 교체 저장 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
+ * 에브리타임 요청은 잠금 밖(느린 외부 호출이 다른 쓰기를 막지 않게), 저장과 재계획은 한 잠금 트랜잭션(#84).
+ * 학생이 칠한 공부 가능 시간은 그대로 — 수업은 재계획 때 busy로 빠짐(loadReplanInput).
+ * 구현 가정: 시간이 있는 수업이 하나도 없으면 지금 저장된 수업을 지우지 않고 400(NOT_FOUND)으로 알림.
+ */
+export async function importEverytimeAndReplan(
+  repo: Repository,
+  ownerId: string,
+  url: string,
+  now: Date = new Date(),
+  fetchTimetable: (identifier: string) => Promise<EverytimeTimetable> = fetchEverytimeTimetable,
+): Promise<TimetableResult> {
+  const identifier = parseEverytimeUrl(url);
+  const table = await fetchTimetable(identifier);
+  if (table.slots.length === 0) {
+    throw new EverytimeError("NOT_FOUND", "시간표에 요일·시간이 있는 수업이 없어요. 에브리타임에서 시간표를 확인해 주세요");
+  }
+  return repo.runExclusive(ownerId, async (r) => {
+    const saved = await r.replaceClassSlots(ownerId, table.slots, {
+      provider: "EVERYTIME",
+      url: `https://everytime.kr/@${identifier}`,
+      label: table.label,
+      imported_at: now.toISOString(),
+    });
+    return { ...saved, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/** 시간표 연결 해제: 수업을 모두 지우고 재계획 (한 잠금 트랜잭션) */
+export async function clearTimetableAndReplan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<TimetableResult> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const saved = await r.replaceClassSlots(ownerId, [], null);
+    return { ...saved, schedule: await replanLocked(r, ownerId, now) };
   });
 }
 

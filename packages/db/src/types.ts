@@ -309,3 +309,30 @@ export const ReviewInput = z
   });
 export type ReviewInput = z.input<typeof ReviewInput>;
 export type ParsedReviewInput = z.output<typeof ReviewInput>;
+
+/**
+ * 구현 가정(#209): 매주 반복되는 수업 시간 (에브리타임 시간표에서 읽음). 고정 일정이라 재계획 때 날짜로 펼쳐 가용시간에서 뺌.
+ * 요일·분 표현은 WeeklyAvailabilitySlot과 같음 (0=일요일, 자정부터 분)
+ */
+export const ClassSlotInput = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    place: z.string().trim().max(200).nullable().default(null),
+    professor: z.string().trim().max(200).nullable().default(null),
+    weekday: z.number().int().min(0).max(6),
+    start_minute: z.number().int().min(0).max(1439),
+    end_minute: z.number().int().min(1).max(1440),
+  })
+  .refine((s) => s.start_minute < s.end_minute, "수업 시작 시각이 종료 시각보다 빨라야 합니다");
+export type ClassSlotInput = z.input<typeof ClassSlotInput>;
+export const ClassSlot = z.object({ slot_id: Id }).and(ClassSlotInput);
+export type ClassSlot = z.infer<typeof ClassSlot>;
+
+/** 구현 가정(#209): 마지막으로 불러온 시간표 출처 (사용자당 하나) */
+export const TimetableSource = z.object({
+  provider: z.enum(["EVERYTIME"]),
+  url: z.string().min(1),
+  label: z.string().nullable(),
+  imported_at: IsoDateTime,
+});
+export type TimetableSource = z.infer<typeof TimetableSource>;

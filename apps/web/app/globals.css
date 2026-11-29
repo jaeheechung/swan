@@ -452,3 +452,18 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .reading i:nth-child(3) { animation-delay: 0.3s; margin-right: 8px; }
 @keyframes reading { 0%, 100% { transform: translateY(0); opacity: 0.4; } 50% { transform: translateY(-4px); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .reading i { animation: none; } }
+
+/* ── 수업(에브리타임 시간표, #209): 공부 칸(빗금 알약)과 다른 색의 고정 막대 ── */
+.week-class {
+  position: absolute; left: 3px; right: 3px; z-index: 2; pointer-events: none; overflow: hidden;
+  background: var(--sea); border: 1.5px solid var(--ink-2); border-radius: 7px;
+  padding: 1px 4px; font-size: 0.6rem; line-height: 1.15; font-weight: 700; color: var(--ink); word-break: keep-all;
+}
+.week-cell:disabled { cursor: default; opacity: 1; }
+.week-cell:disabled:hover { background: transparent; }
+.legend-class { width: 26px; height: 10px; border-radius: 3px; background: var(--sea); border: 1.4px solid var(--ink-2); display: inline-block; flex: none; }
+.legend-class.sm { width: 14px; height: 9px; }
+.timetable { margin-top: 22px; }
+.timetable .ask { margin-top: 8px; }
+.timetable-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.timetable-names { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; }

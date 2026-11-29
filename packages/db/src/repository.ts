@@ -46,6 +46,8 @@ import {
   taskInclude,
   toAvailabilityWindow,
   toCalendarBusyInterval,
+  toClassSlot,
+  toTimetableSource,
   toManualUnavailable,
   toCoreConflict,
   toCoreConflictChoice,
@@ -70,6 +72,9 @@ import {
   AgentCallResult,
   type AvailabilityWindow,
   type CalendarBusyInterval,
+  ClassSlotInput,
+  type ClassSlot,
+  type TimetableSource,
   type ManualUnavailable,
   type ConflictPlan,
   CoreConflictRecord,
@@ -469,6 +474,8 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.coreConflict.deleteMany({ where: { owner_id: userId } });
         await tx.coreConflictChoice.deleteMany({ where: { owner_id: userId } });
         await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: userId } });
+        await tx.classSlot.deleteMany({ where: { user_id: userId } });
+        await tx.timetableSource.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
     },
@@ -869,6 +876,42 @@ function buildRepository(db: Db, scope: Scope) {
     async listCalendarBusy(ownerId: string): Promise<CalendarBusyInterval[]> {
       const rows = await c.calendarBusyInterval.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }] });
       return rows.map(toCalendarBusyInterval);
+    },
+
+    // ── 수업 시간표 (#209, 구현 가정: 공부 가능 시간과 따로 저장하는 고정 일정) ──
+    /**
+     * 시간표를 다시 불러온 결과로 수업 시간을 통째로 교체하고 출처를 기록. source가 null이면 시간표 연결 해제(수업 모두 지움).
+     * 학생이 칠한 공부 가능 시간·캘린더 일정·날짜별 불가 구간은 건드리지 않음.
+     */
+    async replaceClassSlots(
+      ownerId: string,
+      slots: ClassSlotInput[],
+      source: { provider: "EVERYTIME"; url: string; label: string | null; imported_at: string } | null,
+    ): Promise<{ slots: ClassSlot[]; source: TimetableSource | null }> {
+      const parsed = z.array(ClassSlotInput).parse(slots);
+      return exclusive(ownerId, async (tx) => {
+        await tx.classSlot.deleteMany({ where: { user_id: ownerId } });
+        await tx.classSlot.createMany({ data: parsed.map((s) => ({ slot_id: newId("class"), user_id: ownerId, ...s })) });
+        let saved: TimetableSource | null = null;
+        if (source) {
+          const data = { provider: source.provider, url: source.url, label: source.label, imported_at: new Date(source.imported_at) };
+          saved = toTimetableSource(await tx.timetableSource.upsert({ where: { user_id: ownerId }, create: { user_id: ownerId, ...data }, update: data }));
+        } else {
+          await tx.timetableSource.deleteMany({ where: { user_id: ownerId } });
+        }
+        const rows = await tx.classSlot.findMany({ where: { user_id: ownerId }, orderBy: [{ weekday: "asc" }, { start_minute: "asc" }, { slot_id: "asc" }] });
+        return { slots: rows.map(toClassSlot), source: saved };
+      });
+    },
+
+    async listClassSlots(ownerId: string): Promise<ClassSlot[]> {
+      const rows = await c.classSlot.findMany({ where: { user_id: ownerId }, orderBy: [{ weekday: "asc" }, { start_minute: "asc" }, { slot_id: "asc" }] });
+      return rows.map(toClassSlot);
+    },
+
+    async getTimetableSource(ownerId: string): Promise<TimetableSource | null> {
+      const row = await c.timetableSource.findUnique({ where: { user_id: ownerId } });
+      return row ? toTimetableSource(row) : null;
     },
 
     // ── 날짜별 수동 불가 구간 (#145) — 한 건씩 추가·수정·삭제. 다른 날짜의 예외·주간 패턴·캘린더 일정은 그대로 ──

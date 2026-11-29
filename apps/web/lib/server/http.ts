@@ -17,6 +17,7 @@ import {
 } from "@swan/db";
 import { z } from "zod";
 import { AgentRateLimitError } from "./agent-guard";
+import { EverytimeError } from "./everytime";
 import { CoreConflictStaleError, NotInConflictError } from "./planning";
 
 export class BadRequestError extends Error {}
@@ -64,6 +65,8 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof AgentTimeoutError) return fail(504, e.code, "AI 응답이 늦어 중단했습니다. 잠시 뒤 다시 시도하세요");
   // 사용자당 에이전트 호출 상한(#85) — Retry-After 뒤에 다시 시도
   if (e instanceof AgentRateLimitError) return fail(429, e.code, e.message, undefined, { "retry-after": String(e.retryAfterSeconds) });
+  // 에브리타임 시간표(#209): URL·공개 여부는 400(학생이 고침), 에브리타임 응답 문제는 502(잠시 뒤 다시)
+  if (e instanceof EverytimeError) return fail(e.status, `EVERYTIME_${e.code}`, e.message);
   console.error("[api] 처리하지 못한 에러", e);
   return fail(500, "INTERNAL", "서버 오류가 발생했습니다");
 }

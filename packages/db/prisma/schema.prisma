@@ -53,6 +53,8 @@ model AppUser {
   calendar_busy  CalendarBusyInterval[]
   unavailable    ManualUnavailable[]
   weekly_slots   WeeklyAvailabilitySlot[]
+  class_slots    ClassSlot[]
+  timetable      TimetableSource?
   blocks         ScheduleBlock[]
   core_conflict  CoreConflict?
   core_choices   CoreConflictChoice[]
@@ -522,4 +524,36 @@ model ProgressRecord {
   @@index([block_id])
   @@index([review_request_id])
   @@map("progress_record")
+}
+
+/// 구현 가정(#209): 에브리타임 시간표에서 읽은 매주 반복 수업 시간 (고정 일정). 공부 가능 시간(weekly_availability_slot)과
+/// 따로 저장해, 시간표를 다시 불러와도 학생이 칠한 공부 시간은 그대로 남음. 재계획 때 날짜로 펼쳐 스케줄러 busy로 넘김.
+/// 요일은 한국 시각 0=일요일 ~ 6=토요일, 시각은 자정부터 분 (weekly_availability_slot과 같은 표현)
+model ClassSlot {
+  slot_id      String  @id
+  user_id      String
+  name         String
+  place        String?
+  professor    String?
+  weekday      Int
+  start_minute Int
+  end_minute   Int
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id])
+  @@map("class_slot")
+}
+
+/// 구현 가정(#209): 사용자가 마지막으로 불러온 시간표 출처 (사용자당 하나)
+model TimetableSource {
+  user_id     String   @id
+  provider    String
+  url         String
+  label       String?
+  imported_at DateTime @db.Timestamptz(3)
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@map("timetable_source")
 }
