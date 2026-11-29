@@ -10,5 +10,7 @@ export default async function RunPage({
 }) {
   const { taskId } = await params;
   const { block } = await searchParams;
-  return <TaskRunner taskId={taskId} blockId={typeof block === "string" ? block : null} />;
+  const blockId = typeof block === "string" ? block : null;
+  // 다음 배정으로 넘어오면 화면 상태(타이머·입력·안내)를 새로 시작
+  return <TaskRunner key={`${taskId}:${blockId ?? ""}`} taskId={taskId} blockId={blockId} />;
 }

@@ -1,13 +1,17 @@
 "use client";
 // S04 과업 수행 — 디자인: docs/design/stone (05 수행·수행률)
 // 왼쪽: 그날의 돌 길(이 블록이 반짝 돌), 가운데: 뽀모도로 돌 타이머, 오른쪽: 이번 수행률·남은 분량·메모, 아래: 수행 기록
+// 타이머로 공부하고 수행률을 기록하면 오늘의 다음 배정 수행 화면으로 넘어감 (잠깐 안내 후, 머물기 가능). 없으면 하루 마무리
 // 타이머 종료 ≠ 100% 완료. 수행률 0% ≠ 완료. 잔여율 미리보기도 applyProgress(코드)로만 계산 (§9)
 import { applyProgress } from "@swan/contracts";
 import { studyDayKey } from "@swan/scheduler/study-day";
 import type { ExecutionSession } from "@swan/db";
 import { computeActiveSeconds } from "@swan/db/timer";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import { nextBlockAfter } from "@/lib/client/next-block";
 import { api, errorText } from "@/lib/client/api";
 import {
   ACTIVITY_LABEL,
@@ -34,6 +38,11 @@ type Block = ScheduleView["blocks"][number];
 
 /** 실제 학습 60분에 완료 여부를 확인 (§4.4). 그 뒤는 추가시간으로 이어서 셈 */
 const CHECK_SECONDS = 60 * 60;
+/** 기록한 뒤 다음 화면으로 넘어가기 전 안내를 보여 주는 시간(초). 구현 가정: 3초 */
+const ADVANCE_SECONDS = 3;
+
+/** 기록 후 넘어갈 곳: 다음 배정(block) 또는 하루 마무리(block null) */
+type Advance = { href: string; block: Block | null; left: number };
 
 export default function TaskRunner({ taskId, blockId }: { taskId: string; blockId: string | null }) {
   const courseColor = useCourseColor();
@@ -49,6 +58,8 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
   const [result, setResult] = useState<ProgressResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [advance, setAdvance] = useState<Advance | null>(null);
+  const router = useRouter();
 
   const load = useCallback(async () => {
     const d = await api<TaskDetail>(`/api/tasks/${taskId}`);
@@ -69,6 +80,25 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
     load().catch((e) => setError(errorText(e)));
     loadDay().catch(() => setDayBlocks([]));
   }, [load, loadDay]);
+
+  // 다음 화면으로 넘어가기 카운트다운. 0이 되면 이동 ("여기 머물기"를 누르면 advance가 null이 되어 멈춤)
+  useEffect(() => {
+    if (!advance) return;
+    if (advance.left <= 0) {
+      router.push(advance.href);
+      return;
+    }
+    const t = setTimeout(() => setAdvance((a) => (a ? { ...a, left: a.left - 1 } : a)), 1000);
+    return () => clearTimeout(t);
+  }, [advance, router]);
+
+  // 팝업이 떠 있는 동안 Esc = 여기 머물기
+  useEffect(() => {
+    if (!advance) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setAdvance(null);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [advance]);
 
   useEffect(() => {
     if (session?.status !== "RUNNING") return;
@@ -109,6 +139,8 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
       if (!percentText.trim() || !Number.isInteger(percent) || percent < 0 || percent > 100) {
         throw new Error("수행률은 0~100 사이 정수로 입력하세요");
       }
+      // 구현 가정: 타이머로 공부한 세션의 기록일 때만 다음으로 넘어감. 지난 블록 수행률만 적는 경우(타이머 없음)는 머묾
+      const fromTimer = session?.status === "ENDED";
       const r = await api<ProgressResponse>(`/api/tasks/${taskId}/progress`, {
         method: "POST",
         body: {
@@ -124,6 +156,10 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
       setSession(null);
       setPercentText("");
       setNote("");
+      if (fromTimer && !r.duplicate) {
+        const nb = nextBlockAfter(r.schedule.blocks, taskId, r.schedule.now);
+        setAdvance({ href: nb ? `/run/${nb.task_id}?block=${nb.block_id}` : "/?tab=dayend", block: nb, left: ADVANCE_SECONDS });
+      }
       await load();
       await loadDay().catch(() => undefined);
     });
@@ -147,6 +183,9 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
   const percentValid = percentText.trim() !== "" && Number.isInteger(percent) && percent >= 0 && percent <= 100;
   const after = percentValid ? applyProgress(task.remaining_percent, percent) : null;
   const sessionCount = detail.progress_records.length + (session ? 1 : 0);
+  // 아직 시작 전인 배정으로 들어왔으면 시작 예정 시각을 보여 줌 (넘어온 다음 블록이 한참 뒤일 때)
+  const mine = dayBlocks.find((b) => b.block_id === blockId);
+  const upcoming = mine && Date.parse(mine.start) > Date.parse(now) ? mine : null;
 
   return (
     <div className="run">
@@ -162,6 +201,7 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
             <h1 className="run-title">{title}</h1>
             <p className="lead">{detail.scope_labels.join(", ")}{meta && ` · 처음 예상 ${meta.estimated_minutes}분`}</p>
             <div className="row" style={{ marginTop: 6 }}>
+              {upcoming && <span className="badge">{formatStudyRange(upcoming.start, upcoming.end, studyDayKey(upcoming.start))} 시작 예정</span>}
               {done && <span className="badge done">완료</span>}
               {detail.hold && <span className="badge hold">보류: {HOLD_REASON_LABEL[detail.hold.reason]}</span>}
             </div>
@@ -183,7 +223,7 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
             {active && over > 0 && <p className="notice warn small">60분이 지났어요. 완료 여부를 확인하세요. 계속하면 추가 시간으로 이어서 기록돼요.</p>}
             <div className="controls">
               {/* 종료한 세션의 수행률을 입력하기 전에는 새 세션을 시작하지 않음 (세션당 수행률 하나) */}
-              {!session && <button className="lg" disabled={busy || done} onClick={start}>▶ 시작</button>}
+              {!session && !advance && <button className="lg" disabled={busy || done} onClick={start}>▶ 시작</button>}
               {session?.status === "RUNNING" && <button className="lg" disabled={busy} onClick={() => timerEvent("PAUSE")}>❚❚ 일시정지</button>}
               {session?.status === "PAUSED" && <button className="lg" disabled={busy} onClick={() => timerEvent("RESUME")}>▶ 이어서 하기</button>}
               {active && <button className="lg ghost-line" disabled={busy} onClick={() => timerEvent("END")}>■ 끝내기</button>}
@@ -274,6 +314,52 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
           </p>
         </section>
       </div>
+
+      {advance &&
+        // 기록 후 화면 가운데 팝업: 다음 배정(또는 하루 마무리)으로 넘어가기 전 안내. 페이지 레이아웃과 겹치지 않게 body에 띄움
+        createPortal(
+          <div className="advance-backdrop" onClick={(e) => e.target === e.currentTarget && setAdvance(null)}>
+            <div className="advance" role="dialog" aria-modal="true" aria-labelledby="advance-title">
+              {lastRecord && (
+                <span className="label">
+                  기록했어요 · 잔여 {formatPercent(lastRecord.remaining_before)} → {formatPercent(lastRecord.remaining_after)}
+                  {lastRecord.remaining_after === 0 && " (완료)"}
+                </span>
+              )}
+              {advance.block ? (
+                <>
+                  <div className="advance-stone">
+                    <Stone
+                      seed={advance.block.block_id}
+                      size={40}
+                      minutes={(Date.parse(advance.block.end) - Date.parse(advance.block.start)) / 60_000}
+                      fill={(100 - advance.block.task.remaining_percent) / 100}
+                      color={courseColor(advance.block.task.course_id)}
+                    />
+                  </div>
+                  <span className="label">다음 공부</span>
+                  <h2 id="advance-title" className="advance-title">{advance.block.task.instruction_text ?? advance.block.task.scope_labels.join(", ")}</h2>
+                  <span className="label num">
+                    {formatStudyRange(advance.block.start, advance.block.end, studyDayKey(advance.block.start))} · {advance.block.task.course_name} ·{" "}
+                    {ACTIVITY_LABEL[advance.block.task.activity]} {advance.block.task.round_no}차
+                  </span>
+                </>
+              ) : (
+                <>
+                  <h2 id="advance-title" className="advance-title">오늘 공부를 다 놓았어요</h2>
+                  <span className="label">오늘 남은 블록이 없어요. 하루 마무리로 가요.</span>
+                </>
+              )}
+              <div className="advance-bar" style={{ animationDuration: `${ADVANCE_SECONDS}s` }} aria-hidden />
+              <span className="label num">{advance.left}초 뒤 넘어가요</span>
+              <div className="row" style={{ gap: 10, marginTop: 14, justifyContent: "center" }}>
+                <button className="primary" autoFocus onClick={() => router.push(advance.href)}>지금 가기</button>
+                <button className="ghost" onClick={() => setAdvance(null)}>여기 머물기</button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
