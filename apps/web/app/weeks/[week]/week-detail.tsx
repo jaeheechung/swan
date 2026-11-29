@@ -28,7 +28,8 @@ export default function WeekDetail({ monday }: { monday: string }) {
   const [removedPending, setRemovedPending] = useState(false);
 
   const loadFixed = useCallback(
-    () => api<{ items: FixedEvent[] }>(`/api/fixed-schedule?from=${monday}&to=${sunday}`).then((r) => setFixed(r.items)),
+    // 일요일 학습일은 월요일 오전 6시까지 — 그 새벽 일정도 받아 오도록 하루 더 (학습일로 다시 거름)
+    () => api<{ items: FixedEvent[] }>(`/api/fixed-schedule?from=${monday}&to=${addDays(sunday, 1)}`).then((r) => setFixed(r.items)),
     [monday, sunday],
   );
 

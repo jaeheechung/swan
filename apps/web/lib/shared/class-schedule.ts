@@ -34,6 +34,8 @@ export const kstMinuteToIso = (date: string, minute: number) => new Date(Date.pa
 export const addDays = (date: string, n: number) => new Date(Date.parse(`${date}T00:00:00Z`) + n * DAY_MS).toISOString().slice(0, 10);
 /** 0=일요일 */
 export const weekdayOfDate = (date: string) => new Date(`${date}T00:00:00Z`).getUTCDay();
+/** 실제로 있는 날짜 YYYY-MM-DD인가 (2026-02-30·2026-13-01은 거짓) */
+export const isDateKey = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`)) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
 export const exclusionKey = (slotId: string, date: string) => `${slotId}|${date}`;
 
 /**

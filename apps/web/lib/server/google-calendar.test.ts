@@ -55,11 +55,13 @@ describe("google-calendar 순수 함수", () => {
     expect(safeReturn("https://evil.com")).toBe("/");
   });
 
-  it("동기화 범위: 어제 0시(KST) ~ 마지막 시험일 다음 날 0시", () => {
-    expect(calendarSyncRange(["2026-12-10", "2026-12-14"], new Date("2026-11-30T03:00:00Z"))).toEqual({
+  it("동기화 범위: 어제 0시(KST) ~ max(마지막 시험일, 오늘+4주) 다음 날 0시", () => {
+    expect(calendarSyncRange(["2026-12-10", "2027-01-14"], new Date("2026-11-30T03:00:00Z"))).toEqual({
       timeMin: "2026-11-28T15:00:00.000Z",
-      timeMax: "2026-12-14T15:00:00.000Z",
+      timeMax: "2027-01-14T15:00:00.000Z",
     });
+    // 시험이 4주 안이면 최소 4주(오늘+28일)까지 읽음
+    expect(calendarSyncRange(["2026-12-10"], new Date("2026-11-30T03:00:00Z")).timeMax).toBe("2026-12-28T15:00:00.000Z");
   });
 });
 

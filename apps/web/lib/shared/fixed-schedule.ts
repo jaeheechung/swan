@@ -4,12 +4,12 @@
  *
  * 구현 가정: 주는 월요일에 시작 (한국 날짜). 학습일 경계(오전 6시, #179)는 화면이 돌을 놓을 때 씀.
  */
-import { addDays, type ClassOccurrence, expandClasses, kstDate, type WeeklyClass } from "./class-schedule";
+import { addDays, type ClassOccurrence, expandClasses, isDateKey, kstDate, type WeeklyClass } from "./class-schedule";
 
 export type FixedKind = "CLASS" | "CALENDAR";
 
 export interface FixedEvent {
-  /** 화면·지우기 요청에서 쓰는 키. 수업 class:<slot_id>:<날짜>, 캘린더 cal:<busy_id> */
+  /** 화면·지우기 요청에서 쓰는 키. 수업 class:<slot_id>:<날짜>, 캘린더 cal:<이벤트 키 | busy_id> (이벤트 키는 다시 동기화해도 같음) */
   id: string;
   kind: FixedKind;
   title: string;
@@ -27,17 +27,21 @@ export interface CalendarBusyLike {
   start: string;
   end: string;
   title?: string | null;
+  event_key?: string | null;
 }
 
 export const classEventId = (slotId: string, date: string) => `class:${slotId}:${date}`;
-export const calendarEventId = (busyId: string) => `cal:${busyId}`;
+export const calendarEventId = (key: string) => `cal:${key}`;
+
+/** 지운 캘린더 일정 기록 키: 이벤트 키 + 시작 시각 (시간을 옮긴 일정은 다른 키) */
+export const calendarExclusionKey = (eventKey: string, start: string) => `${eventKey}@${new Date(start).toISOString()}`;
 
 /** 고정 일정 키 → 종류·참조·날짜 (잘못된 키는 null) */
-export function parseFixedEventId(id: string): { kind: "CLASS"; slot_id: string; date: string } | { kind: "CALENDAR"; busy_id: string } | null {
+export function parseFixedEventId(id: string): { kind: "CLASS"; slot_id: string; date: string } | { kind: "CALENDAR"; key: string } | null {
   const c = id.match(/^class:(.+):(\d{4}-\d{2}-\d{2})$/);
-  if (c) return { kind: "CLASS", slot_id: c[1]!, date: c[2]! };
+  if (c) return isDateKey(c[2]!) ? { kind: "CLASS", slot_id: c[1]!, date: c[2]! } : null;
   const k = id.match(/^cal:(.+)$/);
-  return k ? { kind: "CALENDAR", busy_id: k[1]! } : null;
+  return k ? { kind: "CALENDAR", key: k[1]! } : null;
 }
 
 const fromClass = (o: ClassOccurrence): FixedEvent => ({
@@ -67,7 +71,7 @@ export function buildFixedEvents(input: {
   const cal = input.calendar
     .filter((b) => Date.parse(b.start) < rangeEnd && Date.parse(b.end) > rangeStart)
     .map<FixedEvent>((b) => ({
-      id: calendarEventId(b.busy_id),
+      id: calendarEventId(b.event_key ?? b.busy_id),
       kind: "CALENDAR",
       title: b.title?.trim() || "캘린더 일정",
       place: null,

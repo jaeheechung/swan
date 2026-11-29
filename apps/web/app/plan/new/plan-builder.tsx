@@ -450,13 +450,13 @@ function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[
     return () => window.removeEventListener("pointerup", stop);
   }, []);
   const setCell = (d: number, h: number, v: boolean) => {
-    // 수업 칸(#209)은 고정 일정이라 칠하지 않음
-    if (week[d]![h] === v || cellInClass(classes, d, h)) return;
+    // 수업 칸(#209)은 고정 일정이라 새로 칠하지 않음 (예전에 칠한 칸을 지우는 것은 됨)
+    if (week[d]![h] === v || (v && cellInClass(classes, d, h))) return;
     onChange(week.map((day, i) => (i === d ? day.map((x, j) => (j === h ? v : x)) : day)));
   };
   const down = (d: number, h: number) => (e: PointerEvent) => {
     e.preventDefault();
-    if (cellInClass(classes, d, h)) return;
+    if (cellInClass(classes, d, h) && !week[d]![h]) return;
     (e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
     const v = !week[d]![h];
     setPaint(v);
@@ -491,7 +491,7 @@ function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[
                 className="week-cell"
                 aria-label={`${name}요일 ${slotTime(h)}${cellInClass(classes, d, h) ? " (수업)" : ""}`}
                 aria-pressed={week[d]![h]}
-                disabled={cellInClass(classes, d, h)}
+                disabled={cellInClass(classes, d, h) && !week[d]![h]}
                 onPointerDown={down(d, h)}
                 onPointerEnter={() => paint !== null && setCell(d, h, paint)}
               />

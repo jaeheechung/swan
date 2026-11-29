@@ -72,6 +72,24 @@ describe.skipIf(!testDbUrl)("고정 일정 지우기 → 리플래닝 (#212)", (
     expect(again.status.event_count).toBe(0);
   });
 
+  it("화면이 들고 있던 키(cal:이벤트 키)는 다시 동기화한 뒤에도 지울 수 있고, Google에서 시간을 옮긴 일정은 다시 막는다", async () => {
+    await repo.saveGoogleCalendarConnection(OWNER, { email: null, refresh_token: "rt", access_token: "at", access_expires_at: "2026-12-31T00:00:00Z", connected_at: now.toISOString() });
+    let ev = { id: "e2", summary: "스터디", start: { dateTime: "2026-12-03T21:00:00+09:00" }, end: { dateTime: "2026-12-03T22:00:00+09:00" } };
+    const fetchImpl = vi.fn(async () => Response.json({ items: [ev] }));
+    const config: GoogleConfig = { clientId: "c", clientSecret: "s", redirectUri: null };
+    const deps = { config, fetchImpl: fetchImpl as unknown as typeof fetch };
+    await syncGoogleCalendarAndReplan(repo, OWNER, now, deps);
+    const [shown] = (await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-06")).filter((f) => f.kind === "CALENDAR");
+    expect(shown!.id).toBe("cal:google:e2");
+    await syncGoogleCalendarAndReplan(repo, OWNER, now, deps); // busy_id가 새로 바뀜
+    expect(await removeFixedEvents(repo, OWNER, [shown!.id])).toEqual({ removed: 1 });
+    expect((await syncGoogleCalendarAndReplan(repo, OWNER, now, deps)).busy).toEqual([]);
+    // 같은 일정을 목요일 → 금요일로 옮기면 새 일정으로 보고 다시 막음
+    ev = { ...ev, start: { dateTime: "2026-12-04T21:00:00+09:00" }, end: { dateTime: "2026-12-04T22:00:00+09:00" } };
+    const moved = await syncGoogleCalendarAndReplan(repo, OWNER, now, deps);
+    expect(moved.busy).toEqual([expect.objectContaining({ event_key: "google:e2", start: "2026-12-04T12:00:00.000Z" })]);
+  });
+
   it("시간표를 다시 불러오면 날짜별 제외도 비워진다", async () => {
     const [first] = await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-06");
     await removeFixedEvents(repo, OWNER, [first!.id]);
@@ -82,6 +100,7 @@ describe.skipIf(!testDbUrl)("고정 일정 지우기 → 리플래닝 (#212)", (
 
   it("키 형식이 틀리면 400, 없는 수업·날짜·일정은 404", async () => {
     await expect(removeFixedEvents(repo, OWNER, ["oops"])).rejects.toBeInstanceOf(BadFixedEventIdError);
+    await expect(removeFixedEvents(repo, OWNER, ["class:x:2026-02-30"])).rejects.toBeInstanceOf(BadFixedEventIdError);
     await expect(removeFixedEvents(repo, OWNER, ["class:nope:2026-12-01"])).rejects.toMatchObject({ name: expect.any(String) });
     const [first] = await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-06");
     await expect(removeFixedEvents(repo, OWNER, [`class:${first!.ref}:2026-12-02`])).rejects.toThrow(/수업이 없습니다/);

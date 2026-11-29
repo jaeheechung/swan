@@ -996,12 +996,13 @@ function buildRepository(db: Db, scope: Scope) {
     /**
      * 고른 고정 일정을 한 번에 지움 (지우기 → 선택 → 확정). 한 잠금 트랜잭션:
      *  - 수업: 그날 한 번만 제외 기록 (다른 날짜 같은 수업은 그대로). 남의·없는 수업이면 NotFoundError
-     *  - 캘린더: 바쁜 구간 행을 지우고 이벤트 키로 제외 기록 → 다시 동기화해도 되살아나지 않음. 남의·없는 구간이면 NotFoundError
+     *  - 캘린더(busy_id 또는 이벤트 키): 바쁜 구간 행을 지우고 이벤트 키+시작 시각으로 제외 기록 → 같은 일정은 다시 동기화해도
+     *    되살아나지 않음(시간을 옮기면 새 일정으로 봄). 남의·없는 구간이면 NotFoundError
      * 이미 지운 것을 다시 보내면 무시(중복 기록 없음). 돌려주는 값은 새로 지운 수.
      */
     async removeFixedEvents(
       ownerId: string,
-      input: { classes: { slot_id: string; date: string; start: string; end: string }[]; calendarBusyIds: string[] },
+      input: { classes: { slot_id: string; date: string; start: string; end: string }[]; calendarKeys: string[] },
     ): Promise<{ removed: number }> {
       return exclusive(ownerId, async (tx) => {
         let removed = 0;
@@ -1017,15 +1018,18 @@ function buildRepository(db: Db, scope: Scope) {
           });
           removed += res.count;
         }
-        const busyIds = [...new Set(input.calendarBusyIds)];
-        const rows = await tx.calendarBusyInterval.findMany({ where: { user_id: ownerId, busy_id: { in: busyIds } } });
-        if (rows.length !== busyIds.length) {
-          const found = new Set(rows.map((r) => r.busy_id));
-          throw new NotFoundError(`캘린더 일정(${busyIds.find((id) => !found.has(id))})을 찾을 수 없습니다`);
-        }
+        // 캘린더 일정은 busy_id 또는 이벤트 키로 고름 (이벤트 키는 다시 동기화해도 같아 열린 화면에서도 지울 수 있음)
+        const keys = [...new Set(input.calendarKeys)];
+        const rows = keys.length
+          ? await tx.calendarBusyInterval.findMany({ where: { user_id: ownerId, OR: [{ busy_id: { in: keys } }, { event_key: { in: keys } }] } })
+          : [];
+        const missing = keys.find((k) => !rows.some((r) => r.busy_id === k || r.event_key === k));
+        if (missing) throw new NotFoundError(`캘린더 일정(${missing})을 찾을 수 없습니다`);
         for (const row of rows) {
+          // 기록 키 = 이벤트 키 + 시작 시각: Google에서 시간을 옮긴 일정은 다음 동기화 때 다시 막음
+          const refKey = `${row.event_key ?? `busy:${row.busy_id}`}@${row.start_at.toISOString()}`;
           await tx.fixedEventExclusion.createMany({
-            data: [{ exclusion_id: newId("excl"), user_id: ownerId, kind: "CALENDAR", ref_key: row.event_key ?? `busy:${row.busy_id}`, title: row.title ?? "캘린더 일정", start_at: row.start_at, end_at: row.end_at }],
+            data: [{ exclusion_id: newId("excl"), user_id: ownerId, kind: "CALENDAR", ref_key: refKey, title: row.title ?? "캘린더 일정", start_at: row.start_at, end_at: row.end_at }],
             skipDuplicates: true,
           });
           await tx.calendarBusyInterval.delete({ where: { busy_id: row.busy_id } });

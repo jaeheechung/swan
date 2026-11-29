@@ -40,7 +40,10 @@ describe("주 단위", () => {
 
   it("키 해석", () => {
     expect(parseFixedEventId("class:class_ab-1:2026-12-02")).toEqual({ kind: "CLASS", slot_id: "class_ab-1", date: "2026-12-02" });
-    expect(parseFixedEventId("cal:busy_x")).toEqual({ kind: "CALENDAR", busy_id: "busy_x" });
+    expect(parseFixedEventId("cal:busy_x")).toEqual({ kind: "CALENDAR", key: "busy_x" });
+    expect(parseFixedEventId("cal:google:abc")).toEqual({ kind: "CALENDAR", key: "google:abc" });
     expect(parseFixedEventId("nope")).toBeNull();
+    expect(parseFixedEventId("class:s1:2026-13-01")).toBeNull();
+    expect(parseFixedEventId("class:s1:2026-02-30")).toBeNull();
   });
 });

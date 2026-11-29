@@ -54,7 +54,7 @@ import { recentStudyHistory } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import { addDays, classBusyForPlanning, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
-import { parseFixedEventId } from "@/lib/shared/fixed-schedule";
+import { calendarExclusionKey, parseFixedEventId } from "@/lib/shared/fixed-schedule";
 import { EverytimeError, type EverytimeTimetable, fetchEverytimeTimetable, parseEverytimeUrl } from "./everytime";
 import {
   eventsToBusy,
@@ -292,7 +292,7 @@ async function applyCoreChoice(r: LockedRepository, ownerId: string, result: Sch
 
 /** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */
 export async function getScheduleView(repo: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  const [plan, meta, windows, weekly, blocks, holds, marks, conflict] = await Promise.all([
+  const [plan, meta, savedWindows, weekly, blocks, holds, marks, conflict, exclusions] = await Promise.all([
     repo.loadPlanData(ownerId),
     repo.listTaskMeta(ownerId),
     repo.listAvailability(ownerId),
@@ -301,7 +301,10 @@ export async function getScheduleView(repo: Repository | LockedRepository, owner
     repo.listHoldCandidates(ownerId),
     repo.listReviewMarks(ownerId),
     repo.getCoreConflict(ownerId),
+    repo.listFixedExclusions(ownerId),
   ]);
+  // 재계획(loadReplanInput)과 같이 지운 고정 일정 구간(#212)도 공부 가능 구간으로 보여 줌
+  const windows = [...savedWindows, ...exclusions.map(({ start, end }) => ({ start, end }))];
   const nowIso = now.toISOString();
   const availability = listAvailableWindows({ windows, weeklyWindows: weekly.map(toSchedulerWeekly), courses: plan.courses }, nowIso);
   return buildScheduleView({ now: nowIso, plan, meta, availability, blocks, holds, marks, conflict });
@@ -794,11 +797,16 @@ export async function getGoogleCalendarStatus(repo: Repository | LockedRepositor
   };
 }
 
-/** 동기화 범위: 어제(한국 날짜) 0시 ~ 마지막 시험일 다음 날 0시. 과목이 없으면 오늘부터 2주 */
+/**
+ * 동기화 범위: 어제(한국 날짜) 0시 ~ 마지막 시험일과 오늘+4주 중 늦은 날의 다음 날 0시.
+ * 구현 가정: 나중에 더 늦은 시험이 추가돼도 다시 동기화 전까지 4주 안의 일정은 막도록 최소 4주를 읽음
+ */
 export function calendarSyncRange(examDates: string[], now: Date): { timeMin: string; timeMax: string } {
   const today = kstDate(now.toISOString());
-  const last = examDates.length ? [...examDates].sort().at(-1)! : addDays(today, 14);
-  return { timeMin: kstMinuteToIso(addDays(today, -1), 0), timeMax: kstMinuteToIso(addDays(last < today ? today : last, 1), 0) };
+  const minEnd = addDays(today, 28);
+  const lastExam = examDates.length ? [...examDates].sort().at(-1)! : minEnd;
+  const last = lastExam > minEnd ? lastExam : minEnd;
+  return { timeMin: kstMinuteToIso(addDays(today, -1), 0), timeMax: kstMinuteToIso(addDays(last, 1), 0) };
 }
 
 export interface CalendarSyncResult {
@@ -826,11 +834,13 @@ export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: str
   }
   const courses = (await repo.loadPlanData(ownerId)).courses;
   const { timeMin, timeMax } = calendarSyncRange(courses.map((c) => c.exam_date), now);
-  // 주차 상세에서 지운 캘린더 일정(#212)은 다시 동기화해도 넣지 않음
-  const dismissed = new Set((await repo.listFixedExclusions(ownerId)).filter((x) => x.kind === "CALENDAR").map((x) => x.ref_key));
-  const intervals = eventsToBusy(await listPrimaryEvents(accessToken, timeMin, timeMax, fetchImpl)).filter((b) => !b.event_key || !dismissed.has(b.event_key));
+  const events = eventsToBusy(await listPrimaryEvents(accessToken, timeMin, timeMax, fetchImpl));
 
   return repo.runExclusive(ownerId, async (r) => {
+    // 주차 상세에서 지운 캘린더 일정(#212)은 다시 동기화해도 넣지 않음. 잠금 안에서 읽어, 동기화 중에 확정한 지우기도 반영.
+    // 키는 이벤트 키 + 시작 시각 — Google에서 시간을 옮긴 일정은 새 일정으로 보고 다시 막음
+    const dismissed = new Set((await r.listFixedExclusions(ownerId)).filter((x) => x.kind === "CALENDAR").map((x) => x.ref_key));
+    const intervals = events.filter((b) => !b.event_key || !dismissed.has(calendarExclusionKey(b.event_key, b.start)));
     const busy = await r.replaceCalendarBusy(ownerId, intervals);
     await r.updateGoogleCalendarConnection(ownerId, { last_synced_at: now.toISOString() });
     const schedule = await replanLocked(r, ownerId, now);
@@ -871,13 +881,13 @@ export async function disconnectGoogleCalendarAndReplan(repo: Repository, ownerI
  */
 export async function removeFixedEvents(repo: Repository, ownerId: string, ids: string[]): Promise<{ removed: number }> {
   const classes: { slot_id: string; date: string; start: string; end: string }[] = [];
-  const calendarBusyIds: string[] = [];
+  const calendarKeys: string[] = [];
   const slots = new Map((await repo.listClassSlots(ownerId)).map((s) => [s.slot_id, s]));
   for (const id of new Set(ids)) {
     const p = parseFixedEventId(id);
     if (!p) throw new BadFixedEventIdError(id);
     if (p.kind === "CALENDAR") {
-      calendarBusyIds.push(p.busy_id);
+      calendarKeys.push(p.key);
       continue;
     }
     const slot = slots.get(p.slot_id);
@@ -886,7 +896,7 @@ export async function removeFixedEvents(repo: Repository, ownerId: string, ids: 
     if (!occ) throw new NotFoundError(`${p.date}에는 ${slot.name} 수업이 없습니다`);
     classes.push({ slot_id: slot.slot_id, date: p.date, start: occ.start, end: occ.end });
   }
-  return repo.removeFixedEvents(ownerId, { classes, calendarBusyIds });
+  return repo.removeFixedEvents(ownerId, { classes, calendarKeys });
 }
 
 /** 고정 일정 키 형식이 틀림 → 400 */
