@@ -467,3 +467,11 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .timetable .ask { margin-top: 8px; }
 .timetable-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 .timetable-names { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; }
+
+/* ── Google 캘린더 연동 (#210) ── */
+.cal-sync { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.cal-msg { font-size: 0.78rem; color: var(--muted); max-width: 360px; }
+.cal-msg.error { color: var(--storm-ink); }
+.cal-panel { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; margin-top: 8px; padding: 12px 16px; border: 1.8px dashed var(--hair); border-radius: 16px; }
+.cal-account { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.cal-account strong { font-weight: 700; }

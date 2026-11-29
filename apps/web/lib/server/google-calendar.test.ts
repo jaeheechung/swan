@@ -1,0 +1,146 @@
+/** Google 캘린더 연동(#210) — 순수 변환과 가짜 Google 응답으로 연결·동기화·해제. 테스트 DB 사용 부분은 DB 없으면 건너뜀 */
+import { createMockAgent, withValidation } from "@swan/agent";
+import { createPrismaClient, createRepository } from "@swan/db";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildAuthUrl, emailFromIdToken, eventsToBusy, type GoogleConfig, googleConfig, safeReturn } from "./google-calendar";
+import {
+  buildInitialPlan,
+  calendarSyncRange,
+  connectGoogleCalendar,
+  disconnectGoogleCalendarAndReplan,
+  getGoogleCalendarStatus,
+  submitExternalSource,
+  syncGoogleCalendarAndReplan,
+} from "./planning";
+
+const CONFIG: GoogleConfig = { clientId: "cid.apps.googleusercontent.com", clientSecret: "secret", redirectUri: null };
+const jwt = (payload: object) => `x.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.y`;
+
+describe("google-calendar 순수 함수", () => {
+  it("환경변수가 둘 다 있어야 설정됨", () => {
+    expect(googleConfig({})).toBeNull();
+    expect(googleConfig({ GOOGLE_CLIENT_ID: "a", GOOGLE_CLIENT_SECRET: " " })).toBeNull();
+    expect(googleConfig({ GOOGLE_CLIENT_ID: "a", GOOGLE_CLIENT_SECRET: "b", GOOGLE_REDIRECT_URI: "https://x/cb" })).toEqual({ clientId: "a", clientSecret: "b", redirectUri: "https://x/cb" });
+  });
+
+  it("동의 화면 주소: 읽기 전용 범위·offline·state", () => {
+    const u = new URL(buildAuthUrl(CONFIG, "http://localhost:3000/api/calendar/google/callback", "n.s"));
+    expect(u.origin + u.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
+    expect(u.searchParams.get("scope")).toContain("calendar.readonly");
+    expect(u.searchParams.get("access_type")).toBe("offline");
+    expect(u.searchParams.get("state")).toBe("n.s");
+  });
+
+  it("일정 → 바쁜 구간: 취소·종일·투명·거절은 빼고 제목·키를 남긴다", () => {
+    const busy = eventsToBusy([
+      { id: "b", summary: "팀 회의", start: { dateTime: "2026-12-02T19:00:00+09:00" }, end: { dateTime: "2026-12-02T20:00:00+09:00" } },
+      { id: "a", summary: " 동아리 ", start: { dateTime: "2026-12-01T10:00:00Z" }, end: { dateTime: "2026-12-01T11:00:00Z" } },
+      { id: "c", status: "cancelled", start: { dateTime: "2026-12-01T10:00:00Z" }, end: { dateTime: "2026-12-01T11:00:00Z" } },
+      { id: "d", summary: "시험기간", start: { date: "2026-12-01" }, end: { date: "2026-12-02" } },
+      { id: "e", transparency: "transparent", start: { dateTime: "2026-12-01T10:00:00Z" }, end: { dateTime: "2026-12-01T11:00:00Z" } },
+      { id: "f", attendees: [{ self: true, responseStatus: "declined" }], start: { dateTime: "2026-12-01T10:00:00Z" }, end: { dateTime: "2026-12-01T11:00:00Z" } },
+      { id: "g", start: { dateTime: "2026-12-01T12:00:00Z" }, end: { dateTime: "2026-12-01T12:00:00Z" } },
+    ]);
+    expect(busy).toEqual([
+      { start: "2026-12-01T10:00:00.000Z", end: "2026-12-01T11:00:00.000Z", title: "동아리", event_key: "google:a" },
+      { start: "2026-12-02T10:00:00.000Z", end: "2026-12-02T11:00:00.000Z", title: "팀 회의", event_key: "google:b" },
+    ]);
+  });
+
+  it("id_token의 email, 돌아갈 경로는 같은 사이트만", () => {
+    expect(emailFromIdToken(jwt({ email: "me@example.com" }))).toBe("me@example.com");
+    expect(emailFromIdToken("broken")).toBeNull();
+    expect(safeReturn("/plan/new")).toBe("/plan/new");
+    expect(safeReturn("//evil.com")).toBe("/");
+    expect(safeReturn("https://evil.com")).toBe("/");
+  });
+
+  it("동기화 범위: 어제 0시(KST) ~ 마지막 시험일 다음 날 0시", () => {
+    expect(calendarSyncRange(["2026-12-10", "2026-12-14"], new Date("2026-11-30T03:00:00Z"))).toEqual({
+      timeMin: "2026-11-28T15:00:00.000Z",
+      timeMax: "2026-12-14T15:00:00.000Z",
+    });
+  });
+});
+
+const testDbUrl = process.env["TEST_DATABASE_URL"];
+const OWNER = "owner-gcal";
+
+/** 토큰·일정 엔드포인트를 흉내 내는 fetch */
+function fakeGoogle(events: () => object[], opts: { revoked?: boolean } = {}) {
+  return vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("https://oauth2.googleapis.com/token")) {
+      if (opts.revoked) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      const grant = new URLSearchParams(String(init?.body)).get("grant_type");
+      return Response.json({
+        access_token: `at-${grant}`,
+        expires_in: 3600,
+        ...(grant === "authorization_code" ? { refresh_token: "rt-1", id_token: jwt({ email: "student@example.com" }) } : {}),
+      });
+    }
+    if (url.startsWith("https://www.googleapis.com/calendar/v3/calendars/primary/events")) {
+      expect((init?.headers as Record<string, string>).authorization).toMatch(/^Bearer at-/);
+      return Response.json({ items: events() });
+    }
+    throw new Error(`예상하지 못한 요청 ${url}`);
+  });
+}
+
+describe.skipIf(!testDbUrl)("Google 캘린더 연결·동기화·해제 (#210, 테스트 DB)", () => {
+  const db = createPrismaClient(testDbUrl);
+  const repo = createRepository(db);
+  const agent = withValidation(createMockAgent());
+  const now = new Date("2026-11-30T15:00:00Z"); // 12-01 00:00 KST
+  // 12-01(화) 19:00–21:00 KST 일정
+  let events: object[] = [{ id: "ev1", summary: "동아리 회의", start: { dateTime: "2026-12-01T19:00:00+09:00" }, end: { dateTime: "2026-12-01T21:00:00+09:00" } }];
+
+  afterAll(() => db.$disconnect());
+  beforeEach(async () => {
+    await repo.ensureUser(OWNER, "캘린더 테스트");
+    await repo.resetUserData(OWNER);
+    const course = await repo.createCourse(OWNER, { name: "금융공학", exam_date: "2026-12-12", priority_level: "HIGH" });
+    await submitExternalSource(repo, agent, OWNER, { course_id: course.course_id, kind: "SYLLABUS", text: "Ch.3 파생상품 ..." });
+    await repo.replaceWeeklyAvailability(OWNER, [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, start_minute: 18 * 60, end_minute: 22 * 60 })));
+    await buildInitialPlan(repo, agent, OWNER, undefined, now);
+  });
+
+  it("연결하면 일정이 제목과 함께 바쁜 시간으로 저장되고, 그 시간에는 배정하지 않는다", async () => {
+    const fetchImpl = fakeGoogle(() => events);
+    const res = await connectGoogleCalendar(repo, OWNER, "code-1", "http://localhost:3000/api/calendar/google/callback", now, { config: CONFIG, fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(res.status).toMatchObject({ configured: true, connected: true, email: "student@example.com", event_count: 1, last_synced_at: now.toISOString() });
+    expect(res.busy).toEqual([expect.objectContaining({ title: "동아리 회의", event_key: "google:ev1", start: "2026-12-01T10:00:00.000Z" })]);
+    for (const b of res.schedule.blocks) expect(b.start < "2026-12-01T12:00:00.000Z" && "2026-12-01T10:00:00.000Z" < b.end).toBe(false);
+    // 토큰은 상태 응답에 나오지 않음
+    expect(JSON.stringify(await getGoogleCalendarStatus(repo, OWNER, { config: CONFIG }))).not.toContain("rt-1");
+  });
+
+  it("다시 동기화하면 취소된 일정이 빠지고(교체), 만료된 접근 토큰은 갱신 토큰으로 바꾼다", async () => {
+    const fetchImpl = fakeGoogle(() => events);
+    await connectGoogleCalendar(repo, OWNER, "code-1", "cb", now, { config: CONFIG, fetchImpl: fetchImpl as unknown as typeof fetch });
+    events = [];
+    const later = new Date(now.getTime() + 2 * 3600_000); // 접근 토큰 만료 뒤
+    const res = await syncGoogleCalendarAndReplan(repo, OWNER, later, { config: CONFIG, fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(res.busy).toEqual([]);
+    expect(fetchImpl.mock.calls.some(([, init]) => String(init?.body).includes("grant_type=refresh_token"))).toBe(true);
+    expect((await repo.getGoogleCalendarConnection(OWNER))?.access_token).toBe("at-refresh_token");
+  });
+
+  it("권한이 취소되면 401 AUTH_FAILED이고 저장된 일정은 그대로, 연결 해제하면 일정도 비운다", async () => {
+    events = [{ id: "ev1", summary: "x", start: { dateTime: "2026-12-01T19:00:00+09:00" }, end: { dateTime: "2026-12-01T21:00:00+09:00" } }];
+    await connectGoogleCalendar(repo, OWNER, "code-1", "cb", now, { config: CONFIG, fetchImpl: fakeGoogle(() => events) as unknown as typeof fetch });
+    const later = new Date(now.getTime() + 2 * 3600_000);
+    await expect(syncGoogleCalendarAndReplan(repo, OWNER, later, { config: CONFIG, fetchImpl: fakeGoogle(() => events, { revoked: true }) as unknown as typeof fetch })).rejects.toMatchObject({
+      code: "AUTH_FAILED",
+      status: 401,
+    });
+    expect(await repo.listCalendarBusy(OWNER)).toHaveLength(1);
+    await disconnectGoogleCalendarAndReplan(repo, OWNER, now);
+    expect(await repo.listCalendarBusy(OWNER)).toEqual([]);
+    expect(await getGoogleCalendarStatus(repo, OWNER, { config: null })).toMatchObject({ configured: false, connected: false });
+  });
+
+  it("연결이 없으면 409 NOT_CONNECTED", async () => {
+    await expect(syncGoogleCalendarAndReplan(repo, OWNER, now, { config: CONFIG, fetchImpl: fakeGoogle(() => []) as unknown as typeof fetch })).rejects.toMatchObject({ code: "NOT_CONNECTED", status: 409 });
+  });
+});

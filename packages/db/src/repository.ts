@@ -47,6 +47,7 @@ import {
   toAvailabilityWindow,
   toCalendarBusyInterval,
   toClassSlot,
+  toGoogleCalendarConnection,
   toTimetableSource,
   toManualUnavailable,
   toCoreConflict,
@@ -75,6 +76,7 @@ import {
   ClassSlotInput,
   type ClassSlot,
   type TimetableSource,
+  type GoogleCalendarConnection,
   type ManualUnavailable,
   type ConflictPlan,
   CoreConflictRecord,
@@ -159,6 +161,16 @@ const WindowInput = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type WindowInput = z.input<typeof WindowInput>;
+/** 캘린더 바쁜 구간 입력 (#210): 구간 + 선택 제목·이벤트 키 */
+const CalendarBusyInput = z
+  .object({
+    start: z.iso.datetime({ offset: true }),
+    end: z.iso.datetime({ offset: true }),
+    title: z.string().max(500).nullish(),
+    event_key: z.string().max(500).nullish(),
+  })
+  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
+export type CalendarBusyInput = z.input<typeof CalendarBusyInput>;
 
 /**
  * 두 과업 쌍을 순서와 무관하게 다루기 위한 정렬 (core_conflict_choice의 task_a_id < task_b_id).
@@ -476,6 +488,7 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: userId } });
         await tx.classSlot.deleteMany({ where: { user_id: userId } });
         await tx.timetableSource.deleteMany({ where: { user_id: userId } });
+        await tx.googleCalendarConnection.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
     },
@@ -861,12 +874,19 @@ function buildRepository(db: Db, scope: Scope) {
      * 연동한 캘린더에서 읽은 바쁜 구간으로 통째로 교체 (다시 읽은 결과가 최신 — 취소된 일정은 빠짐).
      * 사용자가 입력한 가용시간(availability_window)은 건드리지 않음. 겹치는 구간도 그대로 저장(빼기 계산이 처리).
      */
-    async replaceCalendarBusy(ownerId: string, intervals: WindowInput[]): Promise<CalendarBusyInterval[]> {
-      const parsed = z.array(WindowInput).parse(intervals);
+    async replaceCalendarBusy(ownerId: string, intervals: CalendarBusyInput[]): Promise<CalendarBusyInterval[]> {
+      const parsed = z.array(CalendarBusyInput).parse(intervals);
       return exclusive(ownerId, async (tx) => {
         await tx.calendarBusyInterval.deleteMany({ where: { user_id: ownerId } });
         await tx.calendarBusyInterval.createMany({
-          data: parsed.map((w) => ({ busy_id: newId("busy"), user_id: ownerId, start_at: new Date(w.start), end_at: new Date(w.end) })),
+          data: parsed.map((w) => ({
+            busy_id: newId("busy"),
+            user_id: ownerId,
+            start_at: new Date(w.start),
+            end_at: new Date(w.end),
+            title: w.title ?? null,
+            event_key: w.event_key ?? null,
+          })),
         });
         const rows = await tx.calendarBusyInterval.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }] });
         return rows.map(toCalendarBusyInterval);
@@ -912,6 +932,50 @@ function buildRepository(db: Db, scope: Scope) {
     async getTimetableSource(ownerId: string): Promise<TimetableSource | null> {
       const row = await c.timetableSource.findUnique({ where: { user_id: ownerId } });
       return row ? toTimetableSource(row) : null;
+    },
+
+    // ── Google 캘린더 연결 (#210) ──
+    async getGoogleCalendarConnection(ownerId: string): Promise<GoogleCalendarConnection | null> {
+      const row = await c.googleCalendarConnection.findUnique({ where: { user_id: ownerId } });
+      return row ? toGoogleCalendarConnection(row) : null;
+    },
+
+    /** 연결(OAuth 콜백) 저장 — 다시 연결하면 토큰을 교체. 새 refresh_token이 없으면(재동의 없이 재연결) 기존 것을 유지 */
+    async saveGoogleCalendarConnection(
+      ownerId: string,
+      input: { email: string | null; refresh_token: string | null; access_token: string; access_expires_at: string; connected_at: string },
+    ): Promise<GoogleCalendarConnection> {
+      const existing = await c.googleCalendarConnection.findUnique({ where: { user_id: ownerId } });
+      const refresh = input.refresh_token ?? existing?.refresh_token;
+      if (!refresh) throw new ConflictError("Google에서 갱신 토큰을 받지 못했습니다. 연결을 해제한 뒤 다시 연결하세요");
+      const data = {
+        email: input.email ?? existing?.email ?? null,
+        refresh_token: refresh,
+        access_token: input.access_token,
+        access_expires_at: new Date(input.access_expires_at),
+        connected_at: new Date(input.connected_at),
+      };
+      const row = await c.googleCalendarConnection.upsert({ where: { user_id: ownerId }, create: { user_id: ownerId, ...data }, update: data });
+      return toGoogleCalendarConnection(row);
+    },
+
+    /** 토큰 갱신·동기화 시각 기록 (보낸 필드만) */
+    async updateGoogleCalendarConnection(
+      ownerId: string,
+      patch: { access_token?: string; access_expires_at?: string; last_synced_at?: string },
+    ): Promise<void> {
+      await c.googleCalendarConnection.updateMany({
+        where: { user_id: ownerId },
+        data: {
+          ...(patch.access_token !== undefined ? { access_token: patch.access_token } : {}),
+          ...(patch.access_expires_at !== undefined ? { access_expires_at: new Date(patch.access_expires_at) } : {}),
+          ...(patch.last_synced_at !== undefined ? { last_synced_at: new Date(patch.last_synced_at) } : {}),
+        },
+      });
+    },
+
+    async deleteGoogleCalendarConnection(ownerId: string): Promise<void> {
+      await c.googleCalendarConnection.deleteMany({ where: { user_id: ownerId } });
     },
 
     // ── 날짜별 수동 불가 구간 (#145) — 한 건씩 추가·수정·삭제. 다른 날짜의 예외·주간 패턴·캘린더 일정은 그대로 ──

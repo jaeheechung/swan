@@ -53,8 +53,19 @@ import type { GuardedAgent } from "./agent-guard";
 import { recentStudyHistory } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
-import { classBusyForPlanning } from "@/lib/shared/class-schedule";
+import { addDays, classBusyForPlanning, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
 import { EverytimeError, type EverytimeTimetable, fetchEverytimeTimetable, parseEverytimeUrl } from "./everytime";
+import {
+  eventsToBusy,
+  exchangeCode,
+  type GoogleCalendarStatus,
+  GoogleCalendarError,
+  type GoogleConfig,
+  googleConfig,
+  listPrimaryEvents,
+  refreshAccessToken,
+  requireConfig,
+} from "./google-calendar";
 import {
   buildOverview,
   buildScheduleView,
@@ -753,6 +764,93 @@ export async function clearTimetableAndReplan(repo: Repository, ownerId: string,
   return repo.runExclusive(ownerId, async (r) => {
     const saved = await r.replaceClassSlots(ownerId, [], null);
     return { ...saved, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+// ───────────────────────── Google 캘린더 연동 (#210) ─────────────────────────
+
+export interface GoogleDeps {
+  config?: GoogleConfig | null;
+  fetchImpl?: typeof fetch;
+}
+
+/** 연결 상태 (토큰 없이). configured: 서버에 OAuth 클라이언트가 설정됐는가 */
+export async function getGoogleCalendarStatus(repo: Repository | LockedRepository, ownerId: string, deps: GoogleDeps = {}): Promise<GoogleCalendarStatus> {
+  const config = deps.config === undefined ? googleConfig() : deps.config;
+  const [conn, busy] = await Promise.all([repo.getGoogleCalendarConnection(ownerId), repo.listCalendarBusy(ownerId)]);
+  return {
+    configured: config !== null,
+    connected: conn !== null,
+    email: conn?.email ?? null,
+    connected_at: conn?.connected_at ?? null,
+    last_synced_at: conn?.last_synced_at ?? null,
+    event_count: busy.filter((b) => b.event_key?.startsWith("google:")).length,
+  };
+}
+
+/** 동기화 범위: 어제(한국 날짜) 0시 ~ 마지막 시험일 다음 날 0시. 과목이 없으면 오늘부터 2주 */
+export function calendarSyncRange(examDates: string[], now: Date): { timeMin: string; timeMax: string } {
+  const today = kstDate(now.toISOString());
+  const last = examDates.length ? [...examDates].sort().at(-1)! : addDays(today, 14);
+  return { timeMin: kstMinuteToIso(addDays(today, -1), 0), timeMax: kstMinuteToIso(addDays(last < today ? today : last, 1), 0) };
+}
+
+export interface CalendarSyncResult {
+  status: GoogleCalendarStatus;
+  busy: CalendarBusyInterval[];
+  schedule: ScheduleView;
+}
+
+/**
+ * 캘린더 다시 동기화 → 재계획 (#210, §4.5 "캘린더 일정 변경"). 홈의 '캘린더 다시 동기화' 버튼과 연결 직후에 부름.
+ * 토큰 갱신·일정 읽기는 잠금 밖(느린 외부 호출), 바쁜 시간 교체 + 재계획은 한 잠금 트랜잭션(#84, saveCalendarBusyAndReplan과 같음).
+ * 연결이 없으면 409 NOT_CONNECTED, 권한이 취소·만료됐으면 401 AUTH_FAILED(저장된 일정은 그대로).
+ */
+export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: string, now: Date = new Date(), deps: GoogleDeps = {}): Promise<CalendarSyncResult> {
+  const config = deps.config ?? requireConfig();
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const conn = await repo.getGoogleCalendarConnection(ownerId);
+  if (!conn) throw new GoogleCalendarError("NOT_CONNECTED", "Google 캘린더가 연결되어 있지 않아요. 먼저 연결해 주세요");
+
+  let accessToken = conn.access_token;
+  if (!accessToken || !conn.access_expires_at || Date.parse(conn.access_expires_at) <= now.getTime()) {
+    const t = await refreshAccessToken(config, conn.refresh_token, now, fetchImpl);
+    accessToken = t.access_token;
+    await repo.updateGoogleCalendarConnection(ownerId, { access_token: t.access_token, access_expires_at: t.access_expires_at });
+  }
+  const courses = (await repo.loadPlanData(ownerId)).courses;
+  const { timeMin, timeMax } = calendarSyncRange(courses.map((c) => c.exam_date), now);
+  const intervals = eventsToBusy(await listPrimaryEvents(accessToken, timeMin, timeMax, fetchImpl));
+
+  return repo.runExclusive(ownerId, async (r) => {
+    const busy = await r.replaceCalendarBusy(ownerId, intervals);
+    await r.updateGoogleCalendarConnection(ownerId, { last_synced_at: now.toISOString() });
+    const schedule = await replanLocked(r, ownerId, now);
+    return { status: await getGoogleCalendarStatus(r, ownerId, { config }), busy, schedule };
+  });
+}
+
+/** OAuth 콜백: code → 토큰 저장 → 바로 동기화·재계획 */
+export async function connectGoogleCalendar(
+  repo: Repository,
+  ownerId: string,
+  code: string,
+  redirectUri: string,
+  now: Date = new Date(),
+  deps: GoogleDeps = {},
+): Promise<CalendarSyncResult> {
+  const config = deps.config ?? requireConfig();
+  const t = await exchangeCode(config, code, redirectUri, now, deps.fetchImpl ?? fetch);
+  await repo.saveGoogleCalendarConnection(ownerId, { ...t, connected_at: now.toISOString() });
+  return syncGoogleCalendarAndReplan(repo, ownerId, now, { ...deps, config });
+}
+
+/** 연결 해제: 연결과 Google에서 읽은 일정을 지우고 재계획 (직접 넘긴 바쁜 시간도 함께 비움 — 캘린더 출처는 하나) */
+export async function disconnectGoogleCalendarAndReplan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<{ schedule: ScheduleView }> {
+  return repo.runExclusive(ownerId, async (r) => {
+    await r.deleteGoogleCalendarConnection(ownerId);
+    await r.replaceCalendarBusy(ownerId, []);
+    return { schedule: await replanLocked(r, ownerId, now) };
   });
 }
 

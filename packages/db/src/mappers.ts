@@ -17,6 +17,7 @@ import {
   AvailabilityWindow,
   CalendarBusyInterval,
   ClassSlot,
+  type GoogleCalendarConnection,
   TimetableSource,
   ManualUnavailable,
   CoreConflictChoice,
@@ -129,7 +130,7 @@ export const toCoreConflictChoice = (row: P.CoreConflictChoice): CoreConflictCho
   CoreConflictChoice.parse({ task_ids: [row.task_a_id, row.task_b_id], kept_task_id: row.kept_task_id, chosen_at: iso(row.chosen_at) });
 
 export const toCalendarBusyInterval = (row: P.CalendarBusyInterval): CalendarBusyInterval =>
-  CalendarBusyInterval.parse({ busy_id: row.busy_id, start: iso(row.start_at), end: iso(row.end_at) });
+  CalendarBusyInterval.parse({ busy_id: row.busy_id, start: iso(row.start_at), end: iso(row.end_at), title: row.title, event_key: row.event_key });
 
 export const toManualUnavailable = (row: P.ManualUnavailable): ManualUnavailable =>
   ManualUnavailable.parse({ unavailable_id: row.unavailable_id, start: iso(row.start_at), end: iso(row.end_at) });
@@ -188,3 +189,12 @@ export const toClassSlot = (row: P.ClassSlot): ClassSlot =>
 
 export const toTimetableSource = (row: P.TimetableSource): TimetableSource =>
   TimetableSource.parse({ provider: row.provider, url: row.url, label: row.label, imported_at: iso(row.imported_at) });
+
+export const toGoogleCalendarConnection = (row: P.GoogleCalendarConnection): GoogleCalendarConnection => ({
+  email: row.email,
+  refresh_token: row.refresh_token,
+  access_token: row.access_token,
+  access_expires_at: row.access_expires_at ? iso(row.access_expires_at) : null,
+  connected_at: iso(row.connected_at),
+  last_synced_at: row.last_synced_at ? iso(row.last_synced_at) : null,
+});

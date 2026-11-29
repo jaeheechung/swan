@@ -31,6 +31,7 @@ import { Stone, stoneBox } from "../stone";
 import CoreConflictPanel from "./core-conflict";
 import DayEnd from "./day-end";
 import { useCourseColor } from "../course-colors";
+import { CalendarSyncButton } from "../calendar-sync";
 
 type Block = ScheduleView["blocks"][number];
 
@@ -110,6 +111,8 @@ export default function ScheduleList({ mode }: { mode: "home" | "period" }) {
       <div className="tabs">
         <span className="tab on">{mode === "home" ? (tab === "dayend" ? "하루 마무리" : "오늘") : "전체 기간"}</span>
         <span className="tabs-gap" />
+        {/* Google 캘린더 다시 동기화 (#210): 메인 화면(홈)에 둠 */}
+        {mode === "home" && <CalendarSyncButton onSynced={setView} returnTo="/" />}
         <button className="ghost small" disabled={busy} onClick={() => load("POST")}>↻ 다시 맞추기</button>
       </div>
       {error && <p className="notice error">{error}</p>}

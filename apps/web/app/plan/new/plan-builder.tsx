@@ -26,6 +26,7 @@ import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../../stone";
 import SyllabusUpload, { isScopeWarning, type SyllabusLimits } from "./syllabus-upload";
 import { useCourseColor, useCourseColors } from "../../course-colors";
+import { CalendarPanel } from "../../calendar-sync";
 
 const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
   { kind: "SYLLABUS", title: "실라버스", hint: "실라버스 파일과 함께 다른 AI에 넣어 주세요" },
@@ -337,6 +338,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
               onImport={importTimetable}
               onClear={clearTimetable}
             />
+            <CalendarPanel returnTo="/plan/new" />
             <div className="hair-line" />
             <div className="stats-row">
               <div><span className="label">한 주</span><strong className="num">{formatMinutes(week.flatMap((day, d) => day.filter((on, h) => on && !cellInClass(classes, d, h))).length * SLOT_MIN)}</strong></div>

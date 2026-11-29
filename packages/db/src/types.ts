@@ -114,7 +114,7 @@ export type AvailabilityWindow = z.infer<typeof AvailabilityWindow>;
 
 /** 구현 가정(#93): 연동한 캘린더의 바쁜 시간 구간. 재계획 때 가용시간에서 뺌 */
 export const CalendarBusyInterval = z
-  .object({ busy_id: Id, start: IsoDateTime, end: IsoDateTime })
+  .object({ busy_id: Id, start: IsoDateTime, end: IsoDateTime, title: z.string().nullable().default(null), event_key: z.string().nullable().default(null) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type CalendarBusyInterval = z.infer<typeof CalendarBusyInterval>;
 
@@ -336,3 +336,13 @@ export const TimetableSource = z.object({
   imported_at: IsoDateTime,
 });
 export type TimetableSource = z.infer<typeof TimetableSource>;
+
+/** 구현 가정(#210): Google 캘린더 연결 (토큰은 서버 안에서만 쓰고 화면에는 GoogleCalendarStatus만 돌려줌) */
+export interface GoogleCalendarConnection {
+  email: string | null;
+  refresh_token: string;
+  access_token: string | null;
+  access_expires_at: string | null;
+  connected_at: string;
+  last_synced_at: string | null;
+}

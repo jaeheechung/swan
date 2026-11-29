@@ -55,6 +55,7 @@ model AppUser {
   weekly_slots   WeeklyAvailabilitySlot[]
   class_slots    ClassSlot[]
   timetable      TimetableSource?
+  google_calendar GoogleCalendarConnection?
   blocks         ScheduleBlock[]
   core_conflict  CoreConflict?
   core_choices   CoreConflictChoice[]
@@ -335,6 +336,9 @@ model CalendarBusyInterval {
   user_id  String
   start_at DateTime @db.Timestamptz(3)
   end_at   DateTime @db.Timestamptz(3)
+  /// 구현 가정(#210): 캘린더 일정 제목·이벤트 키(Google 이벤트 ID). 직접 넘긴 구간(PUT /api/calendar/busy)은 비어 있을 수 있음
+  title     String?
+  event_key String?
 
   user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 
@@ -556,4 +560,20 @@ model TimetableSource {
   user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 
   @@map("timetable_source")
+}
+
+/// 구현 가정(#210): Google 캘린더 연결 (사용자당 하나, 읽기 전용 calendar.readonly). 로그인 전이라 데모 사용자 기준(#87).
+/// TODO(백엔드 파트): 토큰 암호화 저장 — 지금은 개발 환경용 평문
+model GoogleCalendarConnection {
+  user_id           String    @id
+  email             String?
+  refresh_token     String
+  access_token      String?
+  access_expires_at DateTime? @db.Timestamptz(3)
+  connected_at      DateTime  @db.Timestamptz(3)
+  last_synced_at    DateTime? @db.Timestamptz(3)
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@map("google_calendar_connection")
 }
