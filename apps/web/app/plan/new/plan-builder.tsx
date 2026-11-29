@@ -493,7 +493,7 @@ function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: Sched
           <div><span className="label">복습</span><strong className="num">{count("REVIEW")}</strong></div>
           <div><span className="label">배치</span><strong className="num">{formatMinutes(minutes)}</strong></div>
         </div>
-        <Link href="/schedule" className="btn primary lg">이 계획으로 시작</Link>
+        <Link href="/" className="btn primary lg">이 계획으로 시작</Link>
       </div>
     </section>
   );
