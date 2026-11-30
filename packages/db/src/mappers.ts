@@ -45,6 +45,30 @@ export function fromIsoDate(s: string, path: (string | number)[] = ["exam_date"]
   return d;
 }
 
+const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/**
+ * 시험 종료 시각 검사 (#146). 한국 시각 날짜가 시험일과 같고, 그날 0시(KST)보다 늦어야 함 —
+ * 스케줄러 examDayPeriods가 "시험일 0시 이후"가 아니면 RangeError를 던지므로 저장 전에 막음.
+ * 구현 가정: 시험일이 바뀌면 저장된 종료 시각도 새 시험일에 맞아야 함(함께 보내거나 null로 지움) — 자동으로 지우지 않음.
+ */
+export function assertExamEndOnExamDate(examDate: string, examEnd: Date | null): void {
+  if (examEnd === null) return;
+  const kstDate = new Date(examEnd.getTime() + KST_OFFSET_MS).toISOString().slice(0, 10);
+  const dayStart = Date.parse(`${examDate}T00:00:00+09:00`);
+  if (kstDate !== examDate || !(examEnd.getTime() > dayStart)) {
+    throw new z.ZodError([{
+      code: "custom",
+      path: ["exam_end_at"],
+      message: `시험 종료 시각(${examEnd.toISOString()})은 한국 시각으로 시험일(${examDate}) 0시 이후 그날 안이어야 합니다. 시험일을 바꿨다면 종료 시각도 함께 보내거나 null로 지우세요`,
+      input: examEnd.toISOString(),
+    }]);
+  }
+}
+
+/** DB의 exam_end_at → 응답용 UTC ISO 문자열(없으면 null) */
+export const toExamEnd = (d: Date | null): string | null => (d ? d.toISOString() : null);
+
 export function toCourse(row: P.Course): Course {
   return Course.parse({
     course_id: row.course_id,

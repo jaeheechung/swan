@@ -1730,6 +1730,72 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     });
   });
 
+  describe("시험 종료 시각 → 최초 계획·재계획 (F01·F04·F09, #146)", () => {
+    const EXAM = "owner-web-exam-end";
+    const kst = (day: string, hhmm: string) => new Date(`2026-12-${day}T${hhmm}:00+09:00`).toISOString();
+    const NOW = new Date(kst("13", "00:00"));
+    /** 같은 학생의 두 시험(12/14)과 이후 시험(12/16, 종료 시각 미입력). 가용시간은 12/14 하루 0~22시(KST)만 */
+    const setup = async () => {
+      await repo.ensureUser(EXAM, "시험 종료 학생");
+      const add = async (name: string, exam_date: string, exam_end_at?: string) => {
+        const c = await repo.createCourse(EXAM, { name, exam_date, ...(exam_end_at ? { exam_end_at } : {}) });
+        await submitExternalSource(repo, agent, EXAM, { course_id: c.course_id, kind: "SYLLABUS", text: `${name} Ch.1 ...` });
+        return c;
+      };
+      const finance = await add("금융공학", "2026-12-14", "2026-12-14T11:15:00+09:00");
+      const ai = await add("인공지능", "2026-12-14", "2026-12-14T15:15:00+09:00");
+      const calc = await add("미적분", "2026-12-16");
+      await repo.replaceAvailability(EXAM, [{ start: kst("14", "00:00"), end: kst("14", "22:00") }]);
+      return { finance, ai, calc };
+    };
+    const futureOn14 = (v: ScheduleView) => v.blocks.filter((b) => b.start >= kst("14", "00:00") && b.start < kst("15", "00:00"));
+    const firstStart = (v: ScheduleView) => futureOn14(v).map((b) => b.start).sort()[0];
+
+    it("12/14 11:15·15:15에 끝나는 두 시험을 등록·다시 조회하면 최초 계획은 15:15까지 비우고 이후 시험 과목을 그 뒤에 배정", async () => {
+      const { finance, ai, calc } = await setup();
+      // 다시 조회한 값이 그대로 최초 계획 입력으로 들어감 (종료 시각 없는 과목은 빠짐 — 구현 가정)
+      const ends = { [finance.course_id]: kst("14", "11:15"), [ai.course_id]: kst("14", "15:15") };
+      expect(await repo.listExamEnds(EXAM)).toEqual(ends);
+      expect((await loadReplanInput(repo, EXAM, NOW)).input.examEndByCourseId).toEqual(ends);
+
+      const v = await buildInitialPlan(repo, agent, EXAM, undefined, NOW);
+      expect(futureOn14(v).length).toBeGreaterThan(0);
+      expect(firstStart(v)).toBe(kst("14", "15:15"));
+      for (const b of v.blocks) expect(b.task.course_id).toBe(calc.course_id);
+      // 시험이 끝난 두 과목은 시험일 이후로 배정되지 않고 보류 후보
+      expect(v.holds.some((h) => h.task.course_id === finance.course_id)).toBe(true);
+      expect(v.holds.some((h) => h.task.course_id === ai.course_id)).toBe(true);
+    });
+
+    it("가장 늦은 종료를 16:30으로 수정하면 재계획이 최신 값을 받아 16:30까지 비운다", async () => {
+      const { ai, calc } = await setup();
+      await buildInitialPlan(repo, agent, EXAM, undefined, NOW);
+      const r = await updateCourseAndReplan(repo, EXAM, ai.course_id, { exam_end_at: "2026-12-14T16:30:00+09:00" }, NOW);
+      expect(r.replanned).toBe(true);
+      expect(r.exam_end_at).toBe(kst("14", "16:30"));
+      expect(firstStart(r.schedule)).toBe(kst("14", "16:30"));
+      expect(futureOn14(r.schedule).every((b) => b.task.course_id === calc.course_id)).toBe(true);
+      // 저장된 배정도 같음
+      expect((await repo.listScheduleBlocks(EXAM)).map((b) => b.start).sort()[0]).toBe(kst("14", "16:30"));
+      // 같은 값을 다시 보내면 재계획하지 않음
+      expect((await updateCourseAndReplan(repo, EXAM, ai.course_id, { exam_end_at: kst("14", "16:30") }, NOW)).replanned).toBe(false);
+    });
+
+    it("일부 과목의 종료 시각이 없으면 그 과목은 시험일을 비우지 않고(예시 시각 없음), 입력된 과목의 차단만 적용", async () => {
+      const { finance, ai } = await setup();
+      await buildInitialPlan(repo, agent, EXAM, undefined, NOW);
+      // 가장 늦게 끝나는 인공지능의 종료 시각을 지움 → 금융공학 11:15까지만 비움
+      const cleared = await updateCourseAndReplan(repo, EXAM, ai.course_id, { exam_end_at: null }, NOW);
+      expect(cleared).toMatchObject({ replanned: true, exam_end_at: null });
+      expect((await loadReplanInput(repo, EXAM, NOW)).input.examEndByCourseId).toEqual({ [finance.course_id]: kst("14", "11:15") });
+      expect(firstStart(cleared.schedule)).toBe(kst("14", "11:15"));
+      // 모두 지우면 기존 동작 그대로(시험일 0시부터 가용)
+      const none = await updateCourseAndReplan(repo, EXAM, finance.course_id, { exam_end_at: null }, NOW);
+      expect((await loadReplanInput(repo, EXAM, NOW)).input.examEndByCourseId).toEqual({});
+      expect(firstStart(none.schedule)).toBe(kst("14", "00:00"));
+    });
+  });
+
   describe("동시 요청 직렬화 (#84)", () => {
     type Slot = { task_id: string; start: string; end: string };
     const slotsOf = (blocks: Slot[]) => blocks.map((b) => `${b.task_id}|${b.start}|${b.end}`).sort();

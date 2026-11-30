@@ -131,10 +131,15 @@ export interface ReplanInput {
  * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로, 날짜별 수동 불가 구간(#145)은 manualUnavailable로
  *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
  *   실행 중 Task는 inProgressTasks로 선행조건에 남김
+ * - examEndByCourseId(#146): 학생이 입력한 과목별 시험 종료 시각을 매번 DB에서 새로 읽어 넘김(최초 계획도 replanLocked를
+ *   거치므로 같은 값). 스케줄러가 시험일 한국 시각 0시부터 그날 가장 늦은 종료 시각까지 공용 가용시간에서 뺌(#143).
+ *   구현 가정(누락값 정책): 종료 시각이 없는 과목은 맵에서 빠짐 — 그 과목 때문에 시험일 시간을 비우지 않고(기존 동작),
+ *   예시·기본 시각을 넣지 않음. 그 과목의 학습 기한은 원래대로 시험일 0시 전. 같은 날 종료 시각이 있는 과목이 있으면
+ *   그 과목 몫의 차단은 그대로 적용됨.
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples] = await Promise.all([
+  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples, examEnds] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -146,6 +151,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listManualUnavailable(ownerId),
     recentStudyHistory(r, ownerId, now),
     r.listStudySpeedSamples(ownerId),
+    r.listExamEnds(ownerId),
   ]);
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
@@ -167,6 +173,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
   const input: ScheduleInput = {
     now: nowIso,
     courses: plan.courses,
+    examEndByCourseId: examEnds,
     units: plan.units,
     tasks,
     estimatedMinutes,
@@ -338,13 +345,17 @@ export async function chooseCoreConflictOption(
 /** 과목 수정·삭제 응답: 화면이 다시 조회하지 않고 갱신하도록 일정도 함께 돌려줌 */
 export interface CourseChangeResult {
   course: Course;
+  /** 시험 종료 시각 (#146, DB 전용 · UTC ISO 또는 null). 삭제 응답에는 없음 */
+  exam_end_at?: string | null;
   replanned: boolean;
   schedule: ScheduleView;
 }
 
 /**
  * 과목 수정 → 필요하면 재계획 (§4.5 재계획 트리거).
- * 구현 가정(§11 재계획 트리거 세부): 시험일·중요도 값이 실제로 바뀌었고 그 과목에 블록이 있을 때만 재계획.
+ * 구현 가정(§11 재계획 트리거 세부): 시험일·중요도·시험 종료 시각(#146) 값이 실제로 바뀌었고 그 과목에 블록이 있을 때만 재계획.
+ *  - 단 시험 종료 시각은 시험일의 공용 가용시간(#143)이라 다른 과목 배정이 바뀜 → 그 과목이 아니라 사용자의 어느 과목에든
+ *    블록이 있으면 재계획 (구현 가정)
  *  - 시험일은 배정 기한(§8.3.2, 스케줄러는 시험일 0시 UTC 전까지만 배치), 중요도는 배치 순서라 바뀌면 남은 계획을 다시 계산
  *  - 이름은 스케줄러 입력이 아니어서 재계획하지 않음 → 배정 ID 그대로 (§4.5 "메모만 수정"과 같은 원칙)
  *  - 같은 값으로 다시 보내거나 블록이 없는 과목이면 재계획하지 않음 (재계획은 앞으로의 배정 ID를 모두 바꿈)
@@ -358,11 +369,13 @@ export async function updateCourseAndReplan(
   now: Date = new Date(),
 ): Promise<CourseChangeResult> {
   return repo.runExclusive(ownerId, async (r) => {
-    const { before, course } = await r.updateCourse(ownerId, courseId, patch);
-    const affectsPlan = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
-    const replanned = affectsPlan && (await r.courseHasTasks(ownerId, courseId));
+    const { before, course, before_exam_end_at, exam_end_at } = await r.updateCourse(ownerId, courseId, patch);
+    const affectsCourse = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
+    const affectsExamDay = before_exam_end_at !== exam_end_at;
+    const replanned =
+      (affectsExamDay && (await r.hasAnyTasks(ownerId))) || (affectsCourse && (await r.courseHasTasks(ownerId, courseId)));
     const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
-    return { course, replanned, schedule };
+    return { course, exam_end_at, replanned, schedule };
   });
 }
 
