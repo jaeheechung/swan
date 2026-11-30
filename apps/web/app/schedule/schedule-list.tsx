@@ -1,7 +1,7 @@
 "use client";
 // S02 홈(오늘)·스케줄(전체 기간) — 디자인: docs/design/stone (04 오늘 목록 · 06 전체 기간 · 09 전날 미기록)
 // - 오늘: 점선 길 위에 블록마다 돌 하나. 지금 블록은 크게, 빈 시간은 "N시간 비어 있음"
-// - 전체 기간: 날마다 돌을 쌓은 기둥, 고른 날의 블록 목록, 추가 블록 요청(F09)
+// - 전체 기간: 날마다 돌을 쌓은 기둥, 고른 날의 블록 목록 (추가 블록 요청은 #172로 제거, #174)
 // - 지난 배정의 기록이 없으면(UNRECORDED) 위에 하루 정리 패널 (§4.7, 미기록 ≠ 미수행, 자동 0% 없음)
 // - 핵심 충돌(F11)이면 두 안 비교·선택 패널 (#102, 시안 08 → core-conflict.tsx)
 import { studyDayKey } from "@swan/scheduler/study-day";
@@ -31,6 +31,8 @@ import { Stone, stoneBox } from "../stone";
 import CoreConflictPanel from "./core-conflict";
 import DayEnd from "./day-end";
 import { useCourseColor } from "../course-colors";
+import { CalendarSyncButton } from "../calendar-sync";
+import ReplanButton from "../replan-button";
 
 type Block = ScheduleView["blocks"][number];
 
@@ -110,7 +112,10 @@ export default function ScheduleList({ mode }: { mode: "home" | "period" }) {
       <div className="tabs">
         <span className="tab on">{mode === "home" ? (tab === "dayend" ? "하루 마무리" : "오늘") : "전체 기간"}</span>
         <span className="tabs-gap" />
-        <button className="ghost small" disabled={busy} onClick={() => load("POST")}>↻ 다시 맞추기</button>
+        {/* Google 캘린더 다시 동기화 (#210): 메인 화면(홈)에 둠 */}
+        {mode === "home" && <CalendarSyncButton onSynced={setView} returnTo="/" />}
+        {/* 리플래닝 (#213): 사용자가 원할 때 스케줄러를 다시 돌림 */}
+        <ReplanButton view={view} onDone={setView} />
       </div>
       {error && <p className="notice error">{error}</p>}
       {!view && !error && <p className="muted">불러오는 중…</p>}
@@ -134,7 +139,7 @@ export default function ScheduleList({ mode }: { mode: "home" | "period" }) {
 
       {view && view.blocks.length > 0 && tab === "today" && <TodayLine view={view} onFinish={() => setTab("dayend")} />}
       {view && view.blocks.length > 0 && tab === "dayend" && <DayEnd view={view} courses={courses} onBack={() => setTab("today")} onTomorrow={() => router.push("/schedule")} />}
-      {view && view.blocks.length > 0 && tab === "period" && <PeriodView view={view} courses={courses} onChange={setView} />}
+      {view && view.blocks.length > 0 && tab === "period" && <PeriodView view={view} courses={courses} />}
     </div>
   );
 }
@@ -231,7 +236,7 @@ function TodayLine({ view, onFinish }: { view: ScheduleView; onFinish: () => voi
 }
 
 /* ───────────── 전체 기간: 날마다 쌓은 돌 (시안 06) ───────────── */
-function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: Course[]; onChange: (v: ScheduleView) => void }) {
+function PeriodView({ view, courses }: { view: ScheduleView; courses: Course[] }) {
   const courseColor = useCourseColor();
   const todayKey = studyDayKey(view.now);
   const nowMs = new Date(view.now).getTime();
@@ -248,35 +253,9 @@ function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: 
     return d;
   });
   const [selected, setSelected] = useState(() => days.find((d) => d > todayKey && byDay.has(d)) ?? todayKey);
-  const [text, setText] = useState("");
-  const [requestId, setRequestId] = useState(newRequestId);
-  const [msg, setMsg] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  // 핵심 충돌 선택 뒤의 안내. 재계획으로 패널이 다시 그려지거나 사라져도 남도록 여기서 들고 있음
-  const [conflictNotice, setConflictNotice] = useState<ConflictNotice | null>(null);
-
   const future = view.blocks.filter((b) => new Date(b.end).getTime() > nowMs);
   const futureMin = future.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
   const sel = byDay.get(selected);
-
-  const requestExtra = async () => {
-    setBusy(true);
-    setMsg(null);
-    try {
-      const r = await api<{ message: string | null; added: unknown[]; schedule: ScheduleView }>("/api/extra-requests", {
-        method: "POST",
-        body: { request_id: requestId, text },
-      });
-      onChange(r.schedule);
-      setMsg(r.message ?? `새 블록 ${r.added.length}개를 놓았어요`);
-      setText("");
-      setRequestId(newRequestId());
-    } catch (e) {
-      setMsg(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <section className="period">
@@ -340,13 +319,7 @@ function PeriodView({ view, courses, onChange }: { view: ScheduleView; courses: 
           {!sel && <li className="muted small">이날은 놓인 돌이 없어요</li>}
         </ul>
         <div className="hair-line" />
-        <span className="label">추가 요청</span>
-        <div className="ask">
-          <input value={text} onChange={(e) => setText(e.target.value)} placeholder="예: 3장 인출을 한 번 더" />
-          <button className="primary sm" disabled={busy || !text.trim()} onClick={requestExtra}>요청</button>
-        </div>
-        {msg && <p className="small" style={{ marginTop: 8 }}>{msg}</p>}
-        <p className="label" style={{ marginTop: 10 }}>새 블록은 AI가 만들고, 시간은 스케줄러가 맞춰요</p>
+        <p className="label">새 과업 추가 요청은 없어졌어요. 일정이 바뀌면 위의 리플래닝으로 남은 계획을 다시 놓아요.</p>
       </aside>
     </section>
   );
