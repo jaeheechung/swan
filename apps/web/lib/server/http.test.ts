@@ -7,6 +7,7 @@ import {
   SourceNotReplaceableError,
 } from "@swan/db";
 import { describe, expect, it } from "vitest";
+import { UnauthenticatedError } from "./auth";
 import { toErrorResponse } from "./http";
 import { CoreConflictStaleError, NotInConflictError } from "./planning";
 
@@ -14,6 +15,12 @@ const body = async (r: Response) => ((await r.json()) as { error: { code: string
 const counts = { sessions: 0, progress_records: 0, tasks: 0 };
 
 describe("toErrorResponse", () => {
+  it("미로그인(세션 사용자 없음)은 401 UNAUTHENTICATED (#87)", async () => {
+    const r = toErrorResponse(new UnauthenticatedError());
+    expect(r.status).toBe(401);
+    expect((await body(r)).code).toBe("UNAUTHENTICATED");
+  });
+
   it("과목 삭제 거부는 409이고 code로 이유를 구분, 잠금 대기 초과는 409 CONFLICT", async () => {
     const records = toErrorResponse(new CourseNotDeletableError("COURSE_HAS_RECORDS", { ...counts, sessions: 1 }));
     expect(records.status).toBe(409);
