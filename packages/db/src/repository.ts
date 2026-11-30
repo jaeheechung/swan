@@ -1156,7 +1156,8 @@ function buildRepository(db: Db, scope: Scope) {
       try {
         // 소유자 잠금 안에서 처리 — 같은 요청이 동시에 오면 두 번째는 잠금에서 기다렸다가 먼저 커밋된 기록을 보고 duplicate
         return await exclusive(ownerId, async (tx) => {
-          const prev = await tx.progressRecord.findUnique({ where: { request_id: s.request_id } });
+          // 재전송 판정은 이 사용자의 기록에서만 (#87) — 다른 사용자의 기록 내용·블록을 비교해 존재를 드러내지 않음
+          const prev = await tx.progressRecord.findFirst({ where: { request_id: s.request_id, task: courseWhere(ownerId) } });
           if (prev) {
             if (prev.task_id !== s.task_id) throw new ConflictError("같은 요청 ID가 다른 블록에 이미 쓰였습니다");
             // 재전송이 아니라 내용을 바꾼 새 응답이면 조용히 무시하지 않고 알림.
@@ -1174,6 +1175,10 @@ function buildRepository(db: Db, scope: Scope) {
           const row = await assertTaskOwned(tx, ownerId, s.task_id);
           const before = toTask(row);
           if (before.remaining_percent === 0) throw new ConflictError("이미 완료된 블록입니다 (잔여율 0)");
+          // request_id는 전역 유일 — 다른 사용자가 이미 쓴 ID면 내용은 드러내지 않고 새 ID로 보내라고만 알림 (#87).
+          // 트랜잭션 안에서는 유일 제약 위반(P2002) 뒤 이어 갈 수 없으므로 삽입 전에 확인
+          const taken = await tx.progressRecord.findUnique({ where: { request_id: s.request_id }, select: { record_id: true } });
+          if (taken) throw new RequestIdReusedError();
 
           let sessionBlockId: string | null = null;
           if (s.session_id) {
