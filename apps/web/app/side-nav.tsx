@@ -9,6 +9,7 @@ import { formatDateLong, formatDday, formatTime, kstDateKey } from "@/lib/client
 const NAV = [
   { href: "/plan/new", label: "계획" },
   { href: "/schedule", label: "스케줄" },
+  { href: "/weeks", label: "전체 일정" },
   { href: "/tasks", label: "전체 과업" },
 ];
 

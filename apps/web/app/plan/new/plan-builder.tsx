@@ -26,6 +26,7 @@ import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../../stone";
 import SyllabusUpload, { isScopeWarning, type SyllabusLimits } from "./syllabus-upload";
 import { useCourseColor, useCourseColors } from "../../course-colors";
+import { CalendarPanel } from "../../calendar-sync";
 
 const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
   { kind: "SYLLABUS", title: "실라버스", hint: "실라버스 파일과 함께 다른 AI에 넣어 주세요" },
@@ -48,6 +49,14 @@ const PRIORITY_SIZE: Record<PriorityLevel, number> = { HIGH: 38, NORMAL: 31, LOW
 const SLOTS = 48;
 const SLOT_MIN = 30;
 type Week = boolean[][]; // [요일 0=월][30분 칸 0~47]
+/** 에브리타임에서 불러온 매주 수업 (#209). weekday 0=일요일, 자정부터 분 */
+type ClassSlot = { slot_id: string; name: string; place: string | null; weekday: number; start_minute: number; end_minute: number };
+type TimetableSource = { provider: "EVERYTIME"; url: string; label: string | null; imported_at: string };
+/** 수업 요일(0=일) → 시간표 열(0=월) */
+const classCol = (weekday: number) => (weekday + 6) % 7;
+/** 그 칸(30분)이 수업과 겹치는가 */
+const cellInClass = (classes: ClassSlot[], d: number, h: number) =>
+  classes.some((c) => classCol(c.weekday) === d && c.start_minute < (h + 1) * SLOT_MIN && h * SLOT_MIN < c.end_minute);
 
 const emptyWeek = (): Week => DAYS.map(() => Array.from({ length: SLOTS }, () => false));
 // 구현 가정: 시간표가 비어 있으면 매일 19~22시를 기본값으로 보여줌
@@ -123,6 +132,9 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   const [texts, setTexts] = useState<Partial<Record<ExternalOutputKind, string>>>({});
   const [results, setResults] = useState<Record<string, SourceResult[]>>({});
   const [week, setWeek] = useState<Week>(defaultWeek);
+  const [classes, setClasses] = useState<ClassSlot[]>([]);
+  const [timetable, setTimetable] = useState<TimetableSource | null>(null);
+  const [etUrl, setEtUrl] = useState("");
   const [schedule, setSchedule] = useState<ScheduleView | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ type: "ok" | "error"; text: string } | null>(null);
@@ -140,6 +152,13 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
         if (w) setWeek(w);
       })
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
+    api<{ source: TimetableSource | null; slots: ClassSlot[] }>("/api/timetable")
+      .then((r) => {
+        setClasses(r.slots);
+        setTimetable(r.source);
+        if (r.source) setEtUrl(r.source.url);
+      })
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -164,6 +183,9 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
 
   const lastExam = courses.length ? courses.map((c) => c.exam_date).sort().at(-1)! : null;
   const windows = useMemo(() => windowsFromWeek(week, lastExam), [week, lastExam]);
+  // 합계는 '한 주'·'시험까지' 모두 수업 칸을 뺀 기준 (저장하는 공부 가능 시간은 그대로 — 수업은 계획 때 바쁜 시간으로 빠짐)
+  const freeWeek = useMemo(() => week.map((day, d) => day.map((on, h) => on && !cellInClass(classes, d, h))), [week, classes]);
+  const freeWindows = useMemo(() => windowsFromWeek(freeWeek, lastExam), [freeWeek, lastExam]);
 
   const addCourse = () =>
     run(async () => {
@@ -179,6 +201,22 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
     run(async () => {
       const r = await api<{ course: Course }>(`/api/courses/${c.course_id}`, { method: "PATCH", body: { priority_level } });
       setCourses((cs) => cs.map((x) => (x.course_id === c.course_id ? r.course : x)));
+    });
+
+  const importTimetable = () =>
+    run(async () => {
+      const r = await api<{ source: TimetableSource; slots: ClassSlot[] }>("/api/timetable/everytime", { method: "POST", body: { url: etUrl } });
+      setClasses(r.slots);
+      setTimetable(r.source);
+      return `수업 ${new Set(r.slots.map((c) => c.name)).size}과목 · 주 ${r.slots.length}회를 불러왔어요. 수업 시간에는 공부를 놓지 않아요`;
+    });
+
+  const clearTimetable = () =>
+    run(async () => {
+      await api("/api/timetable", { method: "DELETE" });
+      setClasses([]);
+      setTimetable(null);
+      return "시간표 연결을 해제했어요";
     });
 
   const saveWeekAndNext = () =>
@@ -210,6 +248,9 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
       setSelected("");
       setResults({});
       setWeek(defaultWeek());
+      setClasses([]);
+      setTimetable(null);
+      setEtUrl("");
       setSchedule(null);
       setStep(1);
       refreshColors();
@@ -283,17 +324,30 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
               <h2 className="sub-title">한 주 시간표</h2>
               <span className="label num">월요일 0시 – 일요일 24시</span>
             </div>
-            <WeekGrid week={week} onChange={setWeek} />
+            <WeekGrid week={week} classes={classes} onChange={setWeek} />
             <div className="row spread" style={{ marginTop: 14 }}>
               <span className="label">칸을 누르거나 끌어서 칠하세요. 이 한 주가 시험일까지 반복돼요.</span>
-              <span className="legend-item"><i className="legend-bar" />공부</span>
+              <span className="row" style={{ gap: 18 }}>
+                <span className="legend-item"><i className="legend-bar" />공부</span>
+                <span className="legend-item"><i className="legend-class" />수업</span>
+              </span>
             </div>
+            <TimetableImport
+              url={etUrl}
+              onUrl={setEtUrl}
+              source={timetable}
+              classes={classes}
+              busy={busy}
+              onImport={importTimetable}
+              onClear={clearTimetable}
+            />
+            <CalendarPanel returnTo="/plan/new" />
             <div className="hair-line" />
             <div className="stats-row">
-              <div><span className="label">한 주</span><strong className="num">{formatMinutes(week.flat().filter(Boolean).length * SLOT_MIN)}</strong></div>
+              <div><span className="label">한 주</span><strong className="num">{formatMinutes(freeWeek.flat().filter(Boolean).length * SLOT_MIN)}</strong></div>
               <div>
                 <span className="label">{lastExam ? `${formatDayKey(lastExam)} 시험까지` : "앞으로 2주"}</span>
-                <strong className="num">{formatMinutes(windows.reduce((s, w) => s + minutesBetween(w.start, w.end), 0))}</strong>
+                <strong className="num">{formatMinutes(freeWindows.reduce((s, w) => s + minutesBetween(w.start, w.end), 0))}</strong>
               </div>
             </div>
             <div className="row" style={{ justifyContent: "flex-end", marginTop: 16 }}>
@@ -391,7 +445,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
 }
 
 /* 한 주 시간표 (시안 01): 열 = 요일, 세로 = 0~24시를 30분 칸으로. 칸을 누르거나 끌어서 칠함 */
-function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void }) {
+function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[]; onChange: (w: Week) => void }) {
   const [paint, setPaint] = useState<boolean | null>(null);
   useEffect(() => {
     const stop = () => setPaint(null);
@@ -399,11 +453,13 @@ function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void 
     return () => window.removeEventListener("pointerup", stop);
   }, []);
   const setCell = (d: number, h: number, v: boolean) => {
-    if (week[d]![h] === v) return;
+    // 수업 칸(#209)은 고정 일정이라 새로 칠하지 않음 (예전에 칠한 칸을 지우는 것은 됨)
+    if (week[d]![h] === v || (v && cellInClass(classes, d, h))) return;
     onChange(week.map((day, i) => (i === d ? day.map((x, j) => (j === h ? v : x)) : day)));
   };
   const down = (d: number, h: number) => (e: PointerEvent) => {
     e.preventDefault();
+    if (cellInClass(classes, d, h) && !week[d]![h]) return;
     (e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
     const v = !week[d]![h];
     setPaint(v);
@@ -422,12 +478,23 @@ function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void 
             {runsOf(week[d]!).map(([a, b]) => (
               <span key={a} className="week-run" style={{ top: `calc(${(a / SLOTS) * 100}% + 1px)`, height: `calc(${((b - a) / SLOTS) * 100}% - 2px)` }} />
             ))}
+            {classes.filter((c) => classCol(c.weekday) === d).map((c) => (
+              <span
+                key={c.slot_id}
+                className="week-class"
+                title={`${c.name}${c.place ? ` · ${c.place}` : ""} (수업)`}
+                style={{ top: `calc(${(c.start_minute / 1440) * 100}% + 1px)`, height: `calc(${((c.end_minute - c.start_minute) / 1440) * 100}% - 2px)` }}
+              >
+                {c.name}
+              </span>
+            ))}
             {week[d]!.map((_, h) => (
               <button
                 key={h}
                 className="week-cell"
-                aria-label={`${name}요일 ${slotTime(h)}`}
+                aria-label={`${name}요일 ${slotTime(h)}${cellInClass(classes, d, h) ? " (수업)" : ""}`}
                 aria-pressed={week[d]![h]}
+                disabled={cellInClass(classes, d, h) && !week[d]![h]}
                 onPointerDown={down(d, h)}
                 onPointerEnter={() => paint !== null && setCell(d, h, paint)}
               />
@@ -435,6 +502,57 @@ function WeekGrid({ week, onChange }: { week: Week; onChange: (w: Week) => void 
           </div>
         </div>
       ))}
+    </div>
+  );
+}
+
+/* 에브리타임 시간표 불러오기 (#209): 공개 시간표 URL → 매주 수업을 '수업' 칸으로 고정 */
+function TimetableImport({
+  url,
+  onUrl,
+  source,
+  classes,
+  busy,
+  onImport,
+  onClear,
+}: {
+  url: string;
+  onUrl: (v: string) => void;
+  source: TimetableSource | null;
+  classes: ClassSlot[];
+  busy: boolean;
+  onImport: () => void;
+  onClear: () => void;
+}) {
+  const names = [...new Set(classes.map((c) => c.name))];
+  return (
+    <div className="timetable">
+      <span className="label">에브리타임 시간표</span>
+      <form
+        className="ask"
+        onSubmit={(e) => {
+          e.preventDefault();
+          onImport();
+        }}
+      >
+        <input value={url} onChange={(e) => onUrl(e.target.value)} placeholder="https://everytime.kr/@…  (시간표 → 공유 → URL 복사)" aria-label="에브리타임 시간표 URL" />
+        <button type="submit" className="primary sm" disabled={busy || !url.trim()}>{source ? "다시 불러오기" : "불러오기"}</button>
+      </form>
+      {source ? (
+        <div className="timetable-meta">
+          <span className="label">
+            {source.label ?? "시간표"} · {names.length}과목 · 주 {classes.length}회 · {formatDayKey(kstDateKey(source.imported_at))} {formatTime(source.imported_at)} 불러옴
+          </span>
+          <button type="button" className="ghost small" disabled={busy} onClick={onClear}>연결 해제</button>
+        </div>
+      ) : (
+        <p className="label" style={{ marginTop: 8 }}>수업 시간은 고정 일정으로 표시되고, 그 시간에는 공부를 놓지 않아요.</p>
+      )}
+      {names.length > 0 && (
+        <div className="timetable-names">
+          {names.map((n) => <span key={n} className="unit"><i className="legend-class sm" />{n}</span>)}
+        </div>
+      )}
     </div>
   );
 }

@@ -18,7 +18,9 @@ import {
 import { z } from "zod";
 import { AgentRateLimitError } from "./agent-guard";
 import { UnauthenticatedError } from "./auth";
-import { CoreConflictStaleError, NotInConflictError } from "./planning";
+import { EverytimeError } from "./everytime";
+import { GoogleCalendarError } from "./google-calendar";
+import { BadFixedEventIdError, CoreConflictStaleError, NotInConflictError } from "./planning";
 
 export class BadRequestError extends Error {}
 
@@ -58,6 +60,7 @@ export function toErrorResponse(e: unknown): Response {
   // 핵심 충돌 선택(#101): 화면의 충돌이 지난 것(다시 조회) / 충돌한 두 과업이 아닌 과업을 고름
   if (e instanceof CoreConflictStaleError) return fail(409, e.code, e.message);
   if (e instanceof NotInConflictError) return fail(400, e.code, e.message);
+  if (e instanceof BadFixedEventIdError) return fail(400, e.code, e.message);
   if (e instanceof ConflictError) return fail(409, "CONFLICT", e.message);
   if (e instanceof InvalidTimerTransitionError) return fail(409, "INVALID_TIMER_TRANSITION", e.message);
   if (e instanceof PlanValidationError) return fail(422, "PLAN_VALIDATION", "계획 데이터 검증에 실패했습니다", e.issues);
@@ -67,6 +70,10 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof AgentTimeoutError) return fail(504, e.code, "AI 응답이 늦어 중단했습니다. 잠시 뒤 다시 시도하세요");
   // 사용자당 에이전트 호출 상한(#85) — Retry-After 뒤에 다시 시도
   if (e instanceof AgentRateLimitError) return fail(429, e.code, e.message, undefined, { "retry-after": String(e.retryAfterSeconds) });
+  // 에브리타임 시간표(#209): URL·공개 여부는 400(학생이 고침), 에브리타임 응답 문제는 502(잠시 뒤 다시)
+  if (e instanceof EverytimeError) return fail(e.status, `EVERYTIME_${e.code}`, e.message);
+  // Google 캘린더(#210): 설정·연결 없음 409, 권한 만료 401(다시 연결), Google 응답 문제 502
+  if (e instanceof GoogleCalendarError) return fail(e.status, `GOOGLE_${e.code}`, e.message);
   console.error("[api] 처리하지 못한 에러", e);
   return fail(500, "INTERNAL", "서버 오류가 발생했습니다");
 }
