@@ -123,7 +123,7 @@ describe("Gemini 클라이언트 (#164)", () => {
     const parsed = await syllabus.agent.parseSyllabus(ai, "SYLLABUS", "x", empty());
     expect(parsed.usage).toEqual(expected);
 
-    const read = agentWith(reply({ chapters_in_source: true, scope_source: "USER_INPUT", chapters: [{ name: "탐색", units: [{ name: "A", week_numbers: [1] }] }], warnings: [] }));
+    const read = agentWith(reply({ chapters_in_source: true, structure_source: "SCHEDULE", scope_source: "USER_INPUT", chapters: [{ name: "탐색", units: [{ name: "A", week_numbers: [1] }] }], warnings: [] }));
     expect((await read.agent.readSyllabus(ai, { files: [], text: "1주 탐색" }, empty())).usage).toEqual(expected);
 
     const ctx = { ...empty(), chapters: parsed.chapters, units: parsed.units };
@@ -256,7 +256,7 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
   const read = (scope_source: string, extra: { chapters?: ReadChapter[]; [k: string]: unknown } = {}) => {
     const chapters = extra.chapters ?? [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }];
     return {
-      warnings: [], scope_source, chapters_in_source: true, ...extra,
+      warnings: [], scope_source, chapters_in_source: true, structure_source: "SCHEDULE", ...extra,
       // 모델 응답에는 단원마다 week_numbers가 있다(없으면 빈 배열)
       chapters: chapters.map((c) => ({ ...c, units: c.units.map((u) => ({ week_numbers: [], ...u })) })),
     };
@@ -339,6 +339,61 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     const schema = JSON.stringify(JSON.parse(String(calls[0]!.init.body)).generationConfig.responseJsonSchema);
     expect(schema).toContain("week_numbers");
     expect(schema).not.toContain("minutes");
+  });
+
+  describe("주차별 진도표가 없는 계획서 (#221)", () => {
+    // 금융공학개론.pdf: 강의진도계획 = "See the syllabus.", 강의목표에만 번호 목록이 있다
+    const finance = (extra: Record<string, unknown> = {}) => read("WHOLE_COURSE", {
+      structure_source: "OUTLINE",
+      chapters: [
+        { name: "Interest rates and financial derivative pricing", units: [{ name: "Interest rates" }, { name: "Financial derivative pricing" }] },
+        { name: "Applications to real assets", units: [{ name: "Applications to real assets" }, { name: "Patent valuation", week_numbers: [3] }] },
+        { name: "Financial risk management", units: [{ name: "Financial risk management" }] },
+      ],
+      ...extra,
+    });
+
+    it("강의목표 목록 항목 = 대단원, 항목 안 주제 = 중단원으로 넣고, 진도표가 없었다고 알린다", async () => {
+      const r = await agentWith(finance()).agent.readSyllabus(ai, { files: [pdf("금융공학개론.pdf")] }, empty());
+      expect(r.chapters.map((c) => c.name)).toEqual(["Interest rates and financial derivative pricing", "Applications to real assets", "Financial risk management"]);
+      expect(r.units.map((u) => u.name)).toEqual(["Interest rates", "Financial derivative pricing", "Applications to real assets", "Patent valuation", "Financial risk management"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("주차별 진도표가 없어"));
+    });
+
+    it("모델이 '진도표가 없어' 안내를 직접 적어도 코드 안내 하나만 남긴다", async () => {
+      const r = await agentWith(finance({ warnings: ["강의계획서에 주차별 진도표가 없어 강의목표 항목으로 단원을 구성했습니다.", "다른 안내"] })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.warnings.filter((w) => w.includes("진도표가 없어"))).toHaveLength(1);
+      expect(r.warnings).toContain("다른 안내");
+    });
+
+    it("주차 근거가 없으므로 모델이 주차를 적어도 workloads를 붙이지 않는다", async () => {
+      const r = await agentWith(finance()).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.workloads).toBeUndefined();
+    });
+
+    it("chapters_in_source를 false로 내도 목록 항목 구분은 과목명 한 묶음으로 합치지 않는다", async () => {
+      const r = await agentWith(finance({ chapters_in_source: false })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.chapters).toHaveLength(3);
+      expect(r.warnings.some((w) => w.includes("대단원 구분이 없어"))).toBe(false);
+    });
+
+    it("지시에 진도표가 없을 때 강의목표·개요·목차에서 단원을 만드는 규칙과 출력 형식이 들어 있다", async () => {
+      const { agent, calls } = agentWith(finance());
+      await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      const body = JSON.parse(String(calls[0]!.init.body));
+      const system = body.systemInstruction.parts[0].text as string;
+      expect(system).toContain("주차별 진도표가 없을 때");
+      expect(system).toContain("강의목표");
+      expect(system).toContain("주차 번호 없는 진도계획 목록");
+      expect(system).toContain('"Patent valuation"');
+      expect(body.generationConfig.responseJsonSchema.properties).toHaveProperty("structure_source");
+    });
+
+    it("진도표가 있으면(SCHEDULE) 안내 없이 지금처럼 주 수를 붙인다", async () => {
+      const r = await agentWith(read("USER_INPUT", { chapters: [{ name: "1. 탐색", units: [{ name: "1.1", week_numbers: [1] }] }] })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.workloads).toHaveLength(1);
+      expect(r.warnings.some((w) => w.includes("진도표가 없어"))).toBe(false);
+    });
   });
 
   it("세 단원이 한 주를 나누면 소수 둘째 자리로 맞춘다", () => {

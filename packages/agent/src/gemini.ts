@@ -131,6 +131,11 @@ const SyllabusReadOutput = SyllabusOutput.extend({
   scope_source: z.enum(["USER_INPUT", "DOCUMENT", "WHOLE_COURSE"]),
   /** 원문에 대단원(장·Part 등 상위 구분)이 적혀 있었는지. false면 코드가 과목명 한 묶음으로 정한다 */
   chapters_in_source: z.boolean(),
+  /**
+   * #221: 단원을 무엇에서 뽑았는지. SCHEDULE = 주차별 진도표, OUTLINE = 진도표가 없어 강의목표·개요·목차의 주제 목록.
+   * OUTLINE이면 주차 근거가 없으므로 코드가 workloads를 붙이지 않고 사용자에게 알린다.
+   */
+  structure_source: z.enum(["SCHEDULE", "OUTLINE"]),
 });
 const ProblemListOutput = z.object({
   problem_sets: z.array(z.object({
@@ -162,9 +167,24 @@ const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기�
 - (나) 장·절 번호 없이 주차마다 학습 주제 이름만 있으면 그 주제가 중단원이다.
   - 대단원: 원문에 중단원보다 한 단계 위의 이름 있는 구분(예: Part·단원군)이 명시되어 있으면 그 구분과 이름을 원문 그대로 쓰고 chapters_in_source는 true. 없으면 대단원을 새로 만들거나 주제별로 묶지 말고, 모든 중단원을 대단원 하나에 순서대로 넣고 chapters_in_source는 false(그 대단원 이름은 코드가 정한다).
   - 주차 행 전체를 중단원 이름으로 쓰지 않는다.
+- (가)·(나)이면 structure_source는 SCHEDULE.
+- (다) 주차별 진도표가 없을 때: 진도계획이 주차 번호 없이 글머리표·번호 목록으로만 적혀 있거나, 진도계획 칸이 비어 있으면(예: "See the syllabus."·"추후 공지"만 있음) 단원을 비워 두지 말고 같은 자료에서 학습 내용을 나열한 부분으로 대단원>중단원을 만든다. structure_source는 OUTLINE, chapters_in_source는 true.
+  - 찾을 곳(앞의 것 우선): 주차 번호 없는 진도계획 목록 → 교재 목차·장 목록 → 강의 개요·주요 내용·다루는 주제 → 강의목표·학습목표의 주제 목록(예: "For this, we explore: 1. … 2. …").
+  - 목록의 각 항목(번호·글머리표 한 줄)이 대단원이다. 항목 순서를 지킨다.
+  - 그 항목 안에 학습 주제가 둘 이상 나열되어 있으면(and·쉼표·"및"·괄호 속 e.g. 예시로 이어진 명사구) 각각이 중단원이다. 하나뿐이면 대단원과 같은 이름의 중단원 하나를 넣는다.
+    예: "1. the basic theory of interest rates and financial derivative pricing," → 대단원 "Interest rates and financial derivative pricing", 중단원 "Interest rates", "Financial derivative pricing".
+    예: "2. its applications to real assets (e.g., patent valuation)," → 대단원 "Applications to real assets", 중단원 "Applications to real assets", "Patent valuation".
+    예: "- 공차설계, 품질손실 및 공정능력 (Tolerancing, Quality Loss, and Process Capability)" → 대단원 "공차설계, 품질손실 및 공정능력", 중단원 "공차설계", "품질손실", "공정능력".
+  - 같은 제목을 다른 언어로 함께 적은 괄호(번역 병기)는 빼고 앞의 표기만 쓴다.
+  - 이름은 항목 문장에서 학습 대상인 명사구만 원문 단어 그대로 뽑는다. "the basic theory of"·"introduction to"·"기초 이론"·"이해" 같은 앞뒤 꾸밈말, "its"·관사, 끝의 쉼표·마침표·"and"는 뺀다. 영어는 첫 글자만 대문자로 바꿔도 된다.
+  - 문서에 적히지 않은 하위 주제를 그 과목의 일반 지식으로 만들지 않는다. 목표 문장 하나만 있고 목록이 없으면 그 문장의 명사구로 같은 규칙을 적용한다.
+  - 학습 내용과 무관한 항목(강의 소개·선수과목·성적평가·과제·텀프로젝트·에이전트 구현 같은 실습 활동·장애학생 지원 등)은 넣지 않는다. 한 줄에 학습 주제와 함께 있으면 학습 주제만 남긴다.
+  - 진도계획 칸에 목록이 있어도 주차 번호가 없으면 (다)이고 structure_source는 OUTLINE이다.
+  - week_numbers는 모두 빈 배열이다.
+  - "진도표가 없어 목록·강의목표로 만들었다"는 안내는 코드가 붙이므로 warnings에 다시 쓰지 않는다.
 - 학습 단원에 넣지 않는 것: 강의 소개·오리엔테이션, 행정 안내, 출석·평가 방법, 휴강, 시험 주차 자체, 과제 공지.
 - 자료에 없는 내용을 그 과목의 일반 지식으로 보충하지 않는다. 읽을 수 없거나 서로 맞지 않는 부분은 warnings에 적는다.
-- 단원 이름의 제목 부분은 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자를 고치지 않는다. (가)의 장 제목을 감싼 괄호만 벗겨 번호 옆에 붙인다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색"). (나)에서는 교재 장 번호도 뺀다.
+- 단원 이름의 제목 부분은 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자를 고치지 않는다. (가)의 장 제목을 감싼 괄호만 벗겨 번호 옆에 붙인다. (다)는 그 항목의 이름 규칙을 따른다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색"). (나)에서는 교재 장 번호도 뺀다.
 - 시험범위 결정:
   1. 사용자가 적은 "시험범위"가 있으면 그 범위 안의 단원만 넣고 scope_source는 USER_INPUT. "기말고사"처럼 시험 이름만 적었으면 계획서에 적힌 그 시험의 범위를 쓴다.
   2. 사용자가 적지 않았고 계획서에 시험이 하나뿐이면 그 범위를 따르고 DOCUMENT.
@@ -260,15 +280,21 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
       const { value: out, usage } = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
       // 원문에 대단원이 없으면 모델이 묶은 방식·이름을 쓰지 않고, 과목명 한 묶음으로 정한다.
       // 같은 파일을 여러 번 넣어도 대단원이 매번 달라지던 문제(#166) 때문. 중단원 순서는 그대로 둔다.
-      const grouped = out.chapters_in_source ? out : {
+      // #221: 진도표 없이 주제 목록(OUTLINE)으로 만들었으면 목록 항목이 원문의 구분이므로 그대로 둔다
+      const outline = out.structure_source === "OUTLINE";
+      const grouped = out.chapters_in_source || outline ? out : {
         ...out,
         chapters: [{ name: course.name, units: out.chapters.flatMap((c) => c.units) }],
       };
-      const { chapters, units, warnings } = toSyllabus(course, ctx, grouped);
+      // 모델이 "진도표가 없어…" 안내를 직접 적어도 코드 안내 하나만 남긴다
+      const deduped = outline ? { ...grouped, warnings: grouped.warnings.filter((w) => !w.includes("진도표가 없어")) } : grouped;
+      const { chapters, units, warnings } = toSyllabus(course, ctx, deduped);
       // toSyllabus는 중단원이 없는 대단원을 건너뛰므로, 같은 순서로 펼쳐 단원 ID와 주차 번호를 짝짓는다
       const sourceUnits = grouped.chapters.filter((c) => c.units.length).flatMap((c) => c.units);
-      const workloads = workloadsFromWeekNumbers(units, sourceUnits.map((u) => u.week_numbers));
-      if (!out.chapters_in_source && units.length) warnings.push(`강의계획서에 대단원 구분이 없어 중단원을 '${course.name}' 한 묶음으로 넣었습니다`);
+      // 구현 가정: OUTLINE에는 주차 근거가 없으므로 모델이 주차를 적었더라도 주 수를 붙이지 않는다(분량 기본값은 기존 규칙)
+      const workloads = outline ? [] : workloadsFromWeekNumbers(units, sourceUnits.map((u) => u.week_numbers));
+      if (outline && units.length) warnings.push("강의계획서에 주차별 진도표가 없어 진도계획 목록·강의목표에 적힌 주제로 대단원과 중단원을 만들었습니다. 실제 진도와 다를 수 있으니 확인하세요");
+      if (!out.chapters_in_source && !outline && units.length) warnings.push(`강의계획서에 대단원 구분이 없어 중단원을 '${course.name}' 한 묶음으로 넣었습니다`);
       if (out.scope_source === "WHOLE_COURSE") {
         warnings.push("시험범위를 정하지 못해 강의계획서의 학습 단원을 모두 넣었습니다. 시험범위 칸에 '기말고사'·'3~7주차'처럼 적으면 그 범위만 넣습니다");
       } else if (out.scope_source === "DOCUMENT" && !scope) {
