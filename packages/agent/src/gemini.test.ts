@@ -420,7 +420,7 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
   });
 
   describe("주차별 진도표가 없는 계획서 (#221)", () => {
-    // 금융공학개론.pdf: 강의진도계획 = "See the syllabus.", 강의목표에만 번호 목록이 있다
+    // 진도계획 칸이 비어 있고("See the syllabus.") 강의목표에만 번호 목록이 있는 계획서 (방어 처리)
     const finance = (extra: Record<string, unknown> = {}) => read("WHOLE_COURSE", {
       structure_source: "OUTLINE",
       chapters: [
@@ -432,7 +432,7 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     });
 
     it("강의목표 목록 항목 = 대단원, 항목 안 주제 = 중단원으로 넣고, 진도표가 없었다고 알린다", async () => {
-      const r = await agentWith(finance()).agent.readSyllabus(ai, { files: [pdf("금융공학개론.pdf")] }, empty());
+      const r = await agentWith(finance()).agent.readSyllabus(ai, { files: [pdf()] }, empty());
       expect(r.chapters.map((c) => c.name)).toEqual(["Interest rates and financial derivative pricing", "Applications to real assets", "Financial risk management"]);
       expect(r.units.map((u) => u.name)).toEqual(["Interest rates", "Financial derivative pricing", "Applications to real assets", "Patent valuation", "Financial risk management"]);
       expect(r.warnings).toContainEqual(expect.stringContaining("주차별 진도표가 없어"));
