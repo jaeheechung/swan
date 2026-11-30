@@ -8,11 +8,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
 import { formatDayKey, formatMinutes, formatTime, formatWeekday, minutesBetween } from "@/lib/client/format";
 import { addDays } from "@/lib/shared/class-schedule";
-import { type FixedEvent, weekDays } from "@/lib/shared/fixed-schedule";
+import { type FixedEvent, studyDayRange, weekDays } from "@/lib/shared/fixed-schedule";
 import type { ScheduleView } from "@/lib/server/views";
 import { useCourseColors } from "../../course-colors";
 import WeekTimeline, { WeekLegend } from "../week-timeline";
-import ReplanButton, { replanSummary } from "../../replan-button";
+import ReplanButton from "../../replan-button";
 
 export default function WeekDetail({ monday }: { monday: string }) {
   const { courses } = useCourseColors();
@@ -26,30 +26,41 @@ export default function WeekDetail({ monday }: { monday: string }) {
   const [message, setMessage] = useState<{ type: "ok" | "error"; text: string } | null>(null);
   // 고정 일정을 지운 뒤 아직 리플래닝하지 않음 → 알림에 '지금 리플래닝' 버튼
   const [removedPending, setRemovedPending] = useState(false);
+  // 머리줄·알림의 리플래닝 버튼이 함께 쓰는 잠금
+  const [replanning, setReplanning] = useState(false);
+  /** 리플래닝 결과 반영: 지운 시간도 이미 반영됐으므로 '지금 리플래닝' 알림을 거둠 */
+  const afterReplan = (v: ScheduleView, summary: string, fromNotice: boolean) => {
+    setView(v);
+    setRemovedPending(false);
+    setMessage(fromNotice ? { type: "ok", text: `지운 시간을 반영해 ${summary}` } : null);
+  };
 
+  // 서버가 월~일 학습일(월 06:00 ~ 다음 월 06:00)과 겹치는 고정 일정만 돌려줌
   const loadFixed = useCallback(
-    // 일요일 학습일은 월요일 오전 6시까지 — 그 새벽 일정도 받아 오도록 하루 더 (학습일로 다시 거름)
-    () => api<{ items: FixedEvent[] }>(`/api/fixed-schedule?from=${monday}&to=${addDays(sunday, 1)}`).then((r) => setFixed(r.items)),
+    () => api<{ items: FixedEvent[] }>(`/api/fixed-schedule?from=${monday}&to=${sunday}`).then((r) => setFixed(r.items)),
     [monday, sunday],
   );
 
   useEffect(() => {
     setEditing(false);
     setSelected(new Map());
-    Promise.all([api<{ schedule: ScheduleView }>("/api/schedule"), loadFixed()])
-      .then(([s]) => setView(s.schedule))
+    // 고정 일정을 못 받아도 과업은 보여 줌
+    api<{ schedule: ScheduleView }>("/api/schedule")
+      .then((s) => setView(s.schedule))
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
+    loadFixed().catch((e) => setMessage({ type: "error", text: `고정 일정(수업·캘린더)을 불러오지 못했어요: ${errorText(e)}` }));
   }, [loadFixed]);
 
-  const inWeek = (iso: string) => {
-    const d = studyDayKey(iso);
-    return d >= monday && d <= sunday;
-  };
-  const blocks = useMemo(() => (view?.blocks ?? []).filter((b) => inWeek(b.start)), [view]); // eslint-disable-line react-hooks/exhaustive-deps
-  const weekFixed = useMemo(() => fixed.filter((f) => inWeek(f.start)), [fixed]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [weekStart, weekEnd] = studyDayRange(monday, sunday);
+  const blocks = useMemo(
+    () => (view?.blocks ?? []).filter((b) => Date.parse(b.start) < weekEnd && Date.parse(b.end) > weekStart),
+    [view, weekStart, weekEnd],
+  );
+  const weekFixed = fixed;
   const todayKey = view ? studyDayKey(view.now) : "";
   const minutes = blocks.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
-  const fixedMinutes = weekFixed.reduce((s, f) => s + minutesBetween(f.start, f.end), 0);
+  // 주 경계에 걸친 일정은 이번 주 안의 시간만 셈
+  const fixedMinutes = weekFixed.reduce((s, f) => s + Math.max(0, (Math.min(Date.parse(f.end), weekEnd) - Math.max(Date.parse(f.start), weekStart)) / 60_000), 0);
 
   const toggle = (f: FixedEvent) =>
     setSelected((m) => {
@@ -94,7 +105,7 @@ export default function WeekDetail({ monday }: { monday: string }) {
         <Link href="/weeks" className="tab" style={{ textDecoration: "none" }}>← 전체 일정</Link>
         <span className="tab on">주차 상세</span>
         <span className="tabs-gap" />
-        {view && <ReplanButton view={view} onDone={setView} />}
+        {view && <ReplanButton view={view} disabled={replanning} onBusyChange={setReplanning} onDone={(v, sum) => afterReplan(v, sum, false)} />}
         <Link href={`/weeks/${addDays(monday, -7)}`} className="btn small ghost-link">‹ 지난 주</Link>
         <Link href={`/weeks/${addDays(monday, 7)}`} className="btn small ghost-link">다음 주 ›</Link>
       </div>
@@ -146,25 +157,15 @@ export default function WeekDetail({ monday }: { monday: string }) {
         <div className={`notice ${message.type} row spread`}>
           <span>{message.text}</span>
           {removedPending && view && (
-            <button
+            <ReplanButton
+              view={view}
               className="primary sm"
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  const r = await api<{ schedule: ScheduleView }>("/api/replan", { method: "POST" });
-                  setMessage({ type: "ok", text: `지운 시간을 반영해 ${replanSummary(view, r.schedule)}` });
-                  setView(r.schedule);
-                  setRemovedPending(false);
-                } catch (e) {
-                  setMessage({ type: "error", text: errorText(e) });
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              지금 리플래닝
-            </button>
+              label="지금 리플래닝"
+              showMessage={false}
+              disabled={busy || replanning}
+              onBusyChange={setReplanning}
+              onDone={(v, sum) => afterReplan(v, sum, true)}
+            />
           )}
         </div>
       )}

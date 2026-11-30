@@ -14,35 +14,46 @@ export default function ReplanButton({
   onDone,
   className = "small",
   showMessage = true,
+  label = "리플래닝",
+  disabled = false,
+  onBusyChange,
 }: {
   /** 지금 화면의 일정 (결과 비교용, 없으면 개수만 알림) */
   view?: ScheduleView | null;
-  onDone: (v: ScheduleView) => void;
+  /** 새 일정과 결과 요약 문구 */
+  onDone: (v: ScheduleView, summary: string) => void;
   className?: string;
   showMessage?: boolean;
+  label?: string;
+  /** 같은 화면의 다른 리플래닝이 도는 중이면 잠금 (연달아 눌러 결과 비교가 옛 일정 기준이 되지 않게) */
+  disabled?: boolean;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ type: "ok" | "error"; text: string } | null>(null);
 
   const run = async () => {
     setBusy(true);
+    onBusyChange?.(true);
     setMessage(null);
     try {
       const r = await api<{ schedule: ScheduleView }>("/api/replan", { method: "POST" });
-      onDone(r.schedule);
-      setMessage({ type: "ok", text: replanSummary(view ?? null, r.schedule) });
+      const summary = replanSummary(view ?? null, r.schedule);
+      onDone(r.schedule, summary);
+      setMessage({ type: "ok", text: summary });
     } catch (e) {
       setMessage({ type: "error", text: errorText(e) });
     } finally {
       setBusy(false);
+      onBusyChange?.(false);
     }
   };
 
   return (
     <span className="replan">
-      <button className={className} disabled={busy} onClick={run} title="지금 상태로 남은 계획을 다시 놓아요 (스케줄러, AI 없음)">
+      <button className={className} disabled={busy || disabled} onClick={run} title="지금 상태로 남은 계획을 다시 놓아요 (스케줄러, AI 없음)">
         <ReplanIcon spinning={busy} />
-        {busy ? "리플래닝 중…" : "리플래닝"}
+        {busy ? "리플래닝 중…" : label}
       </button>
       {showMessage && message && <span className={`replan-msg ${message.type}`} role="status">{message.text}</span>}
     </span>

@@ -319,7 +319,7 @@ function PeriodView({ view, courses }: { view: ScheduleView; courses: Course[] }
           {!sel && <li className="muted small">이날은 놓인 돌이 없어요</li>}
         </ul>
         <div className="hair-line" />
-        <p className="label">새 과업 추가 요청은 없어졌어요(#172). 일정이 바뀌면 위의 리플래닝으로 남은 계획을 다시 놓아요.</p>
+        <p className="label">새 과업 추가 요청은 없어졌어요. 일정이 바뀌면 위의 리플래닝으로 남은 계획을 다시 놓아요.</p>
       </aside>
     </section>
   );

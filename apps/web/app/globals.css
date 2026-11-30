@@ -501,7 +501,7 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .wk-col.is-past .wk-track { opacity: 0.6; }
 .wk-exam { display: inline-flex; align-items: center; gap: 4px; font-size: 0.7rem; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wk-exam .dot { width: 8px; height: 8px; }
-.wk-track { position: relative; border-radius: 12px; }
+.wk-track { position: relative; border-radius: 12px; overflow: hidden; } /* 축 밖으로 넘친 막대가 다음 주 줄 위에 그려지지 않게 */
 .wk-col.is-today .wk-track { background: rgba(235, 229, 215, 0.45); }
 .wk-track::before { content: ""; position: absolute; left: 14px; top: 0; bottom: 0; border-left: 1.6px dashed var(--faint); }
 .wk-guide { position: absolute; left: 0; right: 0; border-top: 1px dotted rgba(74, 64, 56, 0.14); }

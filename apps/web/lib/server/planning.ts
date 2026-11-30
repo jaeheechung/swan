@@ -65,8 +65,10 @@ import {
   googleConfig,
   listPrimaryEvents,
   refreshAccessToken,
+  revokeToken,
   requireConfig,
 } from "./google-calendar";
+import { decryptToken, encryptToken } from "./token-crypto";
 import {
   buildOverview,
   buildScheduleView,
@@ -726,7 +728,7 @@ export async function saveCalendarBusyAndReplan(
   now: Date = new Date(),
 ): Promise<{ busy: CalendarBusyInterval[]; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
-    const busy = await r.replaceCalendarBusy(ownerId, intervals);
+    const busy = await r.replaceCalendarBusy(ownerId, intervals, { now: now.toISOString() });
     return { busy, schedule: await replanLocked(r, ownerId, now) };
   });
 }
@@ -826,11 +828,19 @@ export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: str
   const conn = await repo.getGoogleCalendarConnection(ownerId);
   if (!conn) throw new GoogleCalendarError("NOT_CONNECTED", "Google 캘린더가 연결되어 있지 않아요. 먼저 연결해 주세요");
 
-  let accessToken = conn.access_token;
+  // 토큰은 암호화해 저장(token-crypto.ts). 풀 수 없으면(키가 바뀜) 다시 연결하도록 안내
+  const refreshToken = decryptToken(conn.refresh_token, config.tokenKey);
+  if (!refreshToken) throw new GoogleCalendarError("AUTH_FAILED", "저장된 Google 연결 정보를 읽지 못했어요. 다시 연결해 주세요");
+  let accessToken = conn.access_token ? decryptToken(conn.access_token, config.tokenKey) : null;
   if (!accessToken || !conn.access_expires_at || Date.parse(conn.access_expires_at) <= now.getTime()) {
-    const t = await refreshAccessToken(config, conn.refresh_token, now, fetchImpl);
+    const t = await refreshAccessToken(config, refreshToken, now, fetchImpl);
     accessToken = t.access_token;
-    await repo.updateGoogleCalendarConnection(ownerId, { access_token: t.access_token, access_expires_at: t.access_expires_at });
+    await repo.updateGoogleCalendarConnection(ownerId, {
+      access_token: encryptToken(t.access_token, config.tokenKey),
+      access_expires_at: t.access_expires_at,
+      // Google이 새 refresh_token을 주면(rotation) 바꿔 저장
+      ...(t.refresh_token ? { refresh_token: encryptToken(t.refresh_token, config.tokenKey) } : {}),
+    });
   }
   const courses = (await repo.loadPlanData(ownerId)).courses;
   const { timeMin, timeMax } = calendarSyncRange(courses.map((c) => c.exam_date), now);
@@ -841,14 +851,21 @@ export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: str
     // 키는 이벤트 키 + 시작 시각 — Google에서 시간을 옮긴 일정은 새 일정으로 보고 다시 막음
     const dismissed = new Set((await r.listFixedExclusions(ownerId)).filter((x) => x.kind === "CALENDAR").map((x) => x.ref_key));
     const intervals = events.filter((b) => !b.event_key || !dismissed.has(calendarExclusionKey(b.event_key, b.start)));
-    const busy = await r.replaceCalendarBusy(ownerId, intervals);
+    const busy = await r.replaceCalendarBusy(ownerId, intervals, { now: now.toISOString() });
     await r.updateGoogleCalendarConnection(ownerId, { last_synced_at: now.toISOString() });
     const schedule = await replanLocked(r, ownerId, now);
     return { status: await getGoogleCalendarStatus(r, ownerId, { config }), busy, schedule };
   });
 }
 
-/** OAuth 콜백: code → 토큰 저장 → 바로 동기화·재계획 */
+/** 연결 결과: 연결(토큰 저장)은 됐는데 첫 동기화만 실패할 수 있음 — 그때 synced=false와 오류 코드 */
+export type GoogleConnectResult = (CalendarSyncResult & { synced: true }) | { synced: false; syncError: GoogleCalendarError; status: GoogleCalendarStatus };
+
+/**
+ * OAuth 콜백: code → 토큰 저장(암호화) → 바로 동기화·재계획.
+ * 토큰 교환이 실패하면 던짐(연결 안 됨). 저장 뒤 첫 동기화가 실패하면 연결은 남기고 synced=false로 알림
+ * (콜백이 "연결하지 못했어요" 대신 "연결됐지만 일정을 못 읽었어요"로 안내 — 다시 동기화로 회복).
+ */
 export async function connectGoogleCalendar(
   repo: Repository,
   ownerId: string,
@@ -856,19 +873,37 @@ export async function connectGoogleCalendar(
   redirectUri: string,
   now: Date = new Date(),
   deps: GoogleDeps = {},
-): Promise<CalendarSyncResult> {
+): Promise<GoogleConnectResult> {
   const config = deps.config ?? requireConfig();
   const t = await exchangeCode(config, code, redirectUri, now, deps.fetchImpl ?? fetch);
-  await repo.saveGoogleCalendarConnection(ownerId, { ...t, connected_at: now.toISOString() });
-  return syncGoogleCalendarAndReplan(repo, ownerId, now, { ...deps, config });
+  await repo.saveGoogleCalendarConnection(ownerId, {
+    email: t.email,
+    access_token: encryptToken(t.access_token, config.tokenKey),
+    access_expires_at: t.access_expires_at,
+    refresh_token: t.refresh_token ? encryptToken(t.refresh_token, config.tokenKey) : null,
+    connected_at: now.toISOString(),
+  });
+  try {
+    return { ...(await syncGoogleCalendarAndReplan(repo, ownerId, now, { ...deps, config })), synced: true };
+  } catch (e) {
+    if (!(e instanceof GoogleCalendarError)) throw e;
+    return { synced: false, syncError: e, status: await getGoogleCalendarStatus(repo, ownerId, { config }) };
+  }
 }
 
-/** 연결 해제: 연결과 Google에서 읽은 일정을 지우고 재계획 (직접 넘긴 바쁜 시간도 함께 비움 — 캘린더 출처는 하나) */
-export async function disconnectGoogleCalendarAndReplan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<{ schedule: ScheduleView }> {
+/**
+ * 연결 해제: 연결과 Google에서 읽은 일정을 지우고 재계획 (직접 넘긴 바쁜 시간도 함께 비움 — 캘린더 출처는 하나).
+ * Google 쪽 권한도 취소(revoke)함 — 잠금 밖, 실패해도 해제는 계속
+ */
+export async function disconnectGoogleCalendarAndReplan(repo: Repository, ownerId: string, now: Date = new Date(), deps: GoogleDeps = {}): Promise<{ schedule: ScheduleView; revoked: boolean }> {
+  const config = deps.config === undefined ? googleConfig() : deps.config;
+  const conn = await repo.getGoogleCalendarConnection(ownerId);
+  const token = conn && config ? decryptToken(conn.refresh_token, config.tokenKey) : null;
+  const revoked = token ? await revokeToken(token, deps.fetchImpl ?? fetch) : false;
   return repo.runExclusive(ownerId, async (r) => {
     await r.deleteGoogleCalendarConnection(ownerId);
     await r.replaceCalendarBusy(ownerId, []);
-    return { schedule: await replanLocked(r, ownerId, now) };
+    return { schedule: await replanLocked(r, ownerId, now), revoked };
   });
 }
 
@@ -879,7 +914,7 @@ export async function disconnectGoogleCalendarAndReplan(repo: Repository, ownerI
  * ids는 GET /api/fixed-schedule의 FixedEvent.id (class:<slot_id>:<날짜> · cal:<busy_id>). 형식이 틀리면 400, 없는 일정은 404.
  * 지운 구간은 다음 재계획에서 빈 시간(가용시간)이 됨 — 재계획은 학생이 '리플래닝' 버튼으로 실행(#213), 여기서는 저장만.
  */
-export async function removeFixedEvents(repo: Repository, ownerId: string, ids: string[]): Promise<{ removed: number }> {
+export async function removeFixedEvents(repo: Repository, ownerId: string, ids: string[], now: Date = new Date()): Promise<{ removed: number }> {
   const classes: { slot_id: string; date: string; start: string; end: string }[] = [];
   const calendarKeys: string[] = [];
   const slots = new Map((await repo.listClassSlots(ownerId)).map((s) => [s.slot_id, s]));
@@ -896,7 +931,7 @@ export async function removeFixedEvents(repo: Repository, ownerId: string, ids: 
     if (!occ) throw new NotFoundError(`${p.date}에는 ${slot.name} 수업이 없습니다`);
     classes.push({ slot_id: slot.slot_id, date: p.date, start: occ.start, end: occ.end });
   }
-  return repo.removeFixedEvents(ownerId, { classes, calendarKeys });
+  return repo.removeFixedEvents(ownerId, { classes, calendarKeys }, { now: now.toISOString() });
 }
 
 /** 고정 일정 키 형식이 틀림 → 400 */

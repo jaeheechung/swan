@@ -95,3 +95,25 @@ describe("fetchEverytimeTimetable", () => {
     await expect(fetchEverytimeTimetable("abcDEF123456", err as unknown as typeof fetch)).rejects.toMatchObject({ code: "UPSTREAM" });
   });
 });
+
+describe("fetchEverytimeTimetable 본문 읽기 (#215 리뷰)", () => {
+  const ok = (body: BodyInit) => vi.fn(async () => new Response(body, { status: 200 })) as unknown as typeof fetch;
+
+  it("헤더 뒤 본문을 읽다가 끊기면 500이 아니라 502 UPSTREAM", async () => {
+    const broken = new ReadableStream({ start(c) { c.error(new Error("socket hang up")); } });
+    await expect(fetchEverytimeTimetable("abcDEF123456", ok(broken))).rejects.toMatchObject({ code: "UPSTREAM", status: 502 });
+  });
+
+  it("1MB를 넘는 응답은 시간표가 아닌 것으로 보고 502", async () => {
+    await expect(fetchEverytimeTimetable("abcDEF123456", ok("x".repeat(1_000_001)))).rejects.toMatchObject({ code: "UPSTREAM" });
+  });
+
+  it("200자를 넘는 과목명·강의실은 잘라 저장 한도에 맞춘다 (학생 입력 오류 400처럼 보이지 않게)", () => {
+    const long = "가".repeat(250);
+    const xml = `<response><table year="2026" semester="2"><subject><name value="${long}"/><professor value="교수"/><time><data day="0" starttime="132" endtime="147" place="${long}"/></time></subject></table></response>`;
+    const [slot] = parseEverytimeXml(xml).slots;
+    expect(slot!.name).toHaveLength(200);
+    expect(slot!.name.endsWith("…")).toBe(true);
+    expect(slot!.place).toHaveLength(200);
+  });
+});

@@ -2,7 +2,7 @@
  * 고정 일정 (#211·#212): SWAN이 배정하지 않는 시간 — 에브리타임 수업(매주 반복, #209) + Google 캘린더 일정(#210).
  * 전체 일정·주차 상세 화면이 SWAN 과업과 같은 축에 그리는 한 가지 형식으로 모읍니다. 순수 계산 (DB·LLM 없음)
  *
- * 구현 가정: 주는 월요일에 시작 (한국 날짜). 학습일 경계(오전 6시, #179)는 화면이 돌을 놓을 때 씀.
+ * 구현 가정: 주는 월요일에 시작 (한국 날짜). 조회 범위와 화면 배치 모두 학습일 경계(오전 6시, #179)를 씀.
  */
 import { addDays, type ClassOccurrence, expandClasses, isDateKey, kstDate, type WeeklyClass } from "./class-schedule";
 
@@ -16,7 +16,7 @@ export interface FixedEvent {
   place: string | null;
   start: string;
   end: string;
-  /** 시작 시각의 한국 날짜 */
+  /** 시작 시각의 한국 달력 날짜 (수업 지우기 키에 씀). 화면 배치는 학습일 겹침으로 정하므로 범위 시작보다 앞설 수 있음 */
   date: string;
   /** 수업 slot_id / 캘린더 busy_id */
   ref: string;
@@ -55,8 +55,14 @@ const fromClass = (o: ClassOccurrence): FixedEvent => ({
   ref: o.slot_id,
 });
 
+/** 학습일 범위 [from 06:00, to 다음 날 06:00) (한국 시간, #179) — 화면이 학습일로 나누는 기준과 같게 */
+export function studyDayRange(from: string, to: string): [number, number] {
+  return [Date.parse(`${from}T06:00:00+09:00`), Date.parse(`${addDays(to, 1)}T06:00:00+09:00`)];
+}
+
 /**
- * [from, to] 한국 날짜(둘 다 포함)의 고정 일정을 시각 순으로. 캘린더 일정은 그 기간과 겹치는 것만.
+ * [from, to] 학습일(둘 다 포함, 오전 6시 경계)과 겹치는 고정 일정을 시각 순으로.
+ * 여러 학습일에 걸친 일정은 그대로 한 번만 넣고, 화면이 날마다 잘라 그림.
  * excludedClasses: 날짜별로 지운 수업 키(slot_id|날짜, #212)
  */
 export function buildFixedEvents(input: {
@@ -66,10 +72,10 @@ export function buildFixedEvents(input: {
   to: string;
   excludedClasses?: ReadonlySet<string>;
 }): FixedEvent[] {
-  const rangeStart = Date.parse(`${input.from}T00:00:00+09:00`);
-  const rangeEnd = Date.parse(`${addDays(input.to, 1)}T00:00:00+09:00`);
+  const [rangeStart, rangeEnd] = studyDayRange(input.from, input.to);
+  const overlaps = (start: string, end: string) => Date.parse(start) < rangeEnd && Date.parse(end) > rangeStart;
   const cal = input.calendar
-    .filter((b) => Date.parse(b.start) < rangeEnd && Date.parse(b.end) > rangeStart)
+    .filter((b) => overlaps(b.start, b.end))
     .map<FixedEvent>((b) => ({
       id: calendarEventId(b.event_key ?? b.busy_id),
       kind: "CALENDAR",
@@ -80,8 +86,26 @@ export function buildFixedEvents(input: {
       date: kstDate(b.start),
       ref: b.busy_id,
     }));
-  const classes = expandClasses(input.classes, input.from, input.to, input.excludedClasses).map(fromClass);
+  // 수업은 달력 날짜로 펼치므로 마지막 학습일의 새벽(다음 날 0~6시)까지 하루 더 펼친 뒤 범위로 거름
+  const classes = expandClasses(input.classes, input.from, addDays(input.to, 1), input.excludedClasses)
+    .filter((o) => overlaps(o.start, o.end))
+    .map(fromClass);
   return [...classes, ...cal].sort((a, b) => a.start.localeCompare(b.start) || a.id.localeCompare(b.id));
+}
+
+/** 학습일 창: 그날 06:00 ~ 다음 날 06:00 (#179), 그날 0시(한국)부터 분 */
+const DAY_START = 6 * 60;
+const DAY_END = 30 * 60;
+
+/**
+ * 일정이 그 학습일 창과 겹치는 부분을 그날 0시(한국)부터 분으로. 겹치지 않으면 null.
+ * 여러 학습일에 걸친 일정(예: 금 18:00~토 12:00)은 화면이 겹치는 날마다 잘라서 그림 — 축·다음 주 줄 밖으로 넘치지 않게.
+ */
+export function segmentOn(start: string, end: string, day: string): [number, number] | null {
+  const base = Date.parse(`${day}T00:00:00+09:00`);
+  const a = Math.max(DAY_START, (Date.parse(start) - base) / 60_000);
+  const b = Math.min(DAY_END, (Date.parse(end) - base) / 60_000);
+  return b > a ? [a, b] : null;
 }
 
 // ───────────────────────── 주 단위 ─────────────────────────

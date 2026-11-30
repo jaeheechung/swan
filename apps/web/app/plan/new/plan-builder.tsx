@@ -183,6 +183,9 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
 
   const lastExam = courses.length ? courses.map((c) => c.exam_date).sort().at(-1)! : null;
   const windows = useMemo(() => windowsFromWeek(week, lastExam), [week, lastExam]);
+  // 합계는 '한 주'·'시험까지' 모두 수업 칸을 뺀 기준 (저장하는 공부 가능 시간은 그대로 — 수업은 계획 때 바쁜 시간으로 빠짐)
+  const freeWeek = useMemo(() => week.map((day, d) => day.map((on, h) => on && !cellInClass(classes, d, h))), [week, classes]);
+  const freeWindows = useMemo(() => windowsFromWeek(freeWeek, lastExam), [freeWeek, lastExam]);
 
   const addCourse = () =>
     run(async () => {
@@ -341,10 +344,10 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
             <CalendarPanel returnTo="/plan/new" />
             <div className="hair-line" />
             <div className="stats-row">
-              <div><span className="label">한 주</span><strong className="num">{formatMinutes(week.flatMap((day, d) => day.filter((on, h) => on && !cellInClass(classes, d, h))).length * SLOT_MIN)}</strong></div>
+              <div><span className="label">한 주</span><strong className="num">{formatMinutes(freeWeek.flat().filter(Boolean).length * SLOT_MIN)}</strong></div>
               <div>
                 <span className="label">{lastExam ? `${formatDayKey(lastExam)} 시험까지` : "앞으로 2주"}</span>
-                <strong className="num">{formatMinutes(windows.reduce((s, w) => s + minutesBetween(w.start, w.end), 0))}</strong>
+                <strong className="num">{formatMinutes(freeWindows.reduce((s, w) => s + minutesBetween(w.start, w.end), 0))}</strong>
               </div>
             </div>
             <div className="row" style={{ justifyContent: "flex-end", marginTop: 16 }}>

@@ -19,7 +19,7 @@ export interface GoogleCalendarStatus {
 
 const RETURN_MESSAGES: Record<string, { type: "ok" | "error"; text: string }> = {
   connected: { type: "ok", text: "Google 캘린더를 연결하고 일정을 불러왔어요. 일정이 있는 시간에는 공부를 놓지 않아요" },
-  not_configured: { type: "error", text: "Google 캘린더 연동이 아직 설정되지 않았어요 (관리자: GOOGLE_CLIENT_ID·GOOGLE_CLIENT_SECRET)" },
+  not_configured: { type: "error", text: "Google 캘린더 연동이 아직 설정되지 않았어요 (관리자: GOOGLE_CLIENT_ID·GOOGLE_CLIENT_SECRET·GOOGLE_TOKEN_KEY)" },
   error: { type: "error", text: "Google 캘린더를 연결하지 못했어요. 다시 시도해 주세요" },
 };
 
@@ -42,8 +42,14 @@ function useGoogleCalendar(onSynced?: (s: ScheduleView) => void) {
     const params = new URLSearchParams(window.location.search);
     const back = params.get("calendar");
     if (back && RETURN_MESSAGES[back]) {
-      setMessage(RETURN_MESSAGES[back]!);
+      // 연결은 됐는데 첫 동기화만 실패한 경우 (?calendar=connected&sync=failed)
+      setMessage(
+        back === "connected" && params.get("sync") === "failed"
+          ? { type: "error", text: "Google 캘린더는 연결됐지만 일정을 아직 읽지 못했어요. 잠시 뒤 '캘린더 다시 동기화'를 눌러 주세요" }
+          : RETURN_MESSAGES[back]!,
+      );
       params.delete("calendar");
+      params.delete("sync");
       params.delete("reason");
       const q = params.toString();
       window.history.replaceState(null, "", `${window.location.pathname}${q ? `?${q}` : ""}`);

@@ -8,7 +8,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "@/lib/client/api";
 import { formatDayKey, formatMinutes, minutesBetween } from "@/lib/client/format";
 import { addDays } from "@/lib/shared/class-schedule";
-import { type FixedEvent, planWeeks, weekDays } from "@/lib/shared/fixed-schedule";
+import { type FixedEvent, planWeeks, studyDayRange, weekDays } from "@/lib/shared/fixed-schedule";
 import type { ScheduleView } from "@/lib/server/views";
 import { useCourseColors } from "../course-colors";
 import WeekTimeline, { WeekLegend } from "./week-timeline";
@@ -20,30 +20,48 @@ export default function WeeksView() {
   const [view, setView] = useState<ScheduleView | null>(null);
   const [fixed, setFixed] = useState<FixedEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [fixedError, setFixedError] = useState<string | null>(null);
 
   useEffect(() => {
-    Promise.all([api<{ schedule: ScheduleView }>("/api/schedule"), api<{ items: FixedEvent[] }>("/api/fixed-schedule")])
-      .then(([s, f]) => {
-        setView(s.schedule);
-        setFixed(f.items);
-      })
+    api<{ schedule: ScheduleView }>("/api/schedule")
+      .then((s) => setView(s.schedule))
       .catch((e) => setError(errorText(e)));
   }, []);
 
   const todayKey = view ? studyDayKey(view.now) : null;
-  const weeks = useMemo(() => {
+  /** 화면에 그릴 주(월요일들): 이번 학습일이 속한 주 ~ 마지막 시험·마지막 배정 주 */
+  const allWeeks = useMemo(() => {
     if (!todayKey || !view) return [];
     const lastBlock = view.blocks.map((b) => studyDayKey(b.start)).sort().at(-1);
-    const all = planWeeks(todayKey, [...courses.map((c) => c.exam_date), lastBlock]);
+    return planWeeks(todayKey, [...courses.map((c) => c.exam_date), lastBlock]);
+  }, [todayKey, view, courses]);
+
+  // 고정 일정은 화면이 그릴 주와 같은 학습일 범위로 받음 (서버 기본값과 기준이 어긋나지 않게)
+  const rangeFrom = allWeeks[0];
+  const rangeTo = allWeeks.length ? addDays(allWeeks.at(-1)!, 6) : undefined;
+  useEffect(() => {
+    if (!rangeFrom || !rangeTo) return;
+    setFixedError(null);
+    api<{ items: FixedEvent[] }>(`/api/fixed-schedule?from=${rangeFrom}&to=${rangeTo}`)
+      .then((f) => setFixed(f.items))
+      .catch((e) => setFixedError(`고정 일정(수업·캘린더)을 불러오지 못했어요: ${errorText(e)}`));
+  }, [rangeFrom, rangeTo]);
+
+  const inRange = (start: string, end: string, from: string, to: string) => {
+    const [a, b] = studyDayRange(from, to);
+    return Date.parse(start) < b && Date.parse(end) > a;
+  };
+  const weeks = useMemo(() => {
+    if (!todayKey || !view) return [];
     // 일요일 밤(학습일 경계 오전 6시 전)처럼 이번 주에 남은 일정이 없으면 다음 주부터 보여 줌
-    const end = all[0] ? addDays(all[0], 6) : todayKey;
-    const left = (iso: string) => {
-      const d = studyDayKey(iso);
-      return d >= todayKey && d <= end;
-    };
-    if (all.length > 1 && !view.blocks.some((b) => left(b.start)) && !fixed.some((f) => left(f.start))) return all.slice(1);
-    return all;
-  }, [todayKey, view, courses, fixed]);
+    const first = allWeeks[0];
+    if (!first || allWeeks.length < 2) return allWeeks;
+    const end = addDays(first, 6);
+    const left = (start: string, finish: string) => Date.parse(finish) > Date.parse(view.now) && inRange(start, finish, todayKey, end);
+    if (!view.blocks.some((b) => left(b.start, b.end)) && !fixed.some((f) => left(f.start, f.end))) return allWeeks.slice(1);
+    return allWeeks;
+  }, [todayKey, view, allWeeks, fixed]); // eslint-disable-line react-hooks/exhaustive-deps
+  const examsLeft = !!todayKey && courses.some((c) => c.exam_date >= todayKey);
 
   return (
     <div className="page">
@@ -53,12 +71,13 @@ export default function WeeksView() {
         {view && <ReplanButton view={view} onDone={setView} />}
       </div>
       {error && <p className="notice error">{error}</p>}
+      {fixedError && <p className="notice error">{fixedError}</p>}
       {!view && !error && <p className="muted">불러오는 중…</p>}
       {view && todayKey && (
         <>
           <div className="row spread" style={{ alignItems: "flex-end", marginBottom: 26 }}>
             <div>
-              <h1 className="hero-title">시험까지 {weeks.length}주</h1>
+              <h1 className="hero-title">{examsLeft ? `시험까지 ${weeks.length}주` : `앞으로 ${weeks.length}주`}</h1>
               <p className="lead">한 줄이 한 주예요. 막대는 수업·캘린더처럼 정해진 일정, 돌은 SWAN이 놓은 공부예요. 주차를 누르면 날짜별로 자세히 보고 고정 일정을 지울 수 있어요.</p>
             </div>
             <WeekLegend />
@@ -66,12 +85,8 @@ export default function WeeksView() {
           {weeks.map((monday, i) => {
             const days = weekDays(monday);
             const end = addDays(monday, 6);
-            const inWeek = (iso: string) => {
-              const d = studyDayKey(iso);
-              return d >= monday && d <= end;
-            };
-            const blocks = view.blocks.filter((b) => inWeek(b.start));
-            const fx = fixed.filter((f) => inWeek(f.start));
+            const blocks = view.blocks.filter((b) => inRange(b.start, b.end, monday, end));
+            const fx = fixed.filter((f) => inRange(f.start, f.end, monday, end));
             const minutes = blocks.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
             const href = `/weeks/${monday}`;
             return (

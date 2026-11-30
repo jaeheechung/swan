@@ -93,7 +93,8 @@ export function parseEverytimeXml(xml: string): EverytimeTimetable {
       if (![day, start, end].every(Number.isInteger) || day < 0 || day > 6 || start < 0 || end <= start || end > 288) continue;
       // 에브리타임 0=월 … 6=일 → 저장 표현 0=일 … 6=토
       const weekday = (day + 1) % 7;
-      const slot = { name, professor, place: attr(dm[0], "place")?.trim() || fallbackPlace, weekday, start_minute: start * 5, end_minute: end * 5 };
+      // 외부 데이터라 저장 한도(200자)를 넘으면 잘라 둠 (학생 입력 오류 400처럼 보이지 않게)
+      const slot = { name: clip(name)!, professor: clip(professor), place: clip(attr(dm[0], "place")?.trim() || fallbackPlace), weekday, start_minute: start * 5, end_minute: end * 5 };
       const key = `${name}|${weekday}|${slot.start_minute}|${slot.end_minute}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -103,6 +104,9 @@ export function parseEverytimeXml(xml: string): EverytimeTimetable {
   slots.sort((a, b) => a.weekday - b.weekday || a.start_minute - b.start_minute);
   return { label, slots };
 }
+
+/** 저장 한도(ClassSlotInput 200자)에 맞춰 자름 */
+const clip = (v: string | null | undefined, max = 200) => (v == null ? null : v.length > max ? `${v.slice(0, max - 1)}…` : v);
 
 /** 공개 시간표 받기. fetchImpl은 테스트에서 바꿔 끼움 */
 export async function fetchEverytimeTimetable(identifier: string, fetchImpl: typeof fetch = fetch): Promise<EverytimeTimetable> {
@@ -125,5 +129,34 @@ export async function fetchEverytimeTimetable(identifier: string, fetchImpl: typ
     throw new EverytimeError("UPSTREAM", "에브리타임에 연결하지 못했어요. 잠시 뒤 다시 시도해 주세요");
   }
   if (!res.ok) throw new EverytimeError("UPSTREAM", `에브리타임 응답 오류 (${res.status}). 잠시 뒤 다시 시도해 주세요`);
-  return parseEverytimeXml(await res.text());
+  // 본문을 읽다가 시간 초과·연결 끊김이 나도 500이 아니라 502(UPSTREAM)로 알림
+  let xml: string;
+  try {
+    xml = await readLimited(res, EVERYTIME_MAX_BYTES);
+  } catch (e) {
+    if (e instanceof EverytimeError) throw e;
+    throw new EverytimeError("UPSTREAM", "에브리타임 응답을 끝까지 받지 못했어요. 잠시 뒤 다시 시도해 주세요");
+  }
+  return parseEverytimeXml(xml);
+}
+
+/** 구현 가정: 시간표 XML은 수십 KB — 1MB를 넘으면 시간표가 아닌 응답으로 보고 끊음 */
+const EVERYTIME_MAX_BYTES = 1_000_000;
+
+async function readLimited(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return res.text();
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new EverytimeError("UPSTREAM", "에브리타임 응답이 너무 커요. 시간표 URL이 맞는지 확인해 주세요");
+    }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
