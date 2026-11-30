@@ -1,6 +1,6 @@
 import { Course } from "@swan/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { createGeminiAgent, createGeminiClient, groupingProblems, mergeDuplicateNames, sameNameKey, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
+import { createGeminiAgent, createGeminiClient, groupingProblems, mergeDuplicateNames, reuseGrouping, sameNameKey, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
 import {
   AgentInputError,
   AgentOutputError,
@@ -318,24 +318,55 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
       expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Algorithms"]);
     });
 
-    it("세 번 모두 번호가 틀리면 과목명 한 묶음으로 두고(첫 해석의 임시 이름을 쓰지 않음), 나누지 못했다고 알린다", async () => {
+    it("두 번 모두 번호가 틀리면 과목명 한 묶음으로 두고(첫 해석의 임시 이름을 쓰지 않음), 나누지 못했다고 알린다", async () => {
       const bad = { groups: [{ name: "Linear data structures", units: [1, 3] }] };
-      const { agent, calls } = agentWith(flatRead, bad, bad, bad);
+      const { agent, calls } = agentWith(flatRead, bad, bad);
       const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
-      expect(calls).toHaveLength(4);
+      expect(calls).toHaveLength(3); // 첫 해석 1 + 묶기 2 (재요청 1번까지)
       expect(r.chapters.map((c) => c.name)).toEqual(["인공지능"]);
       expect(r.units).toHaveLength(6);
       expect(r.warnings).toContainEqual(expect.stringContaining("대단원을 나누지 못해"));
     });
 
-    it("번호는 맞지만 가벼운 위반(이름·개수)이 끝내 남으면, 위반이 가장 적은 답을 쓴다", async () => {
+    it("번호·개수·대단원 수는 맞고 가벼운 위반(이름)만 끝내 남으면 위반이 가장 적은 답을 쓰되, 규칙을 다 지키지 못했다고 따로 알린다", async () => {
       const twoProblems = { groups: [{ name: "Other topics", units: [1, 2, 3] }, { name: "기타", units: [4, 5, 6] }] };
       const oneProblem = { groups: [{ name: "Linear data structures", units: [1, 2] }, { name: "Hash tables", units: [3, 4] }, { name: "Advanced", units: [5, 6] }] };
-      const { agent, calls } = agentWith(flatRead, twoProblems, oneProblem, twoProblems);
+      const { agent, calls } = agentWith(flatRead, twoProblems, oneProblem);
       const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
-      expect(calls).toHaveLength(4);
+      expect(calls).toHaveLength(3);
       expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Advanced"]);
-      expect(r.warnings).toContainEqual(expect.stringContaining("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"));
+      expect(r.warnings).toContainEqual(expect.stringContaining("규칙을 다 지키지 못했습니다"));
+      expect(r.warnings.some((w) => w.includes("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"))).toBe(false);
+    });
+
+    it("대단원이 너무 많은 답(혼자인 대단원투성이)은 끝내 남아도 쓰지 않고, 허용 범위를 숫자로 알려 준다", async () => {
+      const singles = { groups: [1, 2, 3, 4, 5, 6].map((u) => ({ name: `Topic ${u}`, units: [u] })) };
+      const { agent, calls } = agentWith(flatRead, singles, singles);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.chapters).toHaveLength(1);
+      expect(JSON.parse(String(calls[1]!.init.body)).contents[0].parts[0].text).toContain("대단원 수: 2~3개");
+    });
+
+    it("대단원당 6개 이상인 답은 끝내 남아도 쓰지 않는다 (개수는 반드시 지킴)", async () => {
+      const tooBig = { groups: [{ name: "Data structures", units: [1, 2, 3, 4, 5, 6] }] };
+      const { agent } = agentWith(flatRead, tooBig, tooBig);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.chapters.map((c) => c.name)).toEqual(["인공지능"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("대단원을 나누지 못해"));
+    });
+
+    it("같은 내용을 다시 올려 앞의 묶음(previous)을 받았고 중단원 이름·순서가 같으면, 묶기를 다시 맡기지 않고 그 묶음을 쓴다 (#187 결정성)", async () => {
+      const previous = { chapters: [{ name: "선형 자료구조", units: ["Stacks", "Queues"] }, { name: "해시", units: ["Hash tables 1", "Hash tables 2"] }, { name: "알고리즘", units: ["Sorting", "Searching"] }] };
+      const { agent, calls } = agentWith(flatRead, good);
+      const r = await agent.readSyllabus(ai, { files: [pdf()], previous }, empty());
+      expect(calls).toHaveLength(1); // 첫 해석만
+      expect(r.chapters.map((c) => c.name)).toEqual(["선형 자료구조", "해시", "알고리즘"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("앞서 묶은 대단원을 그대로"));
+      // 뽑은 중단원이 달라졌으면 앞의 묶음을 쓰지 않고 다시 묶음
+      const changed = { chapters: [{ name: "x", units: ["Stacks", "Queues", "Hash tables 1"] }] };
+      const again = agentWith(flatRead, good);
+      await again.agent.readSyllabus(ai, { files: [pdf()], previous: changed }, empty());
+      expect(again.calls).toHaveLength(2);
     });
 
     it("묶기 요청이 실패해도(한도 초과 등) 처음 해석은 버리지 않는다", async () => {
@@ -444,6 +475,11 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
       expect(r.warnings).toContain("다른 안내");
     });
 
+    it("모델의 '진도표가 없어' 경고 중 단원 구성 안내만 거르고, 다른 내용(시험범위 확인 등)은 남긴다", async () => {
+      const r = await agentWith(finance({ warnings: ["진도표가 없어 시험범위를 확인하지 못했습니다"] })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.warnings).toContain("진도표가 없어 시험범위를 확인하지 못했습니다");
+    });
+
     it("주차 근거가 없으므로 모델이 주차를 적어도 workloads를 붙이지 않는다", async () => {
       const r = await agentWith(finance()).agent.readSyllabus(ai, { files: [pdf()] }, empty());
       expect(r.workloads).toBeUndefined();
@@ -463,6 +499,7 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
       expect(system).toContain("주차별 진도표가 없을 때");
       expect(system).toContain("강의목표");
       expect(system).toContain("주차 번호 없는 진도계획 목록");
+      expect(system).toContain("날짜(예: \"9/2\", \"9/9\")나 차시"); // 날짜·차시로 나뉜 표는 진도표 (#222 리뷰)
       expect(system).toContain('"Patent valuation"');
       expect(body.generationConfig.responseJsonSchema.properties).toHaveProperty("structure_source");
     });
@@ -484,6 +521,18 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     it("글자 정보가 끊겨 앞에 붙은 접속사와 끝 마침표를 뗀다", () => {
       const r = mergeDuplicateNames([{ name: "6. FinTech Business.", units: [{ name: "or ML modelling in Finance", week_numbers: [15] }] }]);
       expect(r).toEqual([{ name: "6. FinTech Business", units: [{ name: "ML modelling in Finance", week_numbers: [15] }] }]);
+    });
+
+    it("대문자로 시작하는 정상 이름(OR models·AND gates)은 그대로 둔다 (#222 리뷰)", () => {
+      const r = mergeDuplicateNames([{ name: "Operations research", units: [{ name: "OR models", week_numbers: [1] }, { name: "AND gates", week_numbers: [2] }] }]);
+      expect(r[0]!.units.map((u) => u.name)).toEqual(["OR models", "AND gates"]);
+    });
+
+    it("reuseGrouping: 이름·순서가 같을 때만 번호 묶음으로 (표기 차이는 같은 이름)", () => {
+      const prev = { chapters: [{ name: "A", units: ["Stacks", "Queues"] }, { name: "B", units: ["Sorting"] }] };
+      expect(reuseGrouping(["stacks", "Queues.", "Sorting"], prev)).toEqual([{ name: "A", units: [1, 2] }, { name: "B", units: [3] }]);
+      expect(reuseGrouping(["Queues", "Stacks", "Sorting"], prev)).toBeNull();
+      expect(reuseGrouping(["Stacks"], undefined)).toBeNull();
     });
 
     it("같은 대단원은 앞의 이름으로 합치고, 그 안의 같은 중단원은 주차 근거를 합쳐 하나만 남긴다", () => {

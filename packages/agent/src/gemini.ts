@@ -182,6 +182,7 @@ const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기�
   - 문서에 적히지 않은 하위 주제를 그 과목의 일반 지식으로 만들지 않는다. 목표 문장 하나만 있고 목록이 없으면 그 문장의 명사구로 같은 규칙을 적용한다.
   - 학습 내용과 무관한 항목(강의 소개·선수과목·성적평가·과제·텀프로젝트·에이전트 구현 같은 실습 활동·장애학생 지원 등)은 넣지 않는다. 한 줄에 학습 주제와 함께 있으면 학습 주제만 남긴다.
   - 진도계획 칸에 목록이 있어도 주차 번호가 없으면 (다)이고 structure_source는 OUTLINE이다.
+  - 단, 주차 번호 대신 날짜(예: "9/2", "9/9")나 차시(예: "1차시", "2차시")로 행이 나뉘어 강의 순서가 드러나면 진도표가 있는 것이다. (가)·(나)로 보고 week_numbers는 그 순서대로 1, 2, 3…을 매긴다(같은 주의 날짜·차시는 같은 번호).
   - week_numbers는 모두 빈 배열이다.
   - "진도표가 없어 목록·강의목표로 만들었다"는 안내는 코드가 붙이므로 warnings에 다시 쓰지 않는다.
 - 강의 소개 주차의 "Course Introduction"·"강의 소개" 같은 말은 중단원 이름에서 빼고 학습 주제만 남긴다.
@@ -297,7 +298,8 @@ export function mergeDuplicateNames(chapters: ReadChapter[]): ReadChapter[] {
   const byKey = new Map<string, ReadChapter>();
   const merged: ReadChapter[] = [];
   // 글자 정보가 끊겨 "or ML modelling…"처럼 앞에 접속사·끝에 마침표가 붙어 읽힌 이름을 다듬는다
-  const tidy = (name: string) => name.replace(/^(or|and|및|또는)\s+/i, "").replace(/\.$/, "").trim() || name;
+  // 소문자 "or "/"and "만 뗌 — "OR models"(경영과학)·"AND gates"(디지털 논리) 같은 정상 이름은 그대로 (#222 리뷰)
+  const tidy = (name: string) => name.replace(/^(or|and|및|또는)\s+/, "").replace(/\.$/, "").trim() || name;
   chapters = chapters.map((c) => ({ name: tidy(c.name), units: c.units.map((u) => ({ ...u, name: tidy(u.name) })) }));
   for (const c of chapters) {
     const key = sameNameKey(c.name);
@@ -315,6 +317,25 @@ export function mergeDuplicateNames(chapters: ReadChapter[]): ReadChapter[] {
     });
   }
   return merged;
+}
+
+/** 대단원 묶기 결과별 안내 (#221) */
+const GROUPING_WARNING = {
+  REUSED: "같은 강의계획서라 앞서 묶은 대단원을 그대로 썼습니다",
+  CLEAN: "강의계획서에 대단원 구분이 없어 내용에 맞춰 대단원을 묶고 이름을 붙였습니다. 묶음과 이름이 맞는지 확인하세요",
+  PARTIAL: "강의계획서에 대단원 구분이 없어 대단원을 묶었지만 이름 규칙을 다 지키지 못했습니다. 대단원 이름을 꼭 확인하세요",
+  FAILED: "강의계획서에 대단원 구분이 없고 대단원을 나누지 못해 중단원을 한 묶음으로 넣었습니다. 다시 올리거나 직접 나눠 주세요",
+} as const;
+
+/**
+ * 같은 내용을 다시 올렸을 때(#187 결정성): 뽑은 중단원 이름·순서가 앞의 묶음과 같으면 그 묶음을 번호 목록으로 돌려줌. 다르면 null
+ */
+export function reuseGrouping(unitNames: string[], previous: { chapters: { name: string; units: string[] }[] } | undefined): { name: string; units: number[] }[] | null {
+  if (!previous?.chapters.length) return null;
+  const prevNames = previous.chapters.flatMap((c) => c.units);
+  if (prevNames.length !== unitNames.length || prevNames.some((n, i) => sameNameKey(n) !== sameNameKey(unitNames[i]!))) return null;
+  let at = 0;
+  return previous.chapters.filter((c) => c.units.length).map((c) => ({ name: c.name, units: c.units.map(() => ++at) }));
 }
 
 const addUsage = (a: AgentUsage | undefined, b: AgentUsage | undefined): AgentUsage | undefined =>
@@ -348,24 +369,29 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
   };
 
   /**
-   * 대단원 묶기 단계(#221). 규칙을 다 지킨 답이 나오면 바로 쓰고, 끝내 남으면 번호(순서·빠짐)가 맞는 답 중 위반이 가장 적은 것을 쓴다.
+   * 대단원 묶기 단계(#221). 규칙을 다 지킨 답이 나오면 바로 쓰고(clean), 끝내 남으면 번호(순서·빠짐)·대단원당 개수·대단원 수가 맞는 답 중
+   * 위반이 가장 적은 것을 쓴다(clean=false — 사용자에게 따로 알림).
    * 번호가 맞는 답이 하나도 없거나 요청이 실패하면 groups 없이 돌려준다.
    */
-  const regroup = async (course: Course, unitNames: string[]): Promise<{ groups?: { name: string; units: number[] }[]; usage?: AgentUsage }> => {
+  const regroup = async (course: Course, unitNames: string[]): Promise<{ groups?: { name: string; units: number[] }[]; usage?: AgentUsage; clean?: boolean }> => {
     if (unitNames.length < 2) return {};
     const list = unitNames.map((n, i) => `${i + 1}. ${n}`).join("\n");
     let usage: AgentUsage | undefined;
     let feedback = "";
     let best: { groups: { name: string; units: number[] }[]; problems: number } | undefined;
-    // 구현 가정: 첫 요청 + 고쳐 달라는 요청 최대 2번 (분당 호출 한도를 생각해 3번까지만)
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // 구현 가정: 첫 요청 + 고쳐 달라는 요청 1번 (해석 1번당 Gemini 호출은 최대 3번 — 앱 호출 한도는 해석 1번을 1회로 셈)
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        // 허용 범위를 숫자로 알려 줌 (규칙 문장만으로는 혼자인 대단원을 많이 만드는 경우가 잦았음)
+        const range = `대단원 수: ${Math.ceil(unitNames.length / MAX_UNITS_PER_CHAPTER)}~${Math.max(1, Math.floor(unitNames.length / 2))}개 (대단원당 중단원 ${MAX_UNITS_PER_CHAPTER}개 이하)`;
         const r = await opts.client.generateJson("readSyllabus", GroupOutput, GROUP_SYSTEM,
-          `과목: ${course.name}\n중단원 ${unitNames.length}개:\n${list}${feedback}`);
+          `과목: ${course.name}\n중단원 ${unitNames.length}개:\n${list}\n\n${range}${feedback}`);
         usage = addUsage(usage, r.usage);
         const problems = groupingProblems(unitNames, r.value.groups);
-        if (!problems.length) return { groups: r.value.groups, usage };
-        if (numberingOk(unitNames.length, r.value.groups) && (!best || problems.length < best.problems)) best = { groups: r.value.groups, problems: problems.length };
+        if (!problems.length) return { groups: r.value.groups, usage, clean: true };
+        // 번호(순서·빠짐)·대단원당 개수(5개 이하)·대단원 수(절반 이하)는 반드시 지켜야 함. 이름(모호함·언어) 위반만 남은 답은 후보로 둠
+        const shapeOk = r.value.groups.every((g) => g.units.length <= MAX_UNITS_PER_CHAPTER) && r.value.groups.length <= Math.max(1, Math.floor(unitNames.length / 2));
+        if (numberingOk(unitNames.length, r.value.groups) && shapeOk && (!best || problems.length < best.problems)) best = { groups: r.value.groups, problems: problems.length };
         feedback = `\n\n앞의 답은 규칙을 어겼다. 고쳐서 다시 내라:\n- ${problems.join("\n- ")}\n앞의 답: ${JSON.stringify(r.value.groups)}`;
       } catch (e) {
         if (e instanceof AgentOutputError) { usage = addUsage(usage, e.usage); continue; }
@@ -373,7 +399,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         break;
       }
     }
-    return { ...(best ? { groups: best.groups } : {}), usage };
+    return { ...(best ? { groups: best.groups, clean: false } : {}), usage };
   };
 
 
@@ -404,13 +430,14 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
       // #221: 원문에 대단원 구분이 없어도(가·다가 아님) 대단원>중단원 구조를 만든다(기획 §4.2·§8.3.3). #166 때의 '과목명 한 묶음'은 없앴다.
       // 묶기는 따로 맡긴다: 중단원 목록만 주고 연속 묶음의 크기·이름을 받아 코드가 규칙을 검사하고, 어기면 무엇을 어겼는지
       // 알려 다시 요청한다. 끝내 어기면 번호가 맞는 답 중 위반이 가장 적은 것을, 그것도 없으면 과목명 한 묶음을 쓰고 알린다. 구현 가정: 묶음·이름은 실행마다 조금 다를 수 있어 확인을 안내한다.
-      let regroupedOk = false;
+      let grouping: "REUSED" | "CLEAN" | "PARTIAL" | "FAILED" | null = null;
       if (!out.chapters_in_source && !outline) {
         const flat = out.chapters.flatMap((c) => c.units);
-        const regrouped = await regroup(course, flat.map((u) => u.name));
+        const reused = reuseGrouping(flat.map((u) => u.name), input.previous);
+        const regrouped = reused ? { groups: reused, clean: true, usage: undefined } : await regroup(course, flat.map((u) => u.name));
         usage = addUsage(usage, regrouped.usage);
+        grouping = reused ? "REUSED" : regrouped.groups ? (regrouped.clean ? "CLEAN" : "PARTIAL") : "FAILED";
         if (regrouped.groups) {
-          regroupedOk = true;
           out = { ...out, chapters: regrouped.groups.map((g) => ({ name: g.name, units: g.units.map((i) => flat[i - 1]!) })) };
         } else {
           // 묶지 못하면 첫 해석이 붙인 임시 이름("강의진도계획" 등) 대신 과목명 한 묶음으로 둔다
@@ -418,18 +445,15 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         }
       }
       // 모델이 "진도표가 없어…" 안내를 직접 적어도 코드 안내 하나만 남긴다
-      const deduped = outline ? { ...out, warnings: out.warnings.filter((w) => !w.includes("진도표가 없어")) } : out;
+      // 코드 안내와 같은 내용("진도표가 없어 … 단원을 만들었다")만 거르고, 다른 내용의 경고(예: 시험범위를 확인 못 함)는 남김
+      const deduped = outline ? { ...out, warnings: out.warnings.filter((w) => !(w.includes("진도표가 없어") && /단원|구성/.test(w))) } : out;
       const { chapters, units, warnings } = toSyllabus(course, ctx, deduped);
       // toSyllabus는 중단원이 없는 대단원을 건너뛰므로, 같은 순서로 펼쳐 단원 ID와 주차 번호를 짝짓는다
       const sourceUnits = out.chapters.filter((c) => c.units.length).flatMap((c) => c.units);
       // 구현 가정: OUTLINE에는 주차 근거가 없으므로 모델이 주차를 적었더라도 주 수를 붙이지 않는다(분량 기본값은 기존 규칙)
       const workloads = outline ? [] : workloadsFromWeekNumbers(units, sourceUnits.map((u) => u.week_numbers));
-      if (outline && units.length) warnings.push("강의계획서에 주차별 진도표가 없어 진도계획 목록·강의목표에 적힌 주제로 대단원과 중단원을 만들었습니다. 실제 진도와 다를 수 있으니 확인하세요");
-      if (!out.chapters_in_source && !outline && units.length) {
-        warnings.push(regroupedOk
-          ? "강의계획서에 대단원 구분이 없어 내용에 맞춰 대단원을 묶고 이름을 붙였습니다. 묶음과 이름이 맞는지 확인하세요"
-          : "강의계획서에 대단원 구분이 없고 대단원을 나누지 못해 중단원을 한 묶음으로 넣었습니다. 다시 올리거나 직접 나눠 주세요");
-      }
+      if (outline && units.length) warnings.push("강의계획서에 주차별 진도표가 없어 진도계획·교재 목차·강의 개요·강의목표에 적힌 주제로 대단원과 중단원을 만들었습니다. 실제 진도와 다를 수 있으니 확인하세요");
+      if (grouping && units.length) warnings.push(GROUPING_WARNING[grouping]);
       if (out.scope_source === "WHOLE_COURSE") {
         warnings.push("시험범위를 정하지 못해 강의계획서의 학습 단원을 모두 넣었습니다. 시험범위 칸에 '기말고사'·'3~7주차'처럼 적으면 그 범위만 넣습니다");
       } else if (out.scope_source === "DOCUMENT" && !scope) {
