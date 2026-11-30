@@ -1,6 +1,6 @@
 import { Course } from "@swan/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { createGeminiAgent, createGeminiClient, groupingProblems, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
+import { createGeminiAgent, createGeminiClient, groupingProblems, mergeDuplicateNames, sameNameKey, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
 import {
   AgentInputError,
   AgentOutputError,
@@ -318,14 +318,24 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
       expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Algorithms"]);
     });
 
-    it("세 번 모두 어기면 처음 해석의 한 묶음을 쓰고, 나누지 못했다고 알린다", async () => {
+    it("세 번 모두 번호가 틀리면 과목명 한 묶음으로 두고(첫 해석의 임시 이름을 쓰지 않음), 나누지 못했다고 알린다", async () => {
       const bad = { groups: [{ name: "Linear data structures", units: [1, 3] }] };
       const { agent, calls } = agentWith(flatRead, bad, bad, bad);
       const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
       expect(calls).toHaveLength(4);
-      expect(r.chapters.map((c) => c.name)).toEqual(["자료구조"]);
+      expect(r.chapters.map((c) => c.name)).toEqual(["인공지능"]);
       expect(r.units).toHaveLength(6);
       expect(r.warnings).toContainEqual(expect.stringContaining("대단원을 나누지 못해"));
+    });
+
+    it("번호는 맞지만 가벼운 위반(이름·개수)이 끝내 남으면, 위반이 가장 적은 답을 쓴다", async () => {
+      const twoProblems = { groups: [{ name: "Other topics", units: [1, 2, 3] }, { name: "기타", units: [4, 5, 6] }] };
+      const oneProblem = { groups: [{ name: "Linear data structures", units: [1, 2] }, { name: "Hash tables", units: [3, 4] }, { name: "Advanced", units: [5, 6] }] };
+      const { agent, calls } = agentWith(flatRead, twoProblems, oneProblem, twoProblems);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(calls).toHaveLength(4);
+      expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Advanced"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"));
     });
 
     it("묶기 요청이 실패해도(한도 초과 등) 처음 해석은 버리지 않는다", async () => {
@@ -461,6 +471,42 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
       const r = await agentWith(read("USER_INPUT", { chapters: [{ name: "1. 탐색", units: [{ name: "1.1", week_numbers: [1] }] }] })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
       expect(r.workloads).toHaveLength(1);
       expect(r.warnings.some((w) => w.includes("진도표가 없어"))).toBe(false);
+    });
+  });
+
+  describe("표기만 다른 같은 이름 합치기 (#221, 금융공학 15–16주차)", () => {
+    it("앞 번호·끝 마침표·대소문자·복수형 차이를 같은 이름으로 본다", () => {
+      expect(sameNameKey("5. Fintech businesses.")).toBe(sameNameKey("6. FinTech Business"));
+      expect(sameNameKey("Credit Risk")).not.toBe(sameNameKey("Credit Derivatives"));
+      expect(sameNameKey("품질의 기본 개념")).toBe("품질의 기본 개념");
+    });
+
+    it("글자 정보가 끊겨 앞에 붙은 접속사와 끝 마침표를 뗀다", () => {
+      const r = mergeDuplicateNames([{ name: "6. FinTech Business.", units: [{ name: "or ML modelling in Finance", week_numbers: [15] }] }]);
+      expect(r).toEqual([{ name: "6. FinTech Business", units: [{ name: "ML modelling in Finance", week_numbers: [15] }] }]);
+    });
+
+    it("같은 대단원은 앞의 이름으로 합치고, 그 안의 같은 중단원은 주차 근거를 합쳐 하나만 남긴다", () => {
+      const r = mergeDuplicateNames([
+        { name: "5. Portfolio Management", units: [{ name: "Risk Parity Model", week_numbers: [9] }] },
+        { name: "5. Fintech businesses", units: [{ name: "Fintech businesses", week_numbers: [15] }] },
+        { name: "6. FinTech Business", units: [{ name: "FinTech Business", week_numbers: [15, 16] }] },
+      ]);
+      expect(r).toEqual([
+        { name: "5. Portfolio Management", units: [{ name: "Risk Parity Model", week_numbers: [9] }] },
+        { name: "5. Fintech businesses", units: [{ name: "Fintech businesses", week_numbers: [15, 16] }] },
+      ]);
+    });
+
+    it("readSyllabus 결과에 적용돼 중복 대단원·중단원이 생기지 않는다", async () => {
+      const { agent } = agentWith(read("WHOLE_COURSE", { chapters: [
+        { name: "Fintech businesses", units: [{ name: "Fintech businesses", week_numbers: [15] }] },
+        { name: "FinTech Business", units: [{ name: "FinTech Business", week_numbers: [15, 16] }] },
+      ] }));
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.chapters).toHaveLength(1);
+      expect(r.units).toHaveLength(1);
+      expect(r.workloads).toEqual([{ unit_id: r.units[0]!.unit_id, weeks: 2 }]);
     });
   });
 

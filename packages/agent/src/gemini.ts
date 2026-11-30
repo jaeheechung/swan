@@ -185,6 +185,9 @@ const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기�
   - week_numbers는 모두 빈 배열이다.
   - "진도표가 없어 목록·강의목표로 만들었다"는 안내는 코드가 붙이므로 warnings에 다시 쓰지 않는다.
 - 강의 소개 주차의 "Course Introduction"·"강의 소개" 같은 말은 중단원 이름에서 빼고 학습 주제만 남긴다.
+- 진도표가 표로 되어 있으면 표의 칸 안에 실제로 보이는 항목만 쓴다. PDF 글자 정보가 어긋나 강의목표 같은 다른 부분의 목록이 진도표 사이에 섞여 읽힐 수 있으니, 진도표가 있으면 강의목표·개요의 목록을 단원으로 넣지 않는다.
+- 같은 번호의 대단원이 두 번 나오거나 같은 주제가 표기만 달리(단수·복수, 대소문자) 두 번 나오면 하나만 넣는다. 이름 끝의 마침표는 뺀다.
+- 참고문헌 표기("(Ref: Chapter 12 of [H])", "(mimeo if available)" 같은 괄호)는 이름에서 뺀다.
 - 학습 단원에 넣지 않는 것: 강의 소개·오리엔테이션, 행정 안내, 출석·평가 방법, 휴강, 시험 주차 자체, 과제 공지.
 - 자료에 없는 내용(단원·주제)을 그 과목의 일반 지식으로 보충하지 않는다. 읽을 수 없거나 서로 맞지 않는 부분은 warnings에 적는다.
 - 단원 이름의 제목 부분은 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자를 고치지 않는다. (가)의 장 제목을 감싼 괄호만 벗겨 번호 옆에 붙인다. (다)는 그 항목의 이름 규칙을 따른다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색"). (나)에서는 교재 장 번호도 뺀다.
@@ -250,11 +253,17 @@ const HANGUL = /[\uac00-\ud7a3]/;
  * #221: 모델이 묶은 대단원이 규칙을 지키는지 코드로 확인한다. 문제 목록(빈 배열이면 통과).
  * 구현 가정: 대단원당 중단원 최대 5개, 대단원 수는 중단원 수의 절반 이하, 모호한 이름 금지, 중단원과 같은 문자(한글/로마자)로 짓기.
  */
+/** 대단원별 번호가 1부터 n까지 순서대로 한 번씩 쓰였는가 (연속·순서·빠짐 없음) */
+export const numberingOk = (n: number, groups: { units: number[] }[]) => {
+  const flat = groups.flatMap((g) => g.units);
+  return flat.length === n && flat.every((u, i) => u === i + 1);
+};
+
 export function groupingProblems(unitNames: string[], groups: { name: string; units: number[] }[]): string[] {
   const problems: string[] = [];
   const n = unitNames.length;
   const flat = groups.flatMap((g) => g.units);
-  if (flat.length !== n || flat.some((u, i) => u !== i + 1)) problems.push(`번호는 1부터 ${n}까지 순서대로 한 번씩 써야 하는데 [${flat.join(", ")}]였다`);
+  if (!numberingOk(n, groups)) problems.push(`번호는 1부터 ${n}까지 순서대로 한 번씩 써야 하는데 [${flat.join(", ")}]였다`);
   const maxGroups = Math.max(1, Math.floor(n / 2));
   if (groups.length > maxGroups) problems.push(`대단원이 ${groups.length}개다. 중단원 ${n}개면 ${maxGroups}개 이하로 묶어라`);
   const koreanUnits = unitNames.filter((name) => HANGUL.test(name)).length * 2 > n;
@@ -264,6 +273,48 @@ export function groupingProblems(unitNames: string[], groups: { name: string; un
     if (koreanUnits !== HANGUL.test(g.name)) problems.push(`"${g.name}"은 중단원과 다른 언어다. ${koreanUnits ? "한국어" : "중단원과 같은 언어(영어)"}로 지어라`);
   }
   return problems;
+}
+
+/** 표기만 다른 같은 이름을 하나로 보기 위한 키: 앞 번호·끝 문장부호·대소문자·영어 복수형 s 차이를 무시 */
+export const sameNameKey = (name: string) => name.normalize("NFKC").toLowerCase()
+  .replace(/^\s*\d+\s*[.)]\s*/, "").replace(/[.,;:\s]+$/, "")
+  .split(/\s+/).map(singular).join(" ");
+/** 영어 단어의 단순 단수형 (businesses → business, theories → theory, models → model, class → class) */
+function singular(w: string) {
+  if (!/^[a-z]{4,}$/.test(w)) return w;
+  if (/(ss|sh|ch|x)es$/.test(w)) return w.slice(0, -2);
+  if (/[^aeiou]ies$/.test(w)) return `${w.slice(0, -3)}y`;
+  if (/[^s]s$/.test(w)) return w.slice(0, -1);
+  return w;
+}
+
+type ReadChapter = { name: string; units: { name: string; week_numbers: number[] }[] };
+/**
+ * #221: 같은 대단원·중단원이 표기만 달리 두 번 나오면 하나로 합친다(앞의 것 이름 유지, 주차 근거는 합침).
+ * PDF 글자 정보가 어긋나 다른 부분(강의목표 목록)의 항목이 진도표에 섞여 읽히는 경우가 있다 — 예: 금융공학 15–16주차.
+ */
+export function mergeDuplicateNames(chapters: ReadChapter[]): ReadChapter[] {
+  const byKey = new Map<string, ReadChapter>();
+  const merged: ReadChapter[] = [];
+  // 글자 정보가 끊겨 "or ML modelling…"처럼 앞에 접속사·끝에 마침표가 붙어 읽힌 이름을 다듬는다
+  const tidy = (name: string) => name.replace(/^(or|and|및|또는)\s+/i, "").replace(/\.$/, "").trim() || name;
+  chapters = chapters.map((c) => ({ name: tidy(c.name), units: c.units.map((u) => ({ ...u, name: tidy(u.name) })) }));
+  for (const c of chapters) {
+    const key = sameNameKey(c.name);
+    const target = byKey.get(key);
+    if (target) target.units.push(...c.units.map((u) => ({ ...u })));
+    else { const copy = { name: c.name, units: c.units.map((u) => ({ ...u })) }; byKey.set(key, copy); merged.push(copy); }
+  }
+  for (const c of merged) {
+    const seen = new Map<string, { name: string; week_numbers: number[] }>();
+    c.units = c.units.filter((u) => {
+      const prev = seen.get(sameNameKey(u.name));
+      if (!prev) { seen.set(sameNameKey(u.name), u); return true; }
+      prev.week_numbers = [...new Set([...prev.week_numbers, ...u.week_numbers])].sort((a, b) => a - b);
+      return false;
+    });
+  }
+  return merged;
 }
 
 const addUsage = (a: AgentUsage | undefined, b: AgentUsage | undefined): AgentUsage | undefined =>
@@ -296,12 +347,16 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
     return { chapters, units, warnings };
   };
 
-  /** 대단원 묶기 단계(#221). 실패·규칙 위반이 끝내 남으면 groups 없이 돌려준다(처음 해석의 묶음 유지) */
+  /**
+   * 대단원 묶기 단계(#221). 규칙을 다 지킨 답이 나오면 바로 쓰고, 끝내 남으면 번호(순서·빠짐)가 맞는 답 중 위반이 가장 적은 것을 쓴다.
+   * 번호가 맞는 답이 하나도 없거나 요청이 실패하면 groups 없이 돌려준다.
+   */
   const regroup = async (course: Course, unitNames: string[]): Promise<{ groups?: { name: string; units: number[] }[]; usage?: AgentUsage }> => {
     if (unitNames.length < 2) return {};
     const list = unitNames.map((n, i) => `${i + 1}. ${n}`).join("\n");
     let usage: AgentUsage | undefined;
     let feedback = "";
+    let best: { groups: { name: string; units: number[] }[]; problems: number } | undefined;
     // 구현 가정: 첫 요청 + 고쳐 달라는 요청 최대 2번 (분당 호출 한도를 생각해 3번까지만)
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -310,15 +365,17 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         usage = addUsage(usage, r.usage);
         const problems = groupingProblems(unitNames, r.value.groups);
         if (!problems.length) return { groups: r.value.groups, usage };
+        if (numberingOk(unitNames.length, r.value.groups) && (!best || problems.length < best.problems)) best = { groups: r.value.groups, problems: problems.length };
         feedback = `\n\n앞의 답은 규칙을 어겼다. 고쳐서 다시 내라:\n- ${problems.join("\n- ")}\n앞의 답: ${JSON.stringify(r.value.groups)}`;
       } catch (e) {
         if (e instanceof AgentOutputError) { usage = addUsage(usage, e.usage); continue; }
-        // 한도 초과·시간 초과 등: 첫 해석은 이미 성공했으므로 버리지 않고 그 묶음을 쓴다
+        // 한도 초과·시간 초과 등: 첫 해석은 이미 성공했으므로 버리지 않는다
         break;
       }
     }
-    return { usage };
+    return { ...(best ? { groups: best.groups } : {}), usage };
   };
+
 
   return {
     ...base,
@@ -341,12 +398,12 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         input.text?.trim() ? `붙여넣은 강의계획서 텍스트:\n${input.text.trim()}` : "",
       ].filter(Boolean).join("\n\n");
       const first = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
-      let out = first.value;
+      let out = { ...first.value, chapters: mergeDuplicateNames(first.value.chapters) };
       let usage = first.usage;
       const outline = out.structure_source === "OUTLINE";
       // #221: 원문에 대단원 구분이 없어도(가·다가 아님) 대단원>중단원 구조를 만든다(기획 §4.2·§8.3.3). #166 때의 '과목명 한 묶음'은 없앴다.
       // 묶기는 따로 맡긴다: 중단원 목록만 주고 연속 묶음의 크기·이름을 받아 코드가 규칙을 검사하고, 어기면 무엇을 어겼는지
-      // 알려 한 번 더 요청한다. 끝내 어기면 처음 해석의 한 묶음을 쓰고 알린다. 구현 가정: 묶음·이름은 실행마다 조금 다를 수 있어 확인을 안내한다.
+      // 알려 다시 요청한다. 끝내 어기면 번호가 맞는 답 중 위반이 가장 적은 것을, 그것도 없으면 과목명 한 묶음을 쓰고 알린다. 구현 가정: 묶음·이름은 실행마다 조금 다를 수 있어 확인을 안내한다.
       let regroupedOk = false;
       if (!out.chapters_in_source && !outline) {
         const flat = out.chapters.flatMap((c) => c.units);
@@ -355,6 +412,9 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         if (regrouped.groups) {
           regroupedOk = true;
           out = { ...out, chapters: regrouped.groups.map((g) => ({ name: g.name, units: g.units.map((i) => flat[i - 1]!) })) };
+        } else {
+          // 묶지 못하면 첫 해석이 붙인 임시 이름("강의진도계획" 등) 대신 과목명 한 묶음으로 둔다
+          out = { ...out, chapters: [{ name: course.name, units: flat }] };
         }
       }
       // 모델이 "진도표가 없어…" 안내를 직접 적어도 코드 안내 하나만 남긴다
