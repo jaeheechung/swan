@@ -30,6 +30,7 @@ import {
   type TimetableSource,
   ConflictError,
   type ConflictPlan,
+  type CourseCreate,
   type CourseUpdate,
   type ExternalSourceKind,
   type LockedRepository,
@@ -408,16 +409,50 @@ export async function updateCourseAndReplan(
   });
 }
 
+/** 과목 등록 응답 (POST /api/courses). schedule은 재계획했을 때만 새 일정, 아니면 null(일정이 그대로라 다시 만들지 않음) */
+export interface CourseCreateResult {
+  course: Course;
+  /** 시험 종료 시각 (#146, DB 전용 · 저장된 값의 UTC ISO 또는 null) */
+  exam_end_at: string | null;
+  replanned: boolean;
+  schedule: ScheduleView | null;
+}
+
+/**
+ * 과목 등록 → 필요하면 재계획 (#146, PR #224 리뷰).
+ * 구현 가정: 새 과목에는 블록이 없지만 시험 종료 시각은 시험일의 공용 가용시간(#143)이라, 종료 시각을 넣어 등록하면
+ *   다른 과목의 기존 배정이 그 시험 시간과 겹칠 수 있음 → 수정(updateCourseAndReplan)과 같은 조건으로,
+ *   종료 시각이 있고 사용자의 어느 과목에든 블록이 있으면 같은 잠금 트랜잭션(#84)에서 재계획(실패 시 등록도 롤백).
+ *  - 종료 시각 없이 등록하면 스케줄러 입력이 바뀌지 않으므로 기존처럼 잠금·재계획 없이 저장만 함
+ *  - 블록이 하나도 없으면(최초 계획 전) 재계획하지 않음 — 최초 계획이 종료 시각을 읽음
+ */
+export async function createCourseAndReplan(repo: Repository, ownerId: string, input: CourseCreate, now: Date = new Date()): Promise<CourseCreateResult> {
+  // 저장된 값(같은 순간의 UTC ISO)으로 응답 — 입력 문자열을 그대로 돌려주지 않음
+  const exam_end_at = input.exam_end_at ? new Date(input.exam_end_at).toISOString() : null;
+  if (exam_end_at === null) return { course: await repo.createCourse(ownerId, input), exam_end_at, replanned: false, schedule: null };
+  return repo.runExclusive(ownerId, async (r) => {
+    const course = await r.createCourse(ownerId, input);
+    const replanned = await r.hasAnyTasks(ownerId);
+    return { course, exam_end_at, replanned, schedule: replanned ? await replanLocked(r, ownerId, now) : null };
+  });
+}
+
 /**
  * 과목 삭제. 구현 가정(이슈 #80 제안): 블록·실행 기록이 없는 과목만 지움 (repo.deleteCourse, 아니면 409).
- * 지울 수 있는 과목에는 블록이 없어 배정·보류 후보도 없으므로 재계획하지 않음 — 재계획하면 다른 과목의
- * 앞으로의 배정 ID만 바뀜. 응답 형식은 수정과 맞추고 replanned는 항상 false.
+ * 지울 수 있는 과목에는 블록이 없어 배정·보류 후보도 없으므로 보통은 재계획하지 않음 — 재계획하면 다른 과목의
+ * 앞으로의 배정 ID만 바뀜. 응답 형식은 수정과 맞춤.
+ * 구현 가정(#146, PR #224 리뷰): 지운 과목에 시험 종료 시각이 있었고 사용자의 다른 과목에 블록이 있으면 같은 잠금
+ *   트랜잭션에서 재계획 — 그 시험 때문에 비워 둔 시험일 시간(#143)을 다른 과목이 다시 쓸 수 있게 함. 그 밖에는 replanned false.
  * 학습범위가 없는 과목을 지우면 최초 계획(POST /api/plan)의 "학습범위가 없는 과목" 409가 풀림 (#77 보류 항목).
  */
 export async function deleteCourse(repo: Repository, ownerId: string, courseId: string, now: Date = new Date()): Promise<CourseChangeResult> {
   return repo.runExclusive(ownerId, async (r) => {
+    const hadExamEnd = Object.hasOwn(await r.listExamEnds(ownerId), courseId);
     const course = await r.deleteCourse(ownerId, courseId);
-    return { course, replanned: false, schedule: await getScheduleView(r, ownerId, now) };
+    // 지운 과목에는 블록이 없었으므로 남은 블록은 모두 다른 과목 것
+    const replanned = hadExamEnd && (await r.hasAnyTasks(ownerId));
+    const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
+    return { course, replanned, schedule };
   });
 }
 

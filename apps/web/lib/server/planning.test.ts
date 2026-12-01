@@ -21,6 +21,7 @@ import {
   buildInitialPlan,
   chooseCoreConflictOption,
   CoreConflictStaleError,
+  createCourseAndReplan,
   deleteCourse,
   EMPTY_RESULT_KEPT_WARNING,
   getOverview,
@@ -1793,6 +1794,61 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       const none = await updateCourseAndReplan(repo, EXAM, finance.course_id, { exam_end_at: null }, NOW);
       expect((await loadReplanInput(repo, EXAM, NOW)).input.examEndByCourseId).toEqual({});
       expect(firstStart(none.schedule)).toBe(kst("14", "00:00"));
+    });
+
+    /** 블록이 있는 과목은 미적분(12/16)뿐. 가용시간 12/14 하루 0~22시(KST)로 최초 계획을 세운 상태 */
+    const setupPlanned = async () => {
+      await repo.ensureUser(EXAM, "시험 종료 학생");
+      const calc = await repo.createCourse(EXAM, { name: "미적분", exam_date: "2026-12-16" });
+      await submitExternalSource(repo, agent, EXAM, { course_id: calc.course_id, kind: "SYLLABUS", text: "미적분 Ch.1 ..." });
+      await repo.replaceAvailability(EXAM, [{ start: kst("14", "00:00"), end: kst("14", "22:00") }]);
+      const v = await buildInitialPlan(repo, agent, EXAM, undefined, NOW);
+      expect(firstStart(v)).toBe(kst("14", "00:00"));
+      return { calc };
+    };
+
+    it("블록이 없는 과목의 종료 시각을 바꿔도 다른 과목에 블록이 있으면 재계획한다 (PR #224 리뷰)", async () => {
+      const { calc } = await setupPlanned();
+      // 계획 뒤에 등록한 과목 — 학습범위·블록 없음, 종료 시각 없이 등록했으므로 재계획 없음
+      const added = await createCourseAndReplan(repo, EXAM, { name: "인공지능", exam_date: "2026-12-14" }, NOW);
+      expect(added).toMatchObject({ exam_end_at: null, replanned: false, schedule: null });
+      expect(await repo.courseHasTasks(EXAM, added.course.course_id)).toBe(false);
+
+      const r = await updateCourseAndReplan(repo, EXAM, added.course.course_id, { exam_end_at: "2026-12-14T15:15:00+09:00" }, NOW);
+      expect(r.replanned).toBe(true);
+      expect(firstStart(r.schedule)).toBe(kst("14", "15:15"));
+      expect(r.schedule.blocks.every((b) => b.task.course_id === calc.course_id)).toBe(true);
+      expect((await repo.listScheduleBlocks(EXAM)).map((b) => b.start).sort()[0]).toBe(kst("14", "15:15"));
+    });
+
+    it("종료 시각을 넣어 과목을 등록하면 다른 과목의 기존 배정을 재계획해 시험 시간을 비운다 (PR #224 리뷰)", async () => {
+      await setupPlanned();
+      const r = await createCourseAndReplan(repo, EXAM, { name: "인공지능", exam_date: "2026-12-14", exam_end_at: "2026-12-14T15:15:00+09:00" }, NOW);
+      expect(r).toMatchObject({ exam_end_at: kst("14", "15:15"), replanned: true });
+      expect(firstStart(r.schedule!)).toBe(kst("14", "15:15"));
+      expect((await repo.listScheduleBlocks(EXAM)).map((b) => b.start).sort()[0]).toBe(kst("14", "15:15"));
+    });
+
+    it("블록이 하나도 없으면 종료 시각을 넣어 등록해도 재계획하지 않는다", async () => {
+      await repo.ensureUser(EXAM, "시험 종료 학생");
+      const r = await createCourseAndReplan(repo, EXAM, { name: "인공지능", exam_date: "2026-12-14", exam_end_at: "2026-12-14T15:15:00+09:00" }, NOW);
+      expect(r).toMatchObject({ exam_end_at: kst("14", "15:15"), replanned: false, schedule: null });
+      expect(await repo.listExamEnds(EXAM)).toEqual({ [r.course.course_id]: kst("14", "15:15") });
+    });
+
+    it("종료 시각이 있는 과목을 지우면 재계획해 비워 둔 시험일 시간을 다시 쓴다. 종료 시각이 없던 과목은 재계획 없음 (PR #224 리뷰)", async () => {
+      await setupPlanned();
+      const ai = await createCourseAndReplan(repo, EXAM, { name: "인공지능", exam_date: "2026-12-14", exam_end_at: "2026-12-14T15:15:00+09:00" }, NOW);
+      const plain = await repo.createCourse(EXAM, { name: "금융공학", exam_date: "2026-12-14" });
+
+      const keep = await deleteCourse(repo, EXAM, plain.course_id, NOW);
+      expect(keep.replanned).toBe(false);
+      expect(firstStart(keep.schedule)).toBe(kst("14", "15:15"));
+
+      const freed = await deleteCourse(repo, EXAM, ai.course.course_id, NOW);
+      expect(freed.replanned).toBe(true);
+      expect(firstStart(freed.schedule)).toBe(kst("14", "00:00"));
+      expect((await repo.listScheduleBlocks(EXAM)).map((b) => b.start).sort()[0]).toBe(kst("14", "00:00"));
     });
   });
 

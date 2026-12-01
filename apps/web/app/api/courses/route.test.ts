@@ -41,6 +41,8 @@ describe.skipIf(!testDbUrl)("과목 API 시험 종료 시각 (#146)", () => {
     const created = await create({ ...AI, exam_end_at: "2026-12-14T15:15:00+09:00" });
     expect(created.status).toBe(201);
     expect(created.body.exam_end_at).toBe("2026-12-14T06:15:00.000Z");
+    // 블록이 없으면 종료 시각을 넣어 등록해도 재계획하지 않음 (재계획하는 경우는 planning.test.ts)
+    expect(created.body).toMatchObject({ replanned: false, schedule: null });
     const id = created.body.course.course_id;
     expect(Object.keys(created.body.course).sort()).toEqual(["course_id", "exam_date", "name", "priority_level"]);
     const plain = await create({ name: "미적분", exam_date: "2026-12-16" });
