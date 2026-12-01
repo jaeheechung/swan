@@ -129,7 +129,7 @@ export type AvailabilityWindow = z.infer<typeof AvailabilityWindow>;
 
 /** 구현 가정(#93): 연동한 캘린더의 바쁜 시간 구간. 재계획 때 가용시간에서 뺌 */
 export const CalendarBusyInterval = z
-  .object({ busy_id: Id, start: IsoDateTime, end: IsoDateTime })
+  .object({ busy_id: Id, start: IsoDateTime, end: IsoDateTime, title: z.string().nullable().default(null), event_key: z.string().nullable().default(null) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type CalendarBusyInterval = z.infer<typeof CalendarBusyInterval>;
 
@@ -324,3 +324,51 @@ export const ReviewInput = z
   });
 export type ReviewInput = z.input<typeof ReviewInput>;
 export type ParsedReviewInput = z.output<typeof ReviewInput>;
+
+/**
+ * 구현 가정(#209): 매주 반복되는 수업 시간 (에브리타임 시간표에서 읽음). 고정 일정이라 재계획 때 날짜로 펼쳐 가용시간에서 뺌.
+ * 요일·분 표현은 WeeklyAvailabilitySlot과 같음 (0=일요일, 자정부터 분)
+ */
+export const ClassSlotInput = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    place: z.string().trim().max(200).nullable().default(null),
+    professor: z.string().trim().max(200).nullable().default(null),
+    weekday: z.number().int().min(0).max(6),
+    start_minute: z.number().int().min(0).max(1439),
+    end_minute: z.number().int().min(1).max(1440),
+  })
+  .refine((s) => s.start_minute < s.end_minute, "수업 시작 시각이 종료 시각보다 빨라야 합니다");
+export type ClassSlotInput = z.input<typeof ClassSlotInput>;
+export const ClassSlot = z.object({ slot_id: Id }).and(ClassSlotInput);
+export type ClassSlot = z.infer<typeof ClassSlot>;
+
+/** 구현 가정(#209): 마지막으로 불러온 시간표 출처 (사용자당 하나) */
+export const TimetableSource = z.object({
+  provider: z.enum(["EVERYTIME"]),
+  url: z.string().min(1),
+  label: z.string().nullable(),
+  imported_at: IsoDateTime,
+});
+export type TimetableSource = z.infer<typeof TimetableSource>;
+
+/** 구현 가정(#210): Google 캘린더 연결 (토큰은 서버 안에서만 쓰고 화면에는 GoogleCalendarStatus만 돌려줌) */
+export interface GoogleCalendarConnection {
+  email: string | null;
+  refresh_token: string;
+  access_token: string | null;
+  access_expires_at: string | null;
+  connected_at: string;
+  last_synced_at: string | null;
+}
+
+/** 구현 가정(#212): 학생이 지운 고정 일정. 수업 ref_key = slot_id|YYYY-MM-DD, 캘린더 ref_key = 이벤트 키(없으면 busy:<busy_id>) */
+export const FixedEventExclusion = z.object({
+  exclusion_id: Id,
+  kind: z.enum(["CLASS", "CALENDAR"]),
+  ref_key: z.string().min(1),
+  title: z.string(),
+  start: IsoDateTime,
+  end: IsoDateTime,
+});
+export type FixedEventExclusion = z.infer<typeof FixedEventExclusion>;

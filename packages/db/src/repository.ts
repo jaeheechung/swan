@@ -46,6 +46,10 @@ import {
   taskInclude,
   toAvailabilityWindow,
   toCalendarBusyInterval,
+  toClassSlot,
+  toFixedEventExclusion,
+  toGoogleCalendarConnection,
+  toTimetableSource,
   toManualUnavailable,
   toCoreConflict,
   toCoreConflictChoice,
@@ -72,6 +76,11 @@ import {
   AgentCallResult,
   type AvailabilityWindow,
   type CalendarBusyInterval,
+  ClassSlotInput,
+  type ClassSlot,
+  type TimetableSource,
+  type FixedEventExclusion,
+  type GoogleCalendarConnection,
   type ManualUnavailable,
   type ConflictPlan,
   CoreConflictRecord,
@@ -157,6 +166,16 @@ const WindowInput = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 export type WindowInput = z.input<typeof WindowInput>;
+/** 캘린더 바쁜 구간 입력 (#210): 구간 + 선택 제목·이벤트 키 */
+const CalendarBusyInput = z
+  .object({
+    start: z.iso.datetime({ offset: true }),
+    end: z.iso.datetime({ offset: true }),
+    title: z.string().max(500).nullish(),
+    event_key: z.string().max(500).nullish(),
+  })
+  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
+export type CalendarBusyInput = z.input<typeof CalendarBusyInput>;
 
 /**
  * 두 과업 쌍을 순서와 무관하게 다루기 위한 정렬 (core_conflict_choice의 task_a_id < task_b_id).
@@ -374,6 +393,15 @@ function buildRepository(db: Db, scope: Scope) {
   /** 여러 문장을 원자적으로: 바깥이면 새 트랜잭션, 잠금 안이면 그 트랜잭션 그대로 */
   const inTx = <T>(fn: (tx: Tx) => Promise<T>): Promise<T> => (scope ? fn(scope.tx) : db.$transaction(fn));
   /** 소유자 잠금이 필요한 쓰기: 바깥이면 잠금 트랜잭션을 새로, 잠금 안이면 같은 소유자인지만 확인 */
+  /**
+   * 구현 가정(#212 리뷰): 끝난 지 2일이 넘은 고정 일정 지우기 기록은 정리 — 재계획은 지난 시간을 쓰지 않음
+   * (수업은 어제부터 펼치므로 하루 여유를 더 둠). 지우기·동기화처럼 쓰기 경로에서 호출자가 now를 줄 때만.
+   */
+  const pruneExclusions = async (tx: Tx, ownerId: string, now: string | undefined) => {
+    if (!now) return;
+    await tx.fixedEventExclusion.deleteMany({ where: { user_id: ownerId, end_at: { lt: new Date(Date.parse(now) - 2 * 86_400_000) } } });
+  };
+
   const exclusive = async <T>(ownerId: string, fn: (tx: Tx) => Promise<T>): Promise<T> => {
     if (!scope) return lockedTransaction(db, ownerId, fn);
     if (scope.ownerId !== ownerId) throw new RepositoryError("잠금을 잡은 사용자와 다른 사용자의 데이터는 쓸 수 없습니다");
@@ -475,6 +503,10 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.coreConflict.deleteMany({ where: { owner_id: userId } });
         await tx.coreConflictChoice.deleteMany({ where: { owner_id: userId } });
         await tx.weeklyAvailabilitySlot.deleteMany({ where: { user_id: userId } });
+        await tx.classSlot.deleteMany({ where: { user_id: userId } });
+        await tx.timetableSource.deleteMany({ where: { user_id: userId } });
+        await tx.googleCalendarConnection.deleteMany({ where: { user_id: userId } });
+        await tx.fixedEventExclusion.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
     },
@@ -892,12 +924,23 @@ function buildRepository(db: Db, scope: Scope) {
      * 연동한 캘린더에서 읽은 바쁜 구간으로 통째로 교체 (다시 읽은 결과가 최신 — 취소된 일정은 빠짐).
      * 사용자가 입력한 가용시간(availability_window)은 건드리지 않음. 겹치는 구간도 그대로 저장(빼기 계산이 처리).
      */
-    async replaceCalendarBusy(ownerId: string, intervals: WindowInput[]): Promise<CalendarBusyInterval[]> {
-      const parsed = z.array(WindowInput).parse(intervals);
+    async replaceCalendarBusy(ownerId: string, intervals: CalendarBusyInput[], opts: { now?: string } = {}): Promise<CalendarBusyInterval[]> {
+      const parsed = z.array(CalendarBusyInput).parse(intervals);
       return exclusive(ownerId, async (tx) => {
         await tx.calendarBusyInterval.deleteMany({ where: { user_id: ownerId } });
+        // 이벤트 키가 없는 구간을 지운 기록(busy:<busy_id>)은 busy_id가 새로 바뀌어 더는 맞지 않음 → 함께 정리
+        // (직접 넣은 바쁜 시간을 통째로 바꾼 뒤에도 지운 시간이 가용시간으로 남지 않게, #212 리뷰)
+        await tx.fixedEventExclusion.deleteMany({ where: { user_id: ownerId, kind: "CALENDAR", ref_key: { startsWith: "busy:" } } });
+        await pruneExclusions(tx, ownerId, opts.now);
         await tx.calendarBusyInterval.createMany({
-          data: parsed.map((w) => ({ busy_id: newId("busy"), user_id: ownerId, start_at: new Date(w.start), end_at: new Date(w.end) })),
+          data: parsed.map((w) => ({
+            busy_id: newId("busy"),
+            user_id: ownerId,
+            start_at: new Date(w.start),
+            end_at: new Date(w.end),
+            title: w.title ?? null,
+            event_key: w.event_key ?? null,
+          })),
         });
         const rows = await tx.calendarBusyInterval.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }] });
         return rows.map(toCalendarBusyInterval);
@@ -907,6 +950,160 @@ function buildRepository(db: Db, scope: Scope) {
     async listCalendarBusy(ownerId: string): Promise<CalendarBusyInterval[]> {
       const rows = await c.calendarBusyInterval.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { end_at: "asc" }] });
       return rows.map(toCalendarBusyInterval);
+    },
+
+    // ── 수업 시간표 (#209, 구현 가정: 공부 가능 시간과 따로 저장하는 고정 일정) ──
+    /**
+     * 시간표를 다시 불러온 결과로 수업 시간을 통째로 교체하고 출처를 기록. source가 null이면 시간표 연결 해제(수업 모두 지움).
+     * 학생이 칠한 공부 가능 시간·캘린더 일정·날짜별 불가 구간은 건드리지 않음.
+     */
+    async replaceClassSlots(
+      ownerId: string,
+      slots: ClassSlotInput[],
+      source: { provider: "EVERYTIME"; url: string; label: string | null; imported_at: string } | null,
+    ): Promise<{ slots: ClassSlot[]; source: TimetableSource | null }> {
+      const parsed = z.array(ClassSlotInput).parse(slots);
+      return exclusive(ownerId, async (tx) => {
+        // 날짜별로 지운 수업(#212)은 다시 불러와도 유지: 수업 ID는 새로 생기므로 같은 수업(과목명·요일·시각)의 새 ID로 옮김.
+        // 시간표에서 빠진 수업의 기록만 사라짐 (휴강·종강으로 지운 수업이 다시 불러오기로 되살아나지 않게, #212 리뷰)
+        const signature = (x: { name: string; weekday: number; start_minute: number; end_minute: number }) => `${x.name}|${x.weekday}|${x.start_minute}|${x.end_minute}`;
+        const oldSlots = new Map((await tx.classSlot.findMany({ where: { user_id: ownerId } })).map((o) => [o.slot_id, signature(o)]));
+        const oldExclusions = await tx.fixedEventExclusion.findMany({ where: { user_id: ownerId, kind: "CLASS" } });
+        await tx.classSlot.deleteMany({ where: { user_id: ownerId } });
+        await tx.fixedEventExclusion.deleteMany({ where: { user_id: ownerId, kind: "CLASS" } });
+        const created = parsed.map((s) => ({ slot_id: newId("class"), user_id: ownerId, ...s }));
+        await tx.classSlot.createMany({ data: created });
+        const newIdOf = new Map(created.map((n) => [signature(n), n.slot_id]));
+        const carried = oldExclusions.flatMap((x) => {
+          const [oldId, date] = x.ref_key.split("|");
+          const newSlot = newIdOf.get(oldSlots.get(oldId!) ?? "");
+          return newSlot && date ? [{ ...x, exclusion_id: newId("excl"), ref_key: `${newSlot}|${date}` }] : [];
+        });
+        if (carried.length) await tx.fixedEventExclusion.createMany({ data: carried, skipDuplicates: true });
+        let saved: TimetableSource | null = null;
+        if (source) {
+          const data = { provider: source.provider, url: source.url, label: source.label, imported_at: new Date(source.imported_at) };
+          saved = toTimetableSource(await tx.timetableSource.upsert({ where: { user_id: ownerId }, create: { user_id: ownerId, ...data }, update: data }));
+        } else {
+          await tx.timetableSource.deleteMany({ where: { user_id: ownerId } });
+        }
+        const rows = await tx.classSlot.findMany({ where: { user_id: ownerId }, orderBy: [{ weekday: "asc" }, { start_minute: "asc" }, { slot_id: "asc" }] });
+        return { slots: rows.map(toClassSlot), source: saved };
+      });
+    },
+
+    async listClassSlots(ownerId: string): Promise<ClassSlot[]> {
+      const rows = await c.classSlot.findMany({ where: { user_id: ownerId }, orderBy: [{ weekday: "asc" }, { start_minute: "asc" }, { slot_id: "asc" }] });
+      return rows.map(toClassSlot);
+    },
+
+    async getTimetableSource(ownerId: string): Promise<TimetableSource | null> {
+      const row = await c.timetableSource.findUnique({ where: { user_id: ownerId } });
+      return row ? toTimetableSource(row) : null;
+    },
+
+    // ── Google 캘린더 연결 (#210) ──
+    async getGoogleCalendarConnection(ownerId: string): Promise<GoogleCalendarConnection | null> {
+      const row = await c.googleCalendarConnection.findUnique({ where: { user_id: ownerId } });
+      return row ? toGoogleCalendarConnection(row) : null;
+    },
+
+    /** 연결(OAuth 콜백) 저장 — 다시 연결하면 토큰을 교체. 새 refresh_token이 없으면(재동의 없이 재연결) 기존 것을 유지 */
+    async saveGoogleCalendarConnection(
+      ownerId: string,
+      input: { email: string | null; refresh_token: string | null; access_token: string; access_expires_at: string; connected_at: string },
+    ): Promise<GoogleCalendarConnection> {
+      const existing = await c.googleCalendarConnection.findUnique({ where: { user_id: ownerId } });
+      const refresh = input.refresh_token ?? existing?.refresh_token;
+      if (!refresh) throw new ConflictError("Google에서 갱신 토큰을 받지 못했습니다. 연결을 해제한 뒤 다시 연결하세요");
+      const data = {
+        email: input.email ?? existing?.email ?? null,
+        refresh_token: refresh,
+        access_token: input.access_token,
+        access_expires_at: new Date(input.access_expires_at),
+        connected_at: new Date(input.connected_at),
+      };
+      const row = await c.googleCalendarConnection.upsert({ where: { user_id: ownerId }, create: { user_id: ownerId, ...data }, update: data });
+      return toGoogleCalendarConnection(row);
+    },
+
+    /** 토큰 갱신·동기화 시각 기록 (보낸 필드만) */
+    async updateGoogleCalendarConnection(
+      ownerId: string,
+      patch: { access_token?: string; access_expires_at?: string; last_synced_at?: string; refresh_token?: string },
+    ): Promise<void> {
+      await c.googleCalendarConnection.updateMany({
+        where: { user_id: ownerId },
+        data: {
+          // 갱신 때 Google이 새 refresh_token을 주면(rotation) 바꿔 저장
+          ...(patch.refresh_token !== undefined ? { refresh_token: patch.refresh_token } : {}),
+          ...(patch.access_token !== undefined ? { access_token: patch.access_token } : {}),
+          ...(patch.access_expires_at !== undefined ? { access_expires_at: new Date(patch.access_expires_at) } : {}),
+          ...(patch.last_synced_at !== undefined ? { last_synced_at: new Date(patch.last_synced_at) } : {}),
+        },
+      });
+    },
+
+    /** 연결 해제 — 지운 캘린더 일정 기록(#212)도 함께 지움 (다른 계정을 다시 연결할 수 있으므로) */
+    async deleteGoogleCalendarConnection(ownerId: string): Promise<void> {
+      await exclusive(ownerId, async (tx) => {
+        await tx.googleCalendarConnection.deleteMany({ where: { user_id: ownerId } });
+        await tx.fixedEventExclusion.deleteMany({ where: { user_id: ownerId, kind: "CALENDAR" } });
+      });
+    },
+
+    // ── 고정 일정 지우기 (#212) ──
+    async listFixedExclusions(ownerId: string): Promise<FixedEventExclusion[]> {
+      const rows = await c.fixedEventExclusion.findMany({ where: { user_id: ownerId }, orderBy: [{ start_at: "asc" }, { exclusion_id: "asc" }] });
+      return rows.map(toFixedEventExclusion);
+    },
+
+    /**
+     * 고른 고정 일정을 한 번에 지움 (지우기 → 선택 → 확정). 한 잠금 트랜잭션:
+     *  - 수업: 그날 한 번만 제외 기록 (다른 날짜 같은 수업은 그대로). 남의·없는 수업이면 NotFoundError
+     *  - 캘린더(busy_id 또는 이벤트 키): 바쁜 구간 행을 지우고 이벤트 키+시작 시각으로 제외 기록 → 같은 일정은 다시 동기화해도
+     *    되살아나지 않음(시간을 옮기면 새 일정으로 봄). 남의·없는 구간이면 NotFoundError
+     * 이미 지운 것을 다시 보내면 무시(중복 기록 없음). 돌려주는 값은 새로 지운 수.
+     */
+    async removeFixedEvents(
+      ownerId: string,
+      input: { classes: { slot_id: string; date: string; start: string; end: string }[]; calendarKeys: string[] },
+      opts: { now?: string } = {},
+    ): Promise<{ removed: number }> {
+      return exclusive(ownerId, async (tx) => {
+        await pruneExclusions(tx, ownerId, opts.now);
+        let removed = 0;
+        const slotIds = [...new Set(input.classes.map((x) => x.slot_id))];
+        const slots = await tx.classSlot.findMany({ where: { user_id: ownerId, slot_id: { in: slotIds } } });
+        const byId = new Map(slots.map((s) => [s.slot_id, s]));
+        for (const x of input.classes) {
+          const slot = byId.get(x.slot_id);
+          if (!slot) throw new NotFoundError(`수업(${x.slot_id})을 찾을 수 없습니다`);
+          const res = await tx.fixedEventExclusion.createMany({
+            data: [{ exclusion_id: newId("excl"), user_id: ownerId, kind: "CLASS", ref_key: `${x.slot_id}|${x.date}`, title: slot.name, start_at: new Date(x.start), end_at: new Date(x.end) }],
+            skipDuplicates: true,
+          });
+          removed += res.count;
+        }
+        // 캘린더 일정은 busy_id 또는 이벤트 키로 고름 (이벤트 키는 다시 동기화해도 같아 열린 화면에서도 지울 수 있음)
+        const keys = [...new Set(input.calendarKeys)];
+        const rows = keys.length
+          ? await tx.calendarBusyInterval.findMany({ where: { user_id: ownerId, OR: [{ busy_id: { in: keys } }, { event_key: { in: keys } }] } })
+          : [];
+        const missing = keys.find((k) => !rows.some((r) => r.busy_id === k || r.event_key === k));
+        if (missing) throw new NotFoundError(`캘린더 일정(${missing})을 찾을 수 없습니다`);
+        for (const row of rows) {
+          // 기록 키 = 이벤트 키 + 시작 시각: Google에서 시간을 옮긴 일정은 다음 동기화 때 다시 막음
+          const refKey = `${row.event_key ?? `busy:${row.busy_id}`}@${row.start_at.toISOString()}`;
+          await tx.fixedEventExclusion.createMany({
+            data: [{ exclusion_id: newId("excl"), user_id: ownerId, kind: "CALENDAR", ref_key: refKey, title: row.title ?? "캘린더 일정", start_at: row.start_at, end_at: row.end_at }],
+            skipDuplicates: true,
+          });
+          await tx.calendarBusyInterval.delete({ where: { busy_id: row.busy_id } });
+          removed += 1;
+        }
+        return { removed };
+      });
     },
 
     // ── 날짜별 수동 불가 구간 (#145) — 한 건씩 추가·수정·삭제. 다른 날짜의 예외·주간 패턴·캘린더 일정은 그대로 ──
@@ -1194,7 +1391,8 @@ function buildRepository(db: Db, scope: Scope) {
       try {
         // 소유자 잠금 안에서 처리 — 같은 요청이 동시에 오면 두 번째는 잠금에서 기다렸다가 먼저 커밋된 기록을 보고 duplicate
         return await exclusive(ownerId, async (tx) => {
-          const prev = await tx.progressRecord.findUnique({ where: { request_id: s.request_id } });
+          // 재전송 판정은 이 사용자의 기록에서만 (#87) — 다른 사용자의 기록 내용·블록을 비교해 존재를 드러내지 않음
+          const prev = await tx.progressRecord.findFirst({ where: { request_id: s.request_id, task: courseWhere(ownerId) } });
           if (prev) {
             if (prev.task_id !== s.task_id) throw new ConflictError("같은 요청 ID가 다른 블록에 이미 쓰였습니다");
             // 재전송이 아니라 내용을 바꾼 새 응답이면 조용히 무시하지 않고 알림.
@@ -1212,6 +1410,10 @@ function buildRepository(db: Db, scope: Scope) {
           const row = await assertTaskOwned(tx, ownerId, s.task_id);
           const before = toTask(row);
           if (before.remaining_percent === 0) throw new ConflictError("이미 완료된 블록입니다 (잔여율 0)");
+          // request_id는 전역 유일 — 다른 사용자가 이미 쓴 ID면 내용은 드러내지 않고 새 ID로 보내라고만 알림 (#87).
+          // 트랜잭션 안에서는 유일 제약 위반(P2002) 뒤 이어 갈 수 없으므로 삽입 전에 확인
+          const taken = await tx.progressRecord.findUnique({ where: { request_id: s.request_id }, select: { record_id: true } });
+          if (taken) throw new RequestIdReusedError();
 
           let sessionBlockId: string | null = null;
           if (s.session_id) {
