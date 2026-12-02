@@ -108,9 +108,10 @@ describe("앱 에이전트(createSwanAgent)의 최초 과업은 규칙 기반 �
     });
     const learn = (unitId: string) => tasks.filter((t) => t.activity === "LEARN" && t.items[0]!.scope_ref.id === unitId)
       .map((t) => meta.find((m) => m.task_id === t.task_id)!.estimated_minutes);
-    expect(learn(a!.unit_id)).toEqual([50, 40]);
+    // 금융공학 중요도 높음(기준 50분, #227): 3주 75→80분(40+40), 1주 25→30분, 2주 50분
+    expect(learn(a!.unit_id)).toEqual([40, 40]);
     expect(learn(b!.unit_id)).toEqual([30]);
-    expect(learn(c!.unit_id)).toEqual([60]);
+    expect(learn(c!.unit_id)).toEqual([50]);
     await expect(createSwanAgent({}).buildInitialTasks(ctx, { intensity: "FOCUSED", unit_workloads: [{ unit_id: a!.unit_id, weeks: -1 }] }))
       .rejects.toBeInstanceOf(AgentInputError);
   });
