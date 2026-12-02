@@ -43,7 +43,7 @@ enum ScopeKind {
 
 // ───────────────────────── 구현 가정: 사용자 ─────────────────────────
 
-// 구현 가정: 로그인 없이 임시 데모 사용자 한 명으로 구분 (Google 로그인 여부는 팀 결정 대기)
+// 로그인 계정(#87, user_credential)마다 한 행. 로컬 개발은 로그인 없는 데모 사용자 한 명도 씀
 model AppUser {
   user_id        String                   @id
   display_name   String

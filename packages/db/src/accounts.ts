@@ -37,10 +37,18 @@ export function createAccountStore(db: Db) {
       return db.userCredential.findUnique({ where: { login_id: loginId }, select: { user_id: true, password_hash: true, locked_until: true } });
     },
 
-    /** 비밀번호가 틀림: 횟수를 늘리고, max번째면 lockUntil까지 잠그고 횟수를 0으로 */
-    async recordFailure(userId: string, max: number, lockUntil: Date): Promise<void> {
-      const { failed_count } = await db.userCredential.update({ where: { user_id: userId }, data: { failed_count: { increment: 1 } }, select: { failed_count: true } });
-      if (failed_count >= max) await db.userCredential.update({ where: { user_id: userId }, data: { failed_count: 0, locked_until: lockUntil } });
+    /**
+     * 비밀번호를 확인하기 **전에** 시도 한 번을 예약함. 잠겨 있으면 false.
+     * 한 UPDATE 안에서 "잠기지 않았는지 확인 + 횟수 올리기 + max번째면 잠그기"를 함께 해, 요청을 동시에 많이 보내도
+     * 잠기기 전에 확인받는 시도가 max번을 넘지 않음. 성공하면 startSession이 횟수와 잠금을 지움. 잠금이 풀린 뒤 첫 시도는 1부터 셈.
+     */
+    async reserveAttempt(userId: string, now: Date, max: number, lockUntil: Date): Promise<boolean> {
+      const count = await db.$executeRaw`
+        UPDATE "user_credential" SET
+          "failed_count" = CASE WHEN "locked_until" IS NULL THEN "failed_count" + 1 ELSE 1 END,
+          "locked_until" = CASE WHEN "locked_until" IS NULL AND "failed_count" + 1 >= ${max} THEN ${lockUntil}::timestamptz ELSE NULL END
+        WHERE "user_id" = ${userId} AND ("locked_until" IS NULL OR "locked_until" <= ${now}::timestamptz)`;
+      return count === 1;
     },
 
     /** 로그인 성공: 실패 기록을 지우고 세션을 만듦. 그 사용자의 만료된 세션도 정리 */

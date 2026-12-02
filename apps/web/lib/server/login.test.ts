@@ -81,6 +81,13 @@ describe.skipIf(!testDbUrl)("가입·로그인·세션 (테스트 DB)", () => {
     expect((await db.userCredential.findUnique({ where: { login_id: "t87_lock" } }))!.failed_count).toBe(0);
   });
 
+  it("틀린 비밀번호를 동시에 40번 보내도 확인받는 시도는 10번뿐이고 나머지는 잠김 (#258 리뷰)", async () => {
+    await signup(store, body("t87_par", "beta-2026-code"), now, env);
+    const codes = await Promise.all(Array.from({ length: 40 }, () => codeOf(login(store, { login_id: "t87_par", password: "nope" }, now))));
+    expect(codes.filter((c) => c === "INVALID_LOGIN")).toHaveLength(LOGIN_RULES.maxFailures);
+    expect(codes.filter((c) => c === "LOGIN_LOCKED")).toHaveLength(30);
+  });
+
   it("세션은 30일 뒤·로그아웃·비밀번호 재설정 뒤에 쓸 수 없다", async () => {
     const a = await signup(store, body("t87_s", "beta-2026-code"), now, env);
     expect(await store.sessionUser(tokenHash(a.token), later(30 * 24 * 60))).toBeNull();

@@ -80,14 +80,14 @@ export async function login(store: AccountStore, body: z.output<typeof LoginBody
     await wasteVerify(body.password);
     throw invalid();
   }
-  if (cred.locked_until && cred.locked_until > now) {
-    const wait = Math.ceil((cred.locked_until.getTime() - now.getTime()) / 1000);
+  // 확인 전에 시도를 먼저 예약 — 동시에 많이 보내 잠금을 피하는 것을 막음 (#258 리뷰)
+  const lockUntil = new Date(now.getTime() + LOGIN_RULES.lockMinutes * 60_000);
+  if (!(await store.reserveAttempt(cred.user_id, now, LOGIN_RULES.maxFailures, lockUntil))) {
+    const until = (await store.findCredential(body.login_id))?.locked_until ?? lockUntil;
+    const wait = Math.max(1, Math.ceil((until.getTime() - now.getTime()) / 1000));
     throw new AuthError("LOGIN_LOCKED", 429, `비밀번호를 여러 번 틀려 잠시 잠겼어요. ${Math.ceil(wait / 60)}분 뒤에 다시 시도해 주세요`, wait);
   }
-  if (!(await verifyPassword(body.password, cred.password_hash))) {
-    await store.recordFailure(cred.user_id, LOGIN_RULES.maxFailures, new Date(now.getTime() + LOGIN_RULES.lockMinutes * 60_000));
-    throw invalid();
-  }
+  if (!(await verifyPassword(body.password, cred.password_hash))) throw invalid();
   return { user: { user_id: cred.user_id, login_id: body.login_id }, ...(await openSession(store, cred.user_id, now)) };
 }
 
