@@ -95,6 +95,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     await submitExternalSource(repo, agent, OWNER, { course_id: fresh.course_id, kind: "SYLLABUS", text: "1장 ..." });
     const bare = await repo.createCourse(OWNER, { name: "범위 없는 과목", exam_date: "2026-12-18", priority_level: "NORMAL" });
     await repo.createCourse(OWNER, { name: "시험이 지난 과목", exam_date: "2026-11-01", priority_level: "NORMAL" });
+    await repo.createCourse(OWNER, { name: "오늘 시험인 과목", exam_date: "2026-12-01", priority_level: "NORMAL" });
     const before = await repo.loadPlanData(OWNER);
     const t = planTargets(before, at("00:00"));
     expect(t.ready.map((c) => c.course_id)).toEqual([fresh.course_id]);

@@ -788,13 +788,13 @@ export async function buildInitialPlan(
 /**
  * 지금 최초 계획을 만들 수 있는 과목(ready)과, 과업이 없지만 학습범위도 없는 과목(needs_scope) (#214).
  * 다른 과목에 이미 계획이 있어도 새 과목·실라버스를 다시 올린 과목만 골라 계획을 만들 수 있게 화면이 씀.
- * 구현 가정: 시험일이 지난 과목(한국 날짜)은 배정할 자리가 없어 제안하지 않음.
+ * 구현 가정: 시험 당일이거나 지난 과목(한국 날짜)은 배정할 자리가 없어(기한 = 시험일 0시) 제안하지 않음.
  */
 export function planTargets(plan: PlanData, now: Date = new Date()): { ready: Course[]; needs_scope: Course[] } {
   const planned = new Set(plan.tasks.map((t) => t.course_id));
   const courseOfChapter = new Map(plan.chapters.map((ch) => [ch.chapter_id, ch.course_id]));
   const scoped = new Set(plan.units.map((u) => courseOfChapter.get(u.chapter_id)));
-  const open = plan.courses.filter((c) => !planned.has(c.course_id) && c.exam_date >= kstDate(now.getTime()));
+  const open = plan.courses.filter((c) => !planned.has(c.course_id) && c.exam_date > kstDate(now.getTime()));
   return { ready: open.filter((c) => scoped.has(c.course_id)), needs_scope: open.filter((c) => !scoped.has(c.course_id)) };
 }
 

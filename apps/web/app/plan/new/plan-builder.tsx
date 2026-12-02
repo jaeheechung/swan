@@ -370,10 +370,13 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
     run(async () => {
       // 학습범위가 있고 과업이 없는 과목만 (#214) — 범위 없는 과목이 섞여 있어도 나머지는 만들 수 있게
       const made = targets.ready.map((c) => c.name);
-      await api("/api/plan", { method: "POST", body: { course_ids: targets.ready.map((c) => c.course_id) } });
-      const [r, t] = await Promise.all([api<{ schedule: ScheduleView }>("/api/schedule"), api<PlanTargets>("/api/plan")]);
-      setTargets(t);
-      setSchedule(r.schedule);
+      try {
+        await api("/api/plan", { method: "POST", body: { course_ids: targets.ready.map((c) => c.course_id) } });
+        setSchedule((await api<{ schedule: ScheduleView }>("/api/schedule")).schedule);
+      } finally {
+        // 실패해도(다른 탭에서 먼저 만든 경우 등) 만들 수 있는 과목을 다시 읽어 같은 409가 반복되지 않게
+        await api<PlanTargets>("/api/plan").then(setTargets).catch(() => undefined);
+      }
       return `${made.join(", ")} 계획을 만들었어요`;
     });
 
@@ -755,14 +758,21 @@ function PlanResult({ schedule, targets, courses, busy, ai, onCreate }: { schedu
   const needsScope = targets.needs_scope.length > 0 && (
     <p className="small muted" style={{ marginTop: 10 }}>{targets.needs_scope.map((c) => c.name).join(", ")}: 학습 범위가 없어 빠져요. 2단계에서 실라버스를 올려 주세요.</p>
   );
-  // 과업이 하나도 없을 때만 첫 화면. 배정이 0개라도 만들 과목이 없으면(모두 완료·보류) 아래 결과 화면을 보여 줌
-  if (schedule.blocks.length === 0 && (targets.ready.length > 0 || schedule.holds.length === 0))
+  // 배정도 보류도 없고 만들 과목도 없음: 과목이 없거나, 학습 범위가 없거나, 시험이 모두 지났거나, 과업을 모두 마친 경우
+  if (schedule.blocks.length === 0 && schedule.holds.length === 0 && targets.ready.length === 0)
+    return (
+      <div className="empty">
+        <strong>지금 새로 만들 계획이 없어요</strong>
+        {needsScope || <p>{courses.length === 0 ? "1단계에서 과목을 먼저 추가해 주세요." : "시험일이 오늘이거나 지난 과목이거나, 과업을 모두 마친 상태예요. 새 과목을 추가하거나 시험일을 확인해 주세요."}</p>}
+      </div>
+    );
+  if (schedule.blocks.length === 0 && targets.ready.length > 0)
     return (
       <div className="empty">
         <strong>돌을 만들 준비가 됐어요</strong>
         <p>학습 범위가 있고 아직 계획이 없는 과목으로 블록을 만들고, 한 주 시간표의 빈 시간에 놓아요.</p>
         {ai === "mock" && <p className="small">지금은 서비스 AI 대신 규칙 기반 예시로 만들어요.</p>}
-        <button className="primary lg" disabled={busy || targets.ready.length === 0} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
+        <button className="primary lg" disabled={busy} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
         {needsScope}
       </div>
     );
