@@ -31,7 +31,7 @@ export async function recentStudyHistory(repo: HistoryReader, ownerId: string, n
   const at = now.getTime();
   for (let lookback = 4 * HOUR; ; lookback *= 2) {
     const from = at - lookback;
-    const history = await repo.listStudyHistory(ownerId, new Date(from), now, { staleBefore: new Date(at - STALE_SESSION_MINUTES * 60_000) });
+    const history = await repo.listStudyHistory(ownerId, new Date(from), now, { staleAfterMs: STALE_SESSION_MINUTES * 60_000 });
     const recent: History = [];
     let edge = at;
     for (const b of history.sort((a, b) => b.end - a.end)) {

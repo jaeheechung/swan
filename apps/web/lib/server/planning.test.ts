@@ -97,6 +97,12 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     expect(await past("2026-12-01T19:00:00.000Z")).toEqual([]);
     // 60분 뒤: 아직 공부 중 → 09:00~10:00이 이력
     expect(await past("2026-12-01T10:00:00.000Z")).toEqual([expect.objectContaining({ course_id: task.course_id, start: "2026-12-01T09:00:00.000Z", end: "2026-12-01T10:00:00.000Z" })]);
+    // 다음 날 돌아와 종료를 눌러도 10시간 공부한 것으로 남지 않음
+    const [open] = await repo.listActiveSessions(OWNER);
+    expect(open).toBeDefined();
+    const sessionId = (await repo.getActiveSession(OWNER, task.task_id))!.session_id;
+    await repo.applyTimerEvent(OWNER, sessionId, "END", "2026-12-01T19:00:00Z");
+    expect(await past("2026-12-01T19:05:00.000Z")).toEqual([]);
   });
 
   describe("기출 이름 직접 입력 (F03, #228)", () => {
