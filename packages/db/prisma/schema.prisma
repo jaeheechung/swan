@@ -109,6 +109,8 @@ model Course {
   /// 구현 가정(#146): DB 전용 시험 종료 시각 (공통 Course에는 없음). 학생이 과목 등록·수정 때 선택 입력,
   /// 한국 시각 날짜가 exam_date와 같아야 함. null이면 종료 시각 미확인 → 스케줄러에 넘기지 않음
   exam_end_at    DateTime?     @db.Timestamptz(3)
+  /// 시험 시작 시각 (#146, DB 전용 · 화면 표시용). 종료 시각이 있을 때만 있음. 배정을 비우는 기준은 종료 시각
+  exam_start_at  DateTime?     @db.Timestamptz(3)
 
   /// 구현 가정: DB 전용 소유자 열 (공통 스키마에는 없음)
   owner_id   String

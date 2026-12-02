@@ -70,6 +70,15 @@ export function assertExamEndOnExamDate(examDate: string, examEnd: Date | null):
   }
 }
 
+/** 시험 시작 시각 검사 (#146): 종료 시각이 있어야 하고, 시험일 0시(KST)부터 종료 시각 전까지 */
+export function assertExamStart(examDate: string, examStart: Date | null, examEnd: Date | null): void {
+  if (examStart === null) return;
+  const fail = (message: string) => new z.ZodError([{ code: "custom", path: ["exam_start_at"], message, input: examStart.toISOString() }]);
+  if (examEnd === null) throw fail("시험 시작 시각을 적으려면 종료 시각도 함께 적어야 합니다");
+  if (examStart >= examEnd) throw fail("시험 시작 시각은 종료 시각보다 빨라야 합니다");
+  if (examStart.getTime() < Date.parse(`${examDate}T00:00:00+09:00`)) throw fail(`시험 시작 시각은 한국 시각으로 시험일(${examDate}) 안이어야 합니다`);
+}
+
 /** DB의 exam_end_at → 응답용 UTC ISO 문자열(없으면 null) */
 export const toExamEnd = (d: Date | null): string | null => (d ? d.toISOString() : null);
 

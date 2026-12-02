@@ -10,7 +10,7 @@ import { ACTIVITY_LABEL, formatDayKey, formatTime, formatWeekday, minutesBetween
 import { type FixedEvent, segmentOn } from "@/lib/shared/fixed-schedule";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../stone";
-import { useCourseColor } from "../course-colors";
+import { useCourseColors } from "../course-colors";
 
 export type Block = ScheduleView["blocks"][number];
 
@@ -50,7 +50,7 @@ export interface WeekTimelineProps {
 }
 
 export default function WeekTimeline({ days, blocks, fixed, courses, todayKey, pxPerHour, linkTasks, editing, selected, onToggleFixed, dayExtra }: WeekTimelineProps) {
-  const courseColor = useCourseColor();
+  const { color: courseColor, examTime } = useCourseColors();
   const [h0, h1] = axisFor(days, blocks, fixed);
   const height = (h1 - h0) * pxPerHour;
   const y = (min: number) => ((min - h0 * 60) / 60) * pxPerHour;
@@ -94,7 +94,7 @@ export default function WeekTimeline({ days, blocks, fixed, courses, todayKey, p
                 <span className="num">{day === todayKey ? "오늘" : formatDayKey(day)}</span>
               </span>
               {exams.map((c) => (
-                <span key={c.course_id} className="wk-exam"><span className="dot" style={{ background: courseColor(c.course_id) }} />{c.name} 시험</span>
+                <span key={c.course_id} className="wk-exam"><span className="dot" style={{ background: courseColor(c.course_id) }} />{c.name} 시험{examTime(c.course_id) && <span className="num"> {examTime(c.course_id)}</span>}</span>
               ))}
               {dayExtra?.(day)}
             </div>
