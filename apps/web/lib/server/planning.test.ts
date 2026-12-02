@@ -20,6 +20,7 @@ import {
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
   addCourseExam,
+  planTargets,
   examAsProblemSet,
   examOptions,
   listCourseExams,
@@ -87,6 +88,23 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       { start: "2026-12-02T09:00:00Z", end: "2026-12-02T15:00:00Z" },
     ]);
     initial = await buildInitialPlan(repo, agent, OWNER, undefined, at("00:00"));
+  });
+
+  it("다른 과목에 계획이 있어도, 학습범위가 있고 과업이 없는 과목만 골라 계획을 만든다 — 기존 과업은 그대로 (#214)", async () => {
+    const fresh = await repo.createCourse(OWNER, { name: "미적분학2", exam_date: "2026-12-18", priority_level: "NORMAL" });
+    await submitExternalSource(repo, agent, OWNER, { course_id: fresh.course_id, kind: "SYLLABUS", text: "1장 ..." });
+    const bare = await repo.createCourse(OWNER, { name: "범위 없는 과목", exam_date: "2026-12-18", priority_level: "NORMAL" });
+    await repo.createCourse(OWNER, { name: "시험이 지난 과목", exam_date: "2026-11-01", priority_level: "NORMAL" });
+    const before = await repo.loadPlanData(OWNER);
+    const t = planTargets(before, at("00:00"));
+    expect(t.ready.map((c) => c.course_id)).toEqual([fresh.course_id]);
+    expect(t.needs_scope.map((c) => c.course_id)).toEqual([bare.course_id]);
+
+    await buildInitialPlan(repo, agent, OWNER, t.ready.map((c) => c.course_id), at("00:00"));
+    const after = await repo.loadPlanData(OWNER);
+    expect(after.tasks.filter((x) => x.course_id !== fresh.course_id)).toEqual(before.tasks);
+    expect(after.tasks.some((x) => x.course_id === fresh.course_id)).toBe(true);
+    expect(planTargets(after, at("00:00")).ready).toEqual([]);
   });
 
   describe("기출 이름 직접 입력 (F03, #228)", () => {
