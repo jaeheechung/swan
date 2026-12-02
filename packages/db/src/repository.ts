@@ -1181,9 +1181,11 @@ function buildRepository(db: Db, scope: Scope) {
     async updateGoogleCalendarConnection(
       ownerId: string,
       patch: { access_token?: string; access_expires_at?: string; last_synced_at?: string; refresh_token?: string },
+      /** 이때 만든 연결일 때만 (그사이 다른 계정으로 다시 연결했으면 옛 토큰으로 덮지 않음, #241) */
+      connectedAt?: string,
     ): Promise<void> {
       await c.googleCalendarConnection.updateMany({
-        where: { user_id: ownerId },
+        where: { user_id: ownerId, ...(connectedAt ? { connected_at: new Date(connectedAt) } : {}) },
         data: {
           // 갱신 때 Google이 새 refresh_token을 주면(rotation) 바꿔 저장
           ...(patch.refresh_token !== undefined ? { refresh_token: patch.refresh_token } : {}),
