@@ -32,7 +32,7 @@ export type TaskBlockMeta = z.infer<typeof TaskBlockMeta>;
  * 구현 가정(#109 결정 전): 제안 문구 "핵심 위주 / 기본 / 반복 강화" → FOCUSED / STANDARD / REINFORCED, 기본값 STANDARD.
  *  - 적용 범위: 최초 계획 요청 한 번에 하나(요청의 대상 과목 전체에 같은 값). 과목별 선택은 #109 결정 후
  *  - 저장하지 않음: 이번 생성 요청에만 쓰고 DB·재계획에는 남기지 않음
- *  - 과목 중요도(priority_level)와 별개 — 중요도는 스케줄링 우선순위로만 씀
+ *  - 과목 중요도(priority_level)와 별개 — 중요도는 스케줄링 우선순위와 중단원 학습 기준 시간(#227: 낮음 30·보통 40·높음 50분)에 씀
  * 강도별 생성 정책(필수 활동 유지, 단계별 추가 인출·복습과 상한)은 #114. TODO(LLM 파트)
  */
 export const StudyIntensity = z.enum(["FOCUSED", "STANDARD", "REINFORCED"]);
