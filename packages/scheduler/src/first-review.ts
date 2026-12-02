@@ -16,7 +16,7 @@ function compare(left: number[], right: number[]) {
 
 /** Reserve course coverage first, then choose which of the remaining reviews to place. */
 export function reserveReviewRounds(input: ScheduleInput, allocate: SchedulePass,
-  space: (plan: ScheduleResult) => ScheduleResult): ScheduleResult {
+  space: (plan: ScheduleResult) => ScheduleResult, searchReservations = true): ScheduleResult {
   const initial = allocate();
   const courses = new Map(input.courses.map(c => [c.course_id, c]));
   const pending = input.tasks.filter(t => t.remaining_percent > 0);
@@ -95,7 +95,8 @@ export function reserveReviewRounds(input: ScheduleInput, allocate: SchedulePass
     if (compare(score, bestScore) > 0) { best = plan; bestScore = score; }
   }
   const assigned = idsOf(best);
-  if (reviews.every(t => assigned.has(t.task_id))) return best;
+  // #230 하루 상한을 둔 시도는 보류가 생기면 버려지므로 자리 예약 탐색을 생략한다.
+  if (!searchReservations || reviews.every(t => assigned.has(t.task_id))) return best;
 
   // At each course deadline keep the best feasible portfolio per reservation duration.
   // Earlier courses cannot consume time twice. Durations include every unfinished R1 needed by an R2.

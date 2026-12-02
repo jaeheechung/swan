@@ -1,7 +1,11 @@
-// F01 과목 수정·삭제: PATCH /api/courses/:courseId {name?, exam_date?, priority_level?} / DELETE /api/courses/:courseId
-// 둘 다 → { course, replanned, schedule } (DELETE의 course는 지운 과목)
+// F01 과목 수정·삭제: PATCH /api/courses/:courseId {name?, exam_date?, priority_level?, exam_end_at?: ISO | null}
+//   → { course, exam_end_at, replanned, schedule } / DELETE /api/courses/:courseId → { course, replanned, schedule }
+// (DELETE의 course는 지운 과목)
 // 시험일·중요도가 실제로 바뀌고 그 과목에 블록이 있으면 재계획, 이름만 바꾸면 재계획 없음(배정 ID 그대로)
-// 구현 가정: 보낸 필드만 수정(기본값 미적용), 빈 본문·알 수 없는 키·null은 400 (CourseUpdate)
+// 시험 종료 시각(#146)이 바뀌면 사용자의 어느 과목에든 블록이 있을 때 재계획 (시험일 공용 가용시간이 바뀜)
+// 구현 가정: 보낸 필드만 수정(기본값 미적용), 빈 본문·알 수 없는 키·null은 400 (CourseUpdate). exam_end_at만 null 허용(지우기).
+//   종료 시각의 한국 시각 날짜가 (바뀐) 시험일과 다르면 400 — 시험일만 바꿀 때 저장된 종료 시각이 어긋나도 400
+// 구현 가정(#146): 종료 시각이 있던 과목을 지우면 다른 과목에 블록이 있을 때 재계획 (비워 둔 시험일 시간을 다시 씀)
 // 구현 가정(이슈 #80 제안): 블록·실행 기록이 없는 과목만 삭제 — 실행 기록이 있으면 409 COURSE_HAS_RECORDS,
 //   블록만 있으면 409 COURSE_HAS_BLOCKS. 나중에 소프트 삭제로 전환 가능
 import { CourseUpdate } from "@swan/db";

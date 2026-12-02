@@ -30,6 +30,7 @@ import {
   type TimetableSource,
   ConflictError,
   type ConflictPlan,
+  type CourseCreate,
   type CourseUpdate,
   type ExternalSourceKind,
   type ExamSetRecord,
@@ -150,10 +151,15 @@ export interface ReplanInput {
  * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로, 날짜별 수동 불가 구간(#145)은 manualUnavailable로
  *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1). 에브리타임 수업(#209)도 날짜로 펼쳐 busy로 넘김.
  *   실행 중 Task는 inProgressTasks로 선행조건에 남김
+ * - examEndByCourseId(#146): 학생이 입력한 과목별 시험 종료 시각을 매번 DB에서 새로 읽어 넘김(최초 계획도 replanLocked를
+ *   거치므로 같은 값). 스케줄러가 시험일 한국 시각 0시부터 그날 가장 늦은 종료 시각까지 공용 가용시간에서 뺌(#143).
+ *   구현 가정(누락값 정책): 종료 시각이 없는 과목은 맵에서 빠짐 — 그 과목 때문에 시험일 시간을 비우지 않고(기존 동작),
+ *   예시·기본 시각을 넣지 않음. 그 과목의 학습 기한은 원래대로 시험일 0시 전. 같은 날 종료 시각이 있는 과목이 있으면
+ *   그 과목 몫의 차단은 그대로 적용됨.
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, savedWindows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples, classSlots, exclusions] = await Promise.all([
+  const [plan, meta, savedWindows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples, classSlots, exclusions, examEnds] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -167,10 +173,12 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listStudySpeedSamples(ownerId),
     r.listClassSlots(ownerId),
     r.listFixedExclusions(ownerId),
+    r.listExamEnds(ownerId),
   ]);
-  // 에브리타임 수업(#209)은 매주 반복되는 고정 일정 — 어제 ~ 마지막 시험일로 펼쳐 busy로 넘김. 날짜별로 지운 수업(#212)은 뺌
+  // 에브리타임 수업(#209)은 매주 반복되는 고정 일정 — 어제 ~ 마지막 시험일로 펼쳐 busy로 넘김. 날짜별로 지운 수업(#212)과
+  // 시험이 끝난 과목의 수업(시험일 당일 포함, #231)은 뺌
   const excludedClasses = new Set(exclusions.filter((x) => x.kind === "CLASS").map((x) => x.ref_key));
-  const classBusy = classBusyForPlanning(classSlots, nowIso, plan.courses.map((c) => c.exam_date), excludedClasses).map(({ start, end }) => ({ start, end }));
+  const classBusy = classBusyForPlanning(classSlots, nowIso, plan.courses, excludedClasses).map(({ start, end }) => ({ start, end }));
   // 구현 가정(#212): 학생이 지운 고정 일정 구간은 "빈 공간" — 칠한 공부 시간 밖이어도 그 날짜의 가용시간으로 더함
   //   (수업·약속 시간은 깨어 있는 시간이므로). 지난 구간은 스케줄러가 now로 자름
   const windows = [...savedWindows, ...exclusions.map(({ start, end }) => ({ start, end }))];
@@ -194,6 +202,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
   const input: ScheduleInput = {
     now: nowIso,
     courses: plan.courses,
+    examEndByCourseId: examEnds,
     units: plan.units,
     tasks,
     estimatedMinutes,
@@ -368,13 +377,17 @@ export async function chooseCoreConflictOption(
 /** 과목 수정·삭제 응답: 화면이 다시 조회하지 않고 갱신하도록 일정도 함께 돌려줌 */
 export interface CourseChangeResult {
   course: Course;
+  /** 시험 종료 시각 (#146, DB 전용 · UTC ISO 또는 null). 삭제 응답에는 없음 */
+  exam_end_at?: string | null;
   replanned: boolean;
   schedule: ScheduleView;
 }
 
 /**
  * 과목 수정 → 필요하면 재계획 (§4.5 재계획 트리거).
- * 구현 가정(§11 재계획 트리거 세부): 시험일·중요도 값이 실제로 바뀌었고 그 과목에 블록이 있을 때만 재계획.
+ * 구현 가정(§11 재계획 트리거 세부): 시험일·중요도·시험 종료 시각(#146) 값이 실제로 바뀌었고 그 과목에 블록이 있을 때만 재계획.
+ *  - 단 시험 종료 시각은 시험일의 공용 가용시간(#143)이라 다른 과목 배정이 바뀜 → 그 과목이 아니라 사용자의 어느 과목에든
+ *    블록이 있으면 재계획 (구현 가정)
  *  - 시험일은 배정 기한(§8.3.2, 스케줄러는 시험일 0시 UTC 전까지만 배치), 중요도는 배치 순서라 바뀌면 남은 계획을 다시 계산
  *  - 이름은 스케줄러 입력이 아니어서 재계획하지 않음 → 배정 ID 그대로 (§4.5 "메모만 수정"과 같은 원칙)
  *  - 같은 값으로 다시 보내거나 블록이 없는 과목이면 재계획하지 않음 (재계획은 앞으로의 배정 ID를 모두 바꿈)
@@ -388,25 +401,96 @@ export async function updateCourseAndReplan(
   now: Date = new Date(),
 ): Promise<CourseChangeResult> {
   return repo.runExclusive(ownerId, async (r) => {
-    const { before, course } = await r.updateCourse(ownerId, courseId, patch);
-    const affectsPlan = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
-    const replanned = affectsPlan && (await r.courseHasTasks(ownerId, courseId));
+    const { before, course, before_exam_end_at, exam_end_at } = await r.updateCourse(ownerId, courseId, patch);
+    const affectsCourse = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
+    const affectsExamDay = before_exam_end_at !== exam_end_at;
+    const replanned =
+      (affectsExamDay && (await r.hasAnyTasks(ownerId))) || (affectsCourse && (await r.courseHasTasks(ownerId, courseId)));
     const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
-    return { course, replanned, schedule };
+    return { course, exam_end_at, replanned, schedule };
+  });
+}
+
+/** 과목 등록 응답 (POST /api/courses). schedule은 재계획했을 때만 새 일정, 아니면 null(일정이 그대로라 다시 만들지 않음) */
+export interface CourseCreateResult {
+  course: Course;
+  /** 시험 종료 시각 (#146, DB 전용 · 저장된 값의 UTC ISO 또는 null) */
+  exam_end_at: string | null;
+  replanned: boolean;
+  schedule: ScheduleView | null;
+}
+
+/**
+ * 과목 등록 → 필요하면 재계획 (#146, PR #224 리뷰).
+ * 구현 가정: 새 과목에는 블록이 없지만 시험 종료 시각은 시험일의 공용 가용시간(#143)이라, 종료 시각을 넣어 등록하면
+ *   다른 과목의 기존 배정이 그 시험 시간과 겹칠 수 있음 → 수정(updateCourseAndReplan)과 같은 조건으로,
+ *   종료 시각이 있고 사용자의 어느 과목에든 블록이 있으면 같은 잠금 트랜잭션(#84)에서 재계획(실패 시 등록도 롤백).
+ *  - 종료 시각 없이 등록하면 스케줄러 입력이 바뀌지 않으므로 기존처럼 잠금·재계획 없이 저장만 함
+ *  - 블록이 하나도 없으면(최초 계획 전) 재계획하지 않음 — 최초 계획이 종료 시각을 읽음
+ */
+export async function createCourseAndReplan(repo: Repository, ownerId: string, input: CourseCreate, now: Date = new Date()): Promise<CourseCreateResult> {
+  // 저장된 값(같은 순간의 UTC ISO)으로 응답 — 입력 문자열을 그대로 돌려주지 않음
+  const exam_end_at = input.exam_end_at ? new Date(input.exam_end_at).toISOString() : null;
+  if (exam_end_at === null) return { course: await repo.createCourse(ownerId, input), exam_end_at, replanned: false, schedule: null };
+  return repo.runExclusive(ownerId, async (r) => {
+    const course = await r.createCourse(ownerId, input);
+    const replanned = await r.hasAnyTasks(ownerId);
+    return { course, exam_end_at, replanned, schedule: replanned ? await replanLocked(r, ownerId, now) : null };
   });
 }
 
 /**
  * 과목 삭제. 구현 가정(이슈 #80 제안): 블록·실행 기록이 없는 과목만 지움 (repo.deleteCourse, 아니면 409).
- * 지울 수 있는 과목에는 블록이 없어 배정·보류 후보도 없으므로 재계획하지 않음 — 재계획하면 다른 과목의
- * 앞으로의 배정 ID만 바뀜. 응답 형식은 수정과 맞추고 replanned는 항상 false.
+ * 지울 수 있는 과목에는 블록이 없어 배정·보류 후보도 없으므로 보통은 재계획하지 않음 — 재계획하면 다른 과목의
+ * 앞으로의 배정 ID만 바뀜. 응답 형식은 수정과 맞춤.
+ * 구현 가정(#146, PR #224 리뷰): 지운 과목에 시험 종료 시각이 있었고 사용자의 다른 과목에 블록이 있으면 같은 잠금
+ *   트랜잭션에서 재계획 — 그 시험 때문에 비워 둔 시험일 시간(#143)을 다른 과목이 다시 쓸 수 있게 함. 그 밖에는 replanned false.
  * 학습범위가 없는 과목을 지우면 최초 계획(POST /api/plan)의 "학습범위가 없는 과목" 409가 풀림 (#77 보류 항목).
  */
 export async function deleteCourse(repo: Repository, ownerId: string, courseId: string, now: Date = new Date()): Promise<CourseChangeResult> {
   return repo.runExclusive(ownerId, async (r) => {
+    const hadExamEnd = Object.hasOwn(await r.listExamEnds(ownerId), courseId);
     const course = await r.deleteCourse(ownerId, courseId);
-    return { course, replanned: false, schedule: await getScheduleView(r, ownerId, now) };
+    // 지운 과목에는 블록이 없었으므로 남은 블록은 모두 다른 과목 것
+    const replanned = hadExamEnd && (await r.hasAnyTasks(ownerId));
+    const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
+    return { course, replanned, schedule };
   });
+}
+
+// ───────────────────────── F02 학습범위 직접 고치기 (#229) ─────────────────────────
+
+export interface CourseScope {
+  chapters: Chapter[];
+  units: StudyUnit[];
+  problemSets: ProblemSet[];
+  questions: QuestionItem[];
+}
+
+/** 한 과목의 학습범위(대단원·중단원)와 문제 자료만 골라냄 */
+export function courseScopeOf(plan: PlanData, courseId: string): CourseScope {
+  const chapters = plan.chapters.filter((ch) => ch.course_id === courseId);
+  const ids = new Set(chapters.map((ch) => ch.chapter_id));
+  const problemSets = plan.problemSets.filter((p) => p.course_id === courseId);
+  const setIds = new Set(problemSets.map((p) => p.problem_set_id));
+  return { chapters, units: plan.units.filter((u) => ids.has(u.chapter_id)), problemSets, questions: plan.questions.filter((q) => setIds.has(q.problem_set_id)) };
+}
+
+/** 저장된 학습범위 조회 — 계획 만들기 2단계를 다시 열어도 해석 결과를 보고 고칠 수 있게. 다른 사용자의 과목이면 404 */
+export async function getCourseScope(repo: Repository, ownerId: string, courseId: string): Promise<CourseScope> {
+  await repo.getCourse(ownerId, courseId);
+  return courseScopeOf(await repo.loadPlanData(ownerId), courseId);
+}
+
+/** 대단원·중단원 이름 바꾸기. ID는 그대로라 계획이 있어도 재계획하지 않음(과업 이름은 단원 이름에서 다시 만들어짐) */
+export async function renameCourseScope(repo: Repository, ownerId: string, courseId: string, input: { kind: "CHAPTER" | "UNIT"; id: string; name: string }): Promise<CourseScope> {
+  return courseScopeOf(await repo.renameScope(ownerId, courseId, input), courseId);
+}
+
+/** 대단원·중단원 지우기. 계획(블록)·실행 기록이 있는 과목이면 409 (구현 가정 — 이슈 #229) */
+export async function deleteCourseScope(repo: Repository, ownerId: string, courseId: string, input: { kind: "CHAPTER" | "UNIT"; id: string }): Promise<CourseScope & { removed: { chapters: number; units: number; questions: number; problemSets: number } }> {
+  const r = await repo.deleteScope(ownerId, courseId, input);
+  return { ...courseScopeOf(r.plan, courseId), removed: r.removed };
 }
 
 // ───────────────────────── F03 기출 이름 직접 입력 (#228) ─────────────────────────
@@ -560,19 +644,28 @@ export async function submitSyllabusUpload(
   ownerId: string,
   input: { course_id: string } & ReadSyllabusInput,
 ): Promise<SourceSubmitResult> {
-  const { course, ctx } = await prepareSourceReplacement(repo, ownerId, input.course_id, "SYLLABUS");
+  const { course, ctx, removed } = await prepareSourceReplacement(repo, ownerId, input.course_id, "SYLLABUS");
   await preflightAgent(agent, "readSyllabus");
-  const source_id = await repo.saveSyllabusUpload(ownerId, course.course_id, {
-    files: input.files.map((f) => ({
-      name: f.name,
-      mime_type: f.mime_type,
-      size_bytes: f.data.byteLength,
-      sha256: createHash("sha256").update(f.data).digest("hex"),
-    })),
-    text: input.text,
-    exam_scope: input.exam_scope,
-  });
-  const out = await agent.readSyllabus(course, { files: input.files, text: input.text, exam_scope: input.exam_scope }, ctx);
+  const files = input.files.map((f) => ({
+    name: f.name,
+    mime_type: f.mime_type,
+    size_bytes: f.data.byteLength,
+    sha256: createHash("sha256").update(f.data).digest("hex"),
+  }));
+  // #187 결정성: 지금 저장된 학습범위를 만든 원본과 내용(파일 SHA-256·텍스트·시험범위)이 같으면 그 대단원 묶음을 넘겨,
+  // 원문에 대단원이 없어 LLM이 묶어야 할 때도 같은 파일 → 같은 대단원이 되게 함 (agent가 중단원 이름·순서가 같을 때만 씀)
+  const last = await repo.latestSyllabusSource(ownerId, course.course_id);
+  const norm = (v: string | null | undefined) => v?.trim() || null;
+  const sameContent =
+    !!last && last.kind === "SYLLABUS" && last.files.join(",") === files.map((f) => f.sha256).join(",") &&
+    norm(last.text) === norm(input.text) && norm(last.exam_scope) === norm(input.exam_scope);
+  const previous = sameContent && removed.units.length ? groupingOf(removed) : undefined;
+  const source_id = await repo.saveSyllabusUpload(ownerId, course.course_id, { files, text: input.text, exam_scope: input.exam_scope });
+  const out = await agent.readSyllabus(
+    course,
+    { files: input.files, text: input.text, exam_scope: input.exam_scope, ...(previous ? { previous } : {}) },
+    ctx,
+  );
   return saveSyllabusResult(repo, ownerId, course, "SYLLABUS", source_id, out);
 }
 
@@ -587,7 +680,17 @@ async function prepareSourceReplacement(repo: Repository, ownerId: string, cours
   const examIds = new Set((await repo.listExamSets(ownerId)).filter((e) => e.course_id === course.course_id).map((e) => e.problem_set_id));
   const { removed, kept } = splitForReplacement(plan, course.course_id, kind, examIds);
   if (hasReplacementTargets(removed)) assertSourceReplaceable(await repo.courseActivity(ownerId, course.course_id));
-  return { course, ctx: contextOf(kept) };
+  return { course, ctx: contextOf(kept), removed };
+}
+
+/** 저장된 대단원·중단원 → 이름 묶음 (중단원 표시 순서대로, 대단원은 첫 중단원 순서대로) */
+function groupingOf(rows: { chapters: Chapter[]; units: StudyUnit[] }): { chapters: { name: string; units: string[] }[] } {
+  const units = [...rows.units].sort((a, b) => a.display_order - b.display_order);
+  const chapters = rows.chapters
+    .map((c) => ({ c, us: units.filter((u) => u.chapter_id === c.chapter_id) }))
+    .filter((x) => x.us.length)
+    .sort((a, b) => a.us[0]!.display_order - b.us[0]!.display_order);
+  return { chapters: chapters.map((x) => ({ name: x.c.name, units: x.us.map((u) => u.name) })) };
 }
 
 /** 자료 제출 공통 ③: 실라버스 계열 해석 결과를 잠금 안에서 교체 저장하고 응답을 만듦 (텍스트·파일 공용) */

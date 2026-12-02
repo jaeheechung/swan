@@ -59,6 +59,23 @@ export class SourceNotReplaceableError extends ConflictError {
   }
 }
 /**
+ * 학습범위(대단원·중단원) 삭제 거부 (F02, #229) → API는 409, code를 그대로 응답 코드로 씀.
+ * 구현 가정: 블록·실행 기록이 있는 과목은 단원을 지우지 않음 — 과업의 선행조건·범위가 그 단원을 가리킬 수 있어서.
+ * 판정은 과목 삭제(#80)·자료 교체(#83)와 같음(실행 기록 먼저 → 블록). 이름 바꾸기는 ID가 그대로라 막지 않음.
+ */
+export class ScopeNotDeletableError extends ConflictError {
+  constructor(
+    public readonly code: "COURSE_HAS_RECORDS" | "COURSE_HAS_BLOCKS",
+    public readonly counts: CourseActivityCounts,
+  ) {
+    super(
+      code === "COURSE_HAS_RECORDS"
+        ? "실행 기록(타이머 세션·수행률)이 있는 과목은 단원을 지울 수 없습니다"
+        : "블록(계획)이 있는 과목은 단원을 지울 수 없습니다",
+    );
+  }
+}
+/**
  * 기출 직접 입력·지우기 거부 (F03, #228) → API는 409, code를 그대로 응답 코드로 씀.
  * 구현 가정: 최초 계획이 이미 있는 과목은 기출을 더하거나 지우지 않음 — 기출문제풀이 과업은 최초 계획에서만 생기므로.
  */
