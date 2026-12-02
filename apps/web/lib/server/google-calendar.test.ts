@@ -39,7 +39,10 @@ describe("google-calendar 순수 함수", () => {
     expect(decryptToken(stored, TOKEN_KEY)).toBe("rt-secret");
     expect(decryptToken(stored, Buffer.alloc(32, 1))).toBeNull();
     expect(decryptToken("rt-secret", TOKEN_KEY)).toBeNull();
-    expect(decryptToken(`${stored.slice(0, -2)}xx`, TOKEN_KEY)).toBeNull();
+    // 마지막 바이트를 뒤집어 손상시킴 (글자를 정해 바꾸면 가끔 원래와 같은 값이 되어 테스트가 흔들림)
+    const bytes = Buffer.from(stored.slice("v1:".length), "base64url");
+    bytes[bytes.length - 1]! ^= 1;
+    expect(decryptToken(`v1:${bytes.toString("base64url")}`, TOKEN_KEY)).toBeNull();
     expect(parseTokenKey(undefined)).toBeNull();
   });
 
