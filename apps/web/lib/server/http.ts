@@ -21,6 +21,7 @@ import {
 import { z } from "zod";
 import { AgentRateLimitError } from "./agent-guard";
 import { UnauthenticatedError } from "./auth";
+import { isDbBusy, logServerError, newErrorRef } from "./error-log";
 import { AuthError } from "./login";
 import { EverytimeError } from "./everytime";
 import { GoogleCalendarError } from "./google-calendar";
@@ -80,9 +81,17 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof EverytimeError) return fail(e.status, `EVERYTIME_${e.code}`, e.message);
   // Google 캘린더(#210): 설정·연결 없음 409, 권한 만료 401(다시 연결), Google 응답 문제 502
   if (e instanceof GoogleCalendarError) return fail(e.status, `GOOGLE_${e.code}`, e.message);
-  console.error("[api] 처리하지 못한 에러", e);
-  return fail(500, "INTERNAL", "서버 오류가 발생했습니다");
+  // 처리하지 못한 오류 (#239): 참조 번호를 응답에 담고, handler()가 같은 번호로 기록함
+  const ref = newErrorRef();
+  const res = isDbBusy(e)
+    ? Response.json({ error: { code: "BUSY", message: `지금 요청이 몰려 처리하지 못했어요. 잠시 뒤 다시 시도해 주세요 (오류 번호 ${ref})`, ref } }, { status: 503, headers: { "retry-after": "5" } })
+    : Response.json({ error: { code: "INTERNAL", message: `서버 오류가 발생했습니다. 계속되면 SWAN 팀에 오류 번호 ${ref}를 알려 주세요`, ref } }, { status: 500 });
+  res.headers.set(ERROR_REF_HEADER, ref);
+  return res;
 }
+
+/** 처리하지 못한 오류의 참조 번호를 담는 응답 헤더 */
+export const ERROR_REF_HEADER = "x-swan-error-ref";
 
 /** 라우트 핸들러를 감싸 에러를 공통 형식으로 돌려줍니다 */
 export function handler<C>(fn: (req: Request, ctx: C) => Promise<Response>) {
@@ -90,7 +99,10 @@ export function handler<C>(fn: (req: Request, ctx: C) => Promise<Response>) {
     try {
       return await fn(req, ctx);
     } catch (e) {
-      return toErrorResponse(e);
+      const res = toErrorResponse(e);
+      const ref = res.headers.get(ERROR_REF_HEADER);
+      if (ref) await logServerError(req, e, ref, res.status);
+      return res;
     }
   };
 }
