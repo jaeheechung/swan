@@ -62,6 +62,20 @@ describe.skipIf(!testDbUrl)("과목 API 시험 종료 시각 (#146)", () => {
     expect(await repo.listExamEnds(OWNER)).toEqual({});
   });
 
+  it("먼 미래 시험일(오타)은 등록·수정 모두 400이고 저장하지 않는다 (#233)", async () => {
+    const before = ((await (await GET(new Request("http://localhost"), undefined as never)).json()) as { courses: unknown[] }).courses;
+    for (const exam_date of ["2999-12-14", "9999-12-31"]) {
+      const r = await create({ ...AI, exam_date });
+      expect(r.status, exam_date).toBe(400);
+      expect(JSON.stringify(r.body.error)).toContain("시험일은");
+    }
+    const ok = await create(AI);
+    expect((await PATCH(json("PATCH", { exam_date: "2999-12-14" }), ctx(ok.body.course.course_id))).status).toBe(400);
+    const after = ((await (await GET(new Request("http://localhost"), undefined as never)).json()) as { courses: { exam_date: string }[] }).courses;
+    expect(after).toHaveLength(before.length + 1);
+    expect(after.some((c) => c.exam_date.startsWith("2999"))).toBe(false);
+  });
+
   it("없는 날짜·시간대 없음·형식 오류·시험일과 다른 날(KST)·0시는 400이고 저장하지 않는다", async () => {
     for (const exam_end_at of [
       "2026-02-30T10:00:00+09:00",

@@ -167,7 +167,9 @@ export type SourceReplacement = z.input<typeof SourceReplacement>;
 
 const WindowInput = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
-  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
+  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다")
+  // 구현 가정(#233): 가용·불가 구간 하나는 최대 366일 — 잘못된 긴 구간 하나로 재계획이 느려지지 않게
+  .refine((w) => new Date(w.end).getTime() - new Date(w.start).getTime() <= 366 * 86_400_000, "구간 하나는 366일을 넘을 수 없습니다");
 export type WindowInput = z.input<typeof WindowInput>;
 /** 캘린더 바쁜 구간 입력 (#210): 구간 + 선택 제목·이벤트 키 */
 const CalendarBusyInput = z
