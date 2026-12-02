@@ -9,6 +9,7 @@ import Link from "next/link";
 import { type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText } from "@/lib/client/api";
 import { shiftedExamEnd } from "@/lib/shared/exam-end";
+import { examDateRange } from "@/lib/shared/exam-range";
 import {
   daysBetween,
   formatDayKey,
@@ -125,6 +126,8 @@ function windowsFromWeek(week: Week, lastExam: string | null): { start: string; 
 
 export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: Record<ExternalOutputKind, string>; syllabusLimits: SyllabusLimits; ai: "gemini" | "mock" }) {
   const { color: courseColor, refresh: refreshColors } = useCourseColors();
+  // 서버가 받는 시험일 범위를 입력란에도 (#233)
+  const { min: examMin, max: examMax } = examDateRange();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [courses, setCourses] = useState<Course[]>([]);
   const [selected, setSelected] = useState<string>("");
@@ -436,7 +439,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                       onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
                     >
                       <input required autoFocus aria-label="과목명" value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
-                      <input required type="date" aria-label="시험일" value={editing.exam_date} onChange={(e) => setEditing({ ...editing, exam_date: e.target.value })} />
+                      <input required type="date" min={examMin} max={examMax} aria-label="시험일" value={editing.exam_date} onChange={(e) => setEditing({ ...editing, exam_date: e.target.value })} />
                       <span className="row" style={{ gap: 8 }}>
                         <button type="submit" className="sm" disabled={busy || !editing.name.trim() || !editing.exam_date}>저장</button>
                         <button type="button" className="ghost small" disabled={busy} onClick={() => setEditing(null)}>취소</button>
@@ -471,7 +474,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                   }}
                 >
                   <input required placeholder="과목 추가 (예: 금융공학)" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-                  <input required type="date" aria-label="시험일" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} />
+                  <input required type="date" min={examMin} max={examMax} aria-label="시험일" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} />
                   <select aria-label="중요도" value={form.priority_level} onChange={(e) => setForm({ ...form, priority_level: e.target.value as PriorityLevel })}>
                     {(["HIGH", "NORMAL", "LOW"] as const).map((p) => <option key={p} value={p}>{PRIORITY_LABEL[p]}</option>)}
                   </select>

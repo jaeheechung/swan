@@ -829,6 +829,14 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     });
   });
 
+  it("가용 구간 하나는 366일까지 — 더 긴 구간은 거절하고 저장하지 않는다 (#233)", async () => {
+    const start = "2026-12-01T00:00:00Z";
+    const plus = (days: number, ms = 0) => new Date(Date.parse(start) + days * 86_400_000 + ms).toISOString();
+    expect(await repo.replaceAvailability(OWNER, [{ start, end: plus(366) }])).toHaveLength(1);
+    await expect(repo.replaceAvailability(OWNER, [{ start, end: plus(366, 1) }])).rejects.toThrow(z.ZodError);
+    expect((await repo.listAvailability(OWNER))[0]!.end).toBe(plus(366));
+  });
+
   describe("학습범위 이름 바꾸기·지우기 (F02, #229)", () => {
     /** 대단원 2개(ch1: u1·u2, ch2: u3) + 기출 문항 q1(u1만)·q2(u1·u3) — 블록 없음 */
     const scope = (): PlanAdditions => ({
