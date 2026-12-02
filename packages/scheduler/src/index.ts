@@ -7,6 +7,8 @@ import { reserveReviewRounds } from "./first-review";
 import { nextReview, preservesCoverage } from "./interleaving";
 import { missingFirstReviewIds, reviewAnchor, singleUnit } from "./review-target";
 import { spaceReviews } from "./review-spacing";
+import { dailyPace, paceDay } from "./daily-pace";
+import { levelFinalReviews } from "./review-leveling";
 import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
 import { MAX_BLOCK_MINUTES, STEP, relevantStudyBlocks, StudyTimeline, type PreservedStudyBlock } from "./study-limits";
 
@@ -84,30 +86,50 @@ export function schedule(input: ScheduleInput): ScheduleResult {
   const prepared = { ...input, preservedStudyBlocks, tasks: input.tasks.filter(t => !blocked.has(t.task_id)), windows: windows.map(w => ({
     start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString(),
   })) };
-  const base = resolveCoreConflicts(prepared, (promote, defer) => {
-    const normal = allocateInOrder(prepared, undefined, promote, defer);
-    if (!prepared.units?.length) return normal;
-    const rotated = allocateInOrder(prepared, undefined, promote, defer, true);
-    return preservesCoverage(prepared.tasks, normal.blocks, rotated.blocks) ? rotated : normal;
-  });
-  const finish = (plan: SchedulePlan) => {
-    const result = reserveReviewRounds(
-      prepared,
-      order => order ? allocateInOrder(prepared, order) : plan,
-      ordinary => spaceReviews(prepared, ordinary, single => allocateInOrder(single)),
-    );
-    return { ...result, unplaced: [...result.unplaced, ...[...blocked].map(task_id => ({ task_id, reason: "PREREQUISITE" as const }))] };
+  const run = (pace?: number): ScheduleResult => {
+    if (pace !== undefined) {
+      // 상한을 둔 첫 배치에서 이미 보류가 생기면 이 시도는 버려지므로 더 계산하지 않는다.
+      const probe = allocateInOrder(prepared, undefined, undefined, undefined, false, pace);
+      if (probe.unplaced.length) return probe;
+    }
+    const base = resolveCoreConflicts(prepared, (promote, defer) => {
+      const normal = allocateInOrder(prepared, undefined, promote, defer, false, pace);
+      if (!prepared.units?.length) return normal;
+      const rotated = allocateInOrder(prepared, undefined, promote, defer, true, pace);
+      return preservesCoverage(prepared.tasks, normal.blocks, rotated.blocks) ? rotated : normal;
+    });
+    const finish = (plan: SchedulePlan) => {
+      const result = reserveReviewRounds(
+        prepared,
+        order => order ? allocateInOrder(prepared, order, undefined, undefined, false, pace) : plan,
+        ordinary => spaceReviews(prepared, ordinary, single => allocateInOrder(single)),
+        pace === undefined,
+      );
+      const leveled = pace === undefined ? result : levelFinalReviews(prepared, result, single => allocateInOrder(single));
+      return { ...leveled, unplaced: [...leveled.unplaced, ...[...blocked].map(task_id => ({ task_id, reason: "PREREQUISITE" as const }))] };
+    };
+    if (!base.conflict) return finish(base);
+    const [left, right] = base.conflict.options.map(finish) as [SchedulePlan, SchedulePlan];
+    const [a, b] = base.conflict.taskIds;
+    const has = (plan: SchedulePlan, id: string) => plan.blocks.some(block => block.task_id === id);
+    if (has(left, a) && !has(left, b) && has(right, b) && !has(right, a))
+      return { ...left, conflict: { taskIds: [a, b], options: [left, right] } };
+    return left;
   };
-  if (!base.conflict) return finish(base);
-  const [left, right] = base.conflict.options.map(finish) as [SchedulePlan, SchedulePlan];
-  const [a, b] = base.conflict.taskIds;
-  const has = (plan: SchedulePlan, id: string) => plan.blocks.some(block => block.task_id === id);
-  if (has(left, a) && !has(left, b) && has(right, b) && !has(right, a))
-    return { ...left, conflict: { taskIds: [a, b], options: [left, right] } };
-  return left;
+  // #230 여유가 있으면 학습·기출을 하루 상한(dailyPace)까지만 시작해 날짜별로 고르게 둔다.
+  // 구현 가정: 상한은 "모든 과업을 배정할 수 있을 때"만 쓴다. 상한을 둔 계획에 보류가 하나라도 생기면
+  // (선행 1차가 없어 처음부터 보류한 2차 제외) 상한 없는 기존 배치를 그대로 쓴다 — 고른 분배가 배정 수를 줄이지 않는다.
+  const horizon = Math.max(...input.courses.map(c => Date.parse(c.exam_date + "T00:00:00+09:00")));
+  const pace = dailyPace(windows, prepared.tasks, input.estimatedMinutes, horizon);
+  if (pace !== undefined) {
+    const paced = run(pace);
+    if (paced.unplaced.every(h => blocked.has(h.task_id))) return paced;
+  }
+  return run();
 }
 
-function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string, rotate = false): ScheduleResult {
+function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string, rotate = false,
+  pace?: number): ScheduleResult {
   const windows = input.windows.map(w => ({ start: Date.parse(w.start), end: Date.parse(w.end) }));
   const courseById = new Map(input.courses.map(c => [c.course_id, c]));
 
@@ -164,13 +186,19 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     const timeline = new StudyTimeline(input.preservedStudyBlocks);
     const blocks: ScheduleBlock[] = [];
     const splits = new Map<string, number>();
+    // #230 학습일별로 배정한 학습·기출 분. 상한은 새 과업의 시작만 막고, 이미 시작한 과업의 나머지 조각은 잇는다.
+    const started = new Map<number, number>();
+    const capped = (t: Task, at: number) => pace !== undefined && t.activity !== "REVIEW" && !splits.has(t.task_id) &&
+      (started.get(paceDay(at)) ?? 0) >= pace;
     for (const window of windows) {
       let at = window.start;
       while (at + STEP <= window.end && pending.length) {
         timeline.advance(at);
         const room = (t: Task) => timeline.capacity(t.course_id, at,
           Math.min(window.end, deadline(t)) - at);
-        const eligible = pending.filter(t => ready(t) && room(t) >= STEP);
+        let eligible = pending.filter(t => ready(t) && room(t) >= STEP && !capped(t, at));
+        // 상한 안에서는 학습·기출이 먼저다. 복습은 남는 자리에서 임시로 잡고 spaceReviews가 목표일로 옮긴다.
+        if (pace !== undefined) eligible = [...eligible.filter(t => t.activity !== "REVIEW"), ...eligible.filter(t => t.activity === "REVIEW")];
         if (!eligible.length) {
           at = timeline.nextOpportunity(at, window.end);
           continue;
@@ -201,6 +229,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
         const end = at + duration, split = splits.get(id) ?? 0;
         blocks.push({ task_id: id, start: new Date(at).toISOString(), end: new Date(end).toISOString(), split_index: split });
         timeline.place(task.course_id, at, duration);
+        if (task.activity !== "REVIEW") started.set(paceDay(at), (started.get(paceDay(at)) ?? 0) + duration / 60_000);
         splits.set(id, split + 1);
         remaining.set(id, left - duration);
         at = end;
