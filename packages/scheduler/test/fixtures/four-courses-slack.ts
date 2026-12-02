@@ -26,12 +26,15 @@ const CLASSES: Record<number, [number, number][]> = {
 const DAY = 86_400_000;
 const kstMidnight = (date: string) => Date.parse(date + "T00:00:00+09:00");
 
-export function fourCoursesWithSlack(now = "2026-11-30T09:00:00+09:00"): ScheduleInput & { units: StudyUnit[] } {
-  const courses = COURSES.map(c => Course.parse({ course_id: c.id, name: c.name, exam_date: c.exam, priority_level: c.priority }));
+/** exams: 과목별 시험일·종료 시각을 바꿀 때 (예: 한 과목만 시험이 훨씬 이른 경우). */
+export function fourCoursesWithSlack(now = "2026-11-30T09:00:00+09:00",
+  exams: Partial<Record<(typeof COURSES)[number]["id"], { exam: string; end: string }>> = {}): ScheduleInput & { units: StudyUnit[] } {
+  const list = COURSES.map(c => ({ ...c, ...exams[c.id] }));
+  const courses = list.map(c => Course.parse({ course_id: c.id, name: c.name, exam_date: c.exam, priority_level: c.priority }));
   const tasks: Task[] = [];
   const units: StudyUnit[] = [];
   const estimatedMinutes: Record<string, number> = {};
-  for (const c of COURSES) {
+  for (const c of list) {
     const ids = Array.from({ length: c.units }, (_, i) => `${c.id}-${i + 1}`);
     const add = (id: string, activity: Task["activity"], unit: string, minutes: number, round = 1, anchor?: string) => {
       tasks.push(Task.parse({ task_id: id, course_id: c.id, series_id: unit, activity, round_no: round,
@@ -60,6 +63,6 @@ export function fourCoursesWithSlack(now = "2026-11-30T09:00:00+09:00"): Schedul
   }
   return {
     now, courses, units, tasks, estimatedMinutes, windows: [], weeklyWindows, busy, completedUnitIds: [],
-    examEndByCourseId: Object.fromEntries(COURSES.map(c => [c.id, c.end])),
+    examEndByCourseId: Object.fromEntries(list.map(c => [c.id, c.end])),
   };
 }

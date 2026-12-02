@@ -33,7 +33,9 @@ function expectRulesKept(input: ScheduleInput, plan: ScheduleResult) {
   const tasks = new Map(input.tasks.map(t => [t.task_id, t]));
   const courses = new Map(input.courses.map(c => [c.course_id, c]));
   const sorted = [...plan.blocks].sort((a, b) => at(a.start) - at(b.start));
-  const ends = new Map<string, number>(), starts = new Map<string, number>();
+  // 재계획에서 이미 마친 과업은 실제 완료 시각을 선행 종료로 쓴다.
+  const ends = new Map(Object.entries(input.completedTaskEnds ?? {}).map(([id, end]) => [id, at(end)]));
+  const starts = new Map<string, number>();
   let prevEnd = -Infinity;
   for (const b of sorted) {
     const start = at(b.start), end = at(b.end);
@@ -56,7 +58,7 @@ function expectRulesKept(input: ScheduleInput, plan: ScheduleResult) {
     (t.activity === "REVIEW" || (t.activity === "RECALL" && o.activity === "LEARN")));
   for (const t of input.tasks) {
     if (!starts.has(t.task_id)) continue;
-    for (const p of firstPass(t)) expect(ends.get(p.task_id)!).toBeLessThanOrEqual(starts.get(t.task_id)!);
+    for (const p of firstPass(t)) expect(ends.get(p.task_id), p.task_id).toBeLessThanOrEqual(starts.get(t.task_id)!);
     if (t.review_anchor_task_id) expect(ends.get(t.review_anchor_task_id)!).toBeLessThanOrEqual(starts.get(t.task_id)!);
   }
 }
@@ -102,12 +104,73 @@ describe("#230 여유가 있을 때 날짜별 고른 배치", () => {
     expectRulesKept(input, plan);
   });
 
-  it("재계획 시점(12/10 18:00)에도 지난 시간을 빼고 남은 날에 고르게 둔다", () => {
+  it("재계획 시점(12/10 18:00)에 과업이 모두 남아 있어도 지난 시간을 빼고 남은 날에 고르게 둔다", () => {
     const later = fourCoursesWithSlack("2026-12-10T18:00:00+09:00");
     const replanned = schedule(later);
     expectRulesKept(later, replanned);
     const left = perDay(replanned);
     for (const day of dates("2026-12-11", "2026-12-22")) expect(left.get(day)?.count ?? 0, day).toBeGreaterThan(0);
+  });
+});
+
+/** 12/10 18:00 재계획: 학습·기출·1차 복습을 모두 마치고(remaining_percent 0 + 실제 완료 시각) 2차만 남은 상태. */
+function afterFirstReviews() {
+  const input = fourCoursesWithSlack("2026-12-10T18:00:00+09:00");
+  const order = input.courses.map(c => c.course_id);
+  const completedTaskEnds: Record<string, string> = {};
+  input.tasks = input.tasks.map(t => {
+    if (t.activity === "REVIEW" && t.round_no === 2) return t;
+    const i = order.indexOf(t.course_id);
+    // 과목마다 학습·기출은 12/1~12/4, 1차는 12/6~12/9에 마쳤다고 둔다.
+    completedTaskEnds[t.task_id] = t.activity === "REVIEW"
+      ? `2026-12-0${6 + i}T20:00:00+09:00` : `2026-12-0${1 + i}T${t.activity === "RECALL" ? "22" : "20"}:00:00+09:00`;
+    return { ...t, remaining_percent: 0 };
+  });
+  return { ...input, completedTaskEnds, completedUnitIds: input.units.map(u => u.unit_id) };
+}
+
+describe("#230 재계획·시험이 이른 과목", () => {
+  it("학습·1차를 마치고 2차 36건만 남은 12/10 재계획에서도 12/11~각 시험 전날에 빈 날이 없다 (전: 12/12~12/15에 몰리고 12/16~12/22 비어 있음)", () => {
+    const input = afterFirstReviews();
+    expect(input.tasks.filter(t => t.remaining_percent > 0)).toHaveLength(36);
+    const plan = schedule(input);
+    expect(plan.unplaced).toEqual([]);
+    expectRulesKept(input, plan);
+    const days = perDay(plan);
+    for (const course of input.courses) {
+      // 12/11부터 그 과목 시험 전날까지 날마다 무언가가 배정된다.
+      for (const day of dates("2026-12-11", new Date(at(course.exam_date + "T12:00:00Z") - DAY).toISOString().slice(0, 10)))
+        expect(days.get(day)?.count ?? 0, `${course.course_id} ${day}`).toBeGreaterThan(0);
+    }
+    const counts = dates("2026-12-11", "2026-12-22").map(d => days.get(d)?.count ?? 0);
+    expect(Math.max(...counts) - Math.min(...counts)).toBeLessThanOrEqual(2);
+  });
+
+  it("한 과목만 시험이 훨씬 이르면(선형대수 12/4) 그 과목 마감까지의 수위로 상한을 정해 고른 분배가 꺼지지 않는다", () => {
+    const input = fourCoursesWithSlack(undefined, { ALG: { exam: "2026-12-04", end: "2026-12-04T12:00:00+09:00" } });
+    const plan = schedule(input);
+    expect(plan.unplaced).toEqual([]);
+    expectRulesKept(input, plan);
+    const days = perDay(plan);
+    for (const day of dates("2026-11-30", "2026-12-22")) expect(days.get(day)?.count ?? 0, day).toBeGreaterThan(0);
+    const counts = dates("2026-12-05", "2026-12-22").map(d => days.get(d)?.count ?? 0);
+    expect(Math.max(...counts) - Math.min(...counts)).toBeLessThanOrEqual(8);
+  });
+
+  it("dailyPace는 마감별 수위 중 가장 큰 값을 쓴다 — 이른 마감 과목의 분량이 그 전 가용분에 맞춰진다", () => {
+    const kst = (date: string) => ({ start: at(`${date}T10:00:00+09:00`), end: at(`${date}T15:00:00+09:00`) }); // 300분
+    const windows = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06"].map(kst);
+    const learn = (id: string, course: string) => ({ task_id: id, course_id: course, series_id: id, activity: "LEARN",
+      round_no: 1, tier: "CORE", required_unit_ids: [], review_anchor_task_id: null, remaining_percent: 100,
+      resume_note: null, items: [] }) as Task;
+    // 이른 과목 360분은 12/3 0시 전(이틀, 600분)에 끝나야 한다 → 수위 180분. 전체 420분 / 6일만 보면 70분.
+    const tasks = [...["e1", "e2", "e3", "e4", "e5", "e6"].map(id => learn(id, "early")), learn("l1", "late")];
+    const minutes = Object.fromEntries(tasks.map(t => [t.task_id, 60]));
+    const deadline = (id: string) => at(id === "early" ? "2026-12-03T00:00:00+09:00" : "2026-12-07T00:00:00+09:00");
+    expect(dailyPace(windows, tasks, minutes, deadline)).toBe(180);
+    expect(dailyPace(windows, tasks, minutes, () => Infinity)).toBe(70);
+    // 이른 마감 전 가용분이 모자라면 상한을 두지 않는다.
+    expect(dailyPace(windows, tasks, minutes, id => at(id === "early" ? "2026-12-02T00:00:00+09:00" : "2026-12-07T00:00:00+09:00"))).toBeUndefined();
   });
 });
 
@@ -123,18 +186,18 @@ describe("dailyPace (하루 상한 = 물 채우기 수위)", () => {
 
   it("가용 60·300·300분에 420분이면 60분 날은 다 쓰고 나머지 두 날은 180분씩", () => {
     const { tasks: t, estimatedMinutes } = tasks([60, 60, 60, 60, 60, 60, 60]);
-    expect(dailyPace(windows, t, estimatedMinutes, Infinity)).toBe(180);
+    expect(dailyPace(windows, t, estimatedMinutes, () => Infinity)).toBe(180);
   });
 
   it("수위는 10분 단위로 올리고, 가장 넉넉한 날을 넘으면 상한을 두지 않는다", () => {
     const small = tasks([50, 50, 50, 10]); // 160분 / 3일 = 53.3분 → 60분
-    expect(dailyPace(windows, small.tasks, small.estimatedMinutes, Infinity)).toBe(60);
+    expect(dailyPace(windows, small.tasks, small.estimatedMinutes, () => Infinity)).toBe(60);
     const full = tasks([60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60]);
-    expect(dailyPace(windows, full.tasks, full.estimatedMinutes, Infinity)).toBeUndefined();
+    expect(dailyPace(windows, full.tasks, full.estimatedMinutes, () => Infinity)).toBeUndefined();
   });
 
   it("학습·기출이 남지 않았으면 상한이 필요 없다", () => {
     const reviews = tasks([30, 30]);
-    expect(dailyPace(windows, reviews.tasks.slice(1), reviews.estimatedMinutes, Infinity)).toBeUndefined();
+    expect(dailyPace(windows, reviews.tasks.slice(1), reviews.estimatedMinutes, () => Infinity)).toBeUndefined();
   });
 });

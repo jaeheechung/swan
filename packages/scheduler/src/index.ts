@@ -86,7 +86,7 @@ export function schedule(input: ScheduleInput): ScheduleResult {
   const prepared = { ...input, preservedStudyBlocks, tasks: input.tasks.filter(t => !blocked.has(t.task_id)), windows: windows.map(w => ({
     start: new Date(w.start).toISOString(), end: new Date(w.end).toISOString(),
   })) };
-  const run = (pace?: number): ScheduleResult => {
+  const run = (pace?: Pace): ScheduleResult => {
     if (pace !== undefined) {
       // 상한을 둔 첫 배치에서 이미 보류가 생기면 이 시도는 버려지므로 더 계산하지 않는다.
       const probe = allocateInOrder(prepared, undefined, undefined, undefined, false, pace);
@@ -105,7 +105,9 @@ export function schedule(input: ScheduleInput): ScheduleResult {
         ordinary => spaceReviews(prepared, ordinary, single => allocateInOrder(single)),
         pace === undefined,
       );
-      const leveled = pace === undefined ? result : levelFinalReviews(prepared, result, single => allocateInOrder(single));
+      // 마지막 차수 고르기는 하루 상한과 따로 켠다 — 학습·기출이 모두 끝나 상한이 없는 재계획에도 적용한다.
+      // 구현 가정: 고른 분배는 보류가 없을 때만 쓴다(배정 수를 줄이지 않는다).
+      const leveled = result.unplaced.length ? result : levelFinalReviews(prepared, result, single => allocateInOrder(single));
       return { ...leveled, unplaced: [...leveled.unplaced, ...[...blocked].map(task_id => ({ task_id, reason: "PREREQUISITE" as const }))] };
     };
     if (!base.conflict) return finish(base);
@@ -119,17 +121,21 @@ export function schedule(input: ScheduleInput): ScheduleResult {
   // #230 여유가 있으면 학습·기출을 하루 상한(dailyPace)까지만 시작해 날짜별로 고르게 둔다.
   // 구현 가정: 상한은 "모든 과업을 배정할 수 있을 때"만 쓴다. 상한을 둔 계획에 보류가 하나라도 생기면
   // (선행 1차가 없어 처음부터 보류한 2차 제외) 상한 없는 기존 배치를 그대로 쓴다 — 고른 분배가 배정 수를 줄이지 않는다.
-  const horizon = Math.max(...input.courses.map(c => Date.parse(c.exam_date + "T00:00:00+09:00")));
-  const pace = dailyPace(windows, prepared.tasks, input.estimatedMinutes, horizon);
-  if (pace !== undefined) {
-    const paced = run(pace);
+  const deadlines = new Map(input.courses.map(c => [c.course_id, Date.parse(c.exam_date + "T00:00:00+09:00")]));
+  const pace = dailyPace(windows, prepared.tasks, input.estimatedMinutes, id => deadlines.get(id) ?? Infinity);
+  // 먼저 학습·기출을 복습보다 앞에 두고, 시험이 이른 과목의 복습이 밀려 보류가 생기면 시험일 순서 그대로 다시 시도한다.
+  if (pace !== undefined) for (const learningFirst of [true, false]) {
+    const paced = run({ minutes: pace, learningFirst });
     if (paced.unplaced.every(h => blocked.has(h.task_id))) return paced;
   }
   return run();
 }
 
+/** #230 하루 학습·기출 상한(분)과, 상한 안에서 학습·기출을 복습보다 먼저 둘지. */
+interface Pace { minutes: number; learningFirst: boolean }
+
 function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string, rotate = false,
-  pace?: number): ScheduleResult {
+  pace?: Pace): ScheduleResult {
   const windows = input.windows.map(w => ({ start: Date.parse(w.start), end: Date.parse(w.end) }));
   const courseById = new Map(input.courses.map(c => [c.course_id, c]));
 
@@ -189,7 +195,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
     // #230 학습일별로 배정한 학습·기출 분. 상한은 새 과업의 시작만 막고, 이미 시작한 과업의 나머지 조각은 잇는다.
     const started = new Map<number, number>();
     const capped = (t: Task, at: number) => pace !== undefined && t.activity !== "REVIEW" && !splits.has(t.task_id) &&
-      (started.get(paceDay(at)) ?? 0) >= pace;
+      (started.get(paceDay(at)) ?? 0) >= pace.minutes;
     for (const window of windows) {
       let at = window.start;
       while (at + STEP <= window.end && pending.length) {
@@ -198,7 +204,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
           Math.min(window.end, deadline(t)) - at);
         let eligible = pending.filter(t => ready(t) && room(t) >= STEP && !capped(t, at));
         // 상한 안에서는 학습·기출이 먼저다. 복습은 남는 자리에서 임시로 잡고 spaceReviews가 목표일로 옮긴다.
-        if (pace !== undefined) eligible = [...eligible.filter(t => t.activity !== "REVIEW"), ...eligible.filter(t => t.activity === "REVIEW")];
+        if (pace?.learningFirst) eligible = [...eligible.filter(t => t.activity !== "REVIEW"), ...eligible.filter(t => t.activity === "REVIEW")];
         if (!eligible.length) {
           at = timeline.nextOpportunity(at, window.end);
           continue;
