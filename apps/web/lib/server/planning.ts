@@ -482,6 +482,9 @@ export async function removeCourseExam(repo: Repository, ownerId: string, course
 // ───────────────────────── F02·F03 외부 AI 텍스트 ─────────────────────────
 
 export const PROBLEM_LIST_REMOVED_WARNING = "이전 문제 목록은 옛 단원에 연결돼 있어 함께 지웠습니다. 문제 목록을 다시 제출하세요";
+/** #228: 실라버스를 다시 내면 직접 넣은 기출도 옛 단원을 가리켜 함께 지워짐 — 기출 탭에서 다시 넣으라고 알림 */
+export const examsRemovedWarning = (labels: string[]) =>
+  `직접 넣은 기출(${labels.join(", ")})도 옛 단원에 연결돼 있어 함께 지웠습니다. '기출' 탭에서 기출 이름을 다시 넣어 주세요`;
 export const EMPTY_RESULT_KEPT_WARNING = "해석 결과가 비어 있어 기존 자료를 그대로 두었습니다";
 
 export interface SourceSubmitResult {
@@ -581,7 +584,8 @@ export async function submitSyllabusUpload(
 async function prepareSourceReplacement(repo: Repository, ownerId: string, courseId: string, kind: ExternalSourceKind) {
   const course = await repo.getCourse(ownerId, courseId);
   const plan = await repo.loadPlanData(ownerId);
-  const { removed, kept } = splitForReplacement(plan, course.course_id, kind);
+  const examIds = new Set((await repo.listExamSets(ownerId)).filter((e) => e.course_id === course.course_id).map((e) => e.problem_set_id));
+  const { removed, kept } = splitForReplacement(plan, course.course_id, kind, examIds);
   if (hasReplacementTargets(removed)) assertSourceReplaceable(await repo.courseActivity(ownerId, course.course_id));
   return { course, ctx: contextOf(kept) };
 }
@@ -596,6 +600,7 @@ async function saveSyllabusResult(
   out: ParseSyllabusResult,
 ): Promise<SourceSubmitResult> {
   // 실라버스 직접 해석(readSyllabus)의 단원별 주 수(#191)도 함께 교체 저장 — 최초 계획에서 단원별 예상시간 근거로 씀
+  const examsBefore = (await repo.listExamSets(ownerId)).filter((e) => e.course_id === course.course_id);
   const res = await repo.replaceCourseSource(ownerId, course.course_id, {
     kind,
     chapters: out.chapters,
@@ -609,7 +614,8 @@ async function saveSyllabusResult(
     units: out.units,
     warnings: [
       ...out.warnings,
-      ...(res.removed.problem_sets > 0 ? [PROBLEM_LIST_REMOVED_WARNING] : []),
+      ...(res.removed.problem_sets > examsBefore.length ? [PROBLEM_LIST_REMOVED_WARNING] : []),
+      ...(examsBefore.length && res.removed.problem_sets > 0 ? [examsRemovedWarning(examsBefore.map((e) => e.label))] : []),
       ...(res.kept_existing ? [EMPTY_RESULT_KEPT_WARNING] : []),
     ],
     removed: res.removed,

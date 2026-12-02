@@ -113,7 +113,11 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       const meta = new Map((await repo.listTaskMeta(OWNER)).map((m) => [m.task_id, m]));
       const recall = after.tasks.filter((t) => t.course_id === c.course_id && t.activity === "RECALL");
       expect(recall.map((t) => meta.get(t.task_id)!.estimated_minutes)).toEqual([50, 40]);
-      expect(meta.get(recall[0]!.task_id)!.instruction_text).toContain("2025 기말고사 풀이 1/2");
+      // 기출 조각 이름("1/2")에는 "번"을 붙이지 않음 — "2025 기말고사 풀이 1/2: 1/2번"이 아니라 "2025 기말고사 풀이 1/2"
+      expect(meta.get(recall[0]!.task_id)!.instruction_text).toBe("2025 기말고사 풀이 1/2");
+      const view = await getScheduleView(repo, OWNER, at("00:00"));
+      const block = view.blocks.find((b) => b.task_id === recall[0]!.task_id);
+      if (block) expect(block.task.scope_labels).toEqual(["2025 기말고사 1/2"]);
       // 기출은 그 과목의 모든 중단원 학습 뒤 (#108)
       for (const t of recall) expect([...t.required_unit_ids].sort()).toEqual([...unitIds].sort());
     });
@@ -138,8 +142,10 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect((await listCourseExams(repo, OWNER, c.course_id)).map((e) => e.label)).toEqual([keep.label]);
       const plan = await repo.loadPlanData(OWNER);
       expect(plan.problemSets.filter((p) => p.course_id === c.course_id).length).toBeGreaterThan(1);
-      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: "Ch.2 다시 ..." });
+      const again = await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: "Ch.2 다시 ..." });
       expect(await listCourseExams(repo, OWNER, c.course_id)).toEqual([]);
+      // 기출 탭에서 다시 넣으라고 따로 알림
+      expect(again.warnings).toContainEqual(expect.stringContaining("직접 넣은 기출(2024 기말)도 옛 단원에 연결돼 있어 함께 지웠습니다"));
     });
   });
 

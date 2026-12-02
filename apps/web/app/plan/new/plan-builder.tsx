@@ -445,7 +445,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                 {r.problemSets?.map((ps) => (
                   <div key={ps.problem_set_id} className="chapter">
                     <strong>{ps.label}</strong> <span className="muted small">{ps.question_range_raw}</span>
-                    <div className="units">{r.questions?.filter((q) => q.problem_set_id === ps.problem_set_id).map((q) => <span key={q.question_id} className="unit">{q.label}번</span>)}</div>
+                    <div className="units">{r.questions?.filter((q) => q.problem_set_id === ps.problem_set_id).map((q) => <span key={q.question_id} className="unit">{q.label}{/^\d+(\([a-z0-9]+\)|[a-z])?$|\s\d+$/i.test(q.label) ? "번" : ""}</span>)}</div>
                   </div>
                 ))}
                 {r.warnings.map((w) => <p key={w} className="warn-text small"><i className="storm-dot" />{w}</p>)}

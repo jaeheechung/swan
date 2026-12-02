@@ -46,7 +46,9 @@ export function scopeLabels(task: Task, plan: Pick<PlanData, "units" | "problemS
       if (kind === "UNIT") return units.get(id)?.name ?? id;
       const q = questions.get(id);
       if (!q) return id;
-      return `${sets.get(q.problem_set_id)?.label ?? ""} ${q.label}번`.trim();
+      // 직접 입력한 기출 조각("전체"·"1/2", #228)에는 "번"을 붙이지 않음
+      const number = /^\d+(\([a-z0-9]+\)|[a-z])?$|\s\d+$/i.test(q.label);
+      return `${sets.get(q.problem_set_id)?.label ?? ""} ${q.label}${number ? "번" : ""}`.trim();
     });
 }
 
