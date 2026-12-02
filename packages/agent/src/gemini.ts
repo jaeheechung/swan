@@ -269,30 +269,55 @@ export const numberingOk = (n: number, groups: { units: number[] }[]) => {
 /** 두 이름을 잇는 말: and·&·및·쉼표 (#226) */
 const JOINED_NAME = /\s(and|&)\s|\s및\s|,/i;
 
+/** 끝 번호를 뗀 이름 키 ("Hash tables 2" → "hash table"). 끝에 번호가 없으면 null */
+const numberedStem = (name: string) => {
+  const m = name.trim().match(/^(.*\S)\s*(\d+|[ivx]+|[①-⑳])$/i);
+  return m ? sameNameKey(m[1]!) : null;
+};
+
 /**
  * #221·#226: 모델이 묶은 대단원이 규칙을 지키는지 코드로 확인한다. 문제 목록(빈 배열이면 통과).
  * 구현 가정: 대단원당 중단원 최대 5개, 모호한 이름 금지, 중단원과 같은 문자(한글/로마자)로 짓기,
- * 여러 중단원을 묶은 대단원 이름을 "A and B"처럼 이어 붙이지 않기 — 단, 그 이름이 중단원 이름·큰 주제 목록(topic_hints)에 그대로 있거나
- * 그 안의 이름이면 원래 한 주제의 이름으로 보고 허용(예: "Transformer and LLM").
+ * 번호만 다른 같은 주제("Bayesian networks 1"·"2")가 이웃해 있으면 같은 대단원에 두기(#222 재리뷰 1 — 상한이 없어진 뒤의 퇴화 방지선).
  * #226: "대단원 수 ≤ 중단원 수의 절반" 상한은 없앴다 — 주차 주제가 장 크기인 과목(인공지능·인지신경과학)에서 다른 분야끼리 묶기를 강제했다.
+ * 이어 붙인 이름("A and B")은 오탐이 있어(예: "Signals and Systems") 여기 넣지 않고 joinedNameProblems로 따로 본다.
  */
-export function groupingProblems(unitNames: string[], groups: { name: string; units: number[] }[], hints: string[] = []): string[] {
+export function groupingProblems(unitNames: string[], groups: { name: string; units: number[] }[]): string[] {
   const problems: string[] = [];
   const n = unitNames.length;
   const flat = groups.flatMap((g) => g.units);
   if (!numberingOk(n, groups)) problems.push(`번호는 1부터 ${n}까지 순서대로 한 번씩 써야 하는데 [${flat.join(", ")}]였다`);
   const koreanUnits = unitNames.filter((name) => HANGUL.test(name)).length * 2 > n;
-  const known = [...unitNames, ...hints].map(sameNameKey);
   for (const g of groups) {
     if (g.units.length > MAX_UNITS_PER_CHAPTER) problems.push(`"${g.name}"에 중단원이 ${g.units.length}개다. ${MAX_UNITS_PER_CHAPTER}개 이하로 나눠라`);
     if (VAGUE_NAME.test(g.name)) problems.push(`"${g.name}"은 모호한 이름이다. 묶인 내용을 대표하는 이름을 써라`);
     if (koreanUnits !== HANGUL.test(g.name)) problems.push(`"${g.name}"은 중단원과 다른 언어다. ${koreanUnits ? "한국어" : "중단원과 같은 언어(영어)"}로 지어라`);
-    const key = sameNameKey(g.name);
-    if (JOINED_NAME.test(g.name) && !known.some((k) => k === key || k.includes(key))) {
-      problems.push(`"${g.name}"은 두 주제를 이어 붙인 이름이다. 서로 다른 주제면 대단원을 나누고, 같은 주제면 하나의 이름으로 지어라`);
+  }
+  // 번호만 다른 같은 주제가 이웃해 있는데 다른 대단원에 들어갔는가
+  const groupOf = new Map(groups.flatMap((g, gi) => g.units.map((u) => [u, gi] as const)));
+  for (let i = 1; i < n; i++) {
+    const a = numberedStem(unitNames[i - 1]!);
+    if (a && a === numberedStem(unitNames[i]!) && groupOf.get(i) !== groupOf.get(i + 1)) {
+      problems.push(`${i}번 "${unitNames[i - 1]}"과 ${i + 1}번 "${unitNames[i]}"은 번호만 다른 같은 주제다. 한 대단원에 넣어라`);
     }
   }
   return problems;
+}
+
+/**
+ * #226: 여러 주제를 "A and B"·"A 및 B"·"A, B"로 이어 붙인 대단원 이름. 그 이름이 중단원 이름·큰 주제 목록(topic_hints)에 그대로 있거나
+ * 그 안의 이름이면 원래 한 주제의 이름으로 보고 허용(예: "Transformer and LLM").
+ * #222 재리뷰 2: "Probability and Statistics"·"Signals and Systems" 같은 통용 이름도 잡히므로(오탐), 다시 요청하는 이유로만 쓰고
+ * 끝내 남아도 PARTIAL로 보지 않는다(regroup). 구현 가정: 한국어 "와/과"는 보지 않음 — "수요와 공급"처럼 한 분야 이름에 흔해서.
+ */
+export function joinedNameProblems(unitNames: string[], groups: { name: string; units: number[] }[], hints: string[] = []): string[] {
+  const known = [...unitNames, ...hints].map(sameNameKey);
+  return groups.flatMap((g) => {
+    const key = sameNameKey(g.name);
+    return JOINED_NAME.test(g.name) && !known.some((k) => k === key || k.includes(key))
+      ? [`"${g.name}"은 두 주제를 이어 붙인 이름이다. 서로 다른 주제면 대단원을 나누고, 같은 주제면 하나의 이름으로 지어라`]
+      : [];
+  });
 }
 
 /**
@@ -367,15 +392,17 @@ const GROUPING_WARNING = {
 /**
  * 같은 내용을 다시 올렸을 때(#187 결정성): 뽑은 중단원 이름·순서가 앞의 묶음과 같으면 그 묶음을 번호 목록으로 돌려줌. 다르면 null
  */
-export function reuseGrouping(unitNames: string[], previous: { chapters: { name: string; units: string[] }[] } | undefined): { name: string; units: number[] }[] | null {
+export function reuseGrouping(unitNames: string[], previous: { chapters: { name: string; units: string[] }[] } | undefined, courseName?: string): { name: string; units: number[] }[] | null {
   if (!previous?.chapters.length) return null;
   const prevNames = previous.chapters.flatMap((c) => c.units);
   if (prevNames.length !== unitNames.length || prevNames.some((n, i) => sameNameKey(n) !== sameNameKey(unitNames[i]!))) return null;
   let at = 0;
   const groups = previous.chapters.filter((c) => c.units.length).map((c) => ({ name: c.name, units: c.units.map(() => ++at) }));
   // #222 리뷰(재희·유진): 묶기에 실패해 저장된 한 묶음(FAILED — 과목명 한 묶음)이나 개수 규칙을 어긴 묶음은 다시 쓰지 않고 새로 묶는다.
-  // 그대로 쓰면 "다시 올려 보세요" 안내대로 다시 올려도 영원히 나뉘지 않는다. 구현 가정: 중단원 2개 이상인데 대단원이 하나뿐이면 실패 결과로 본다.
-  if (unitNames.length >= 2 && groups.length < 2) return null;
+  // 그대로 쓰면 "다시 올려 보세요" 안내대로 다시 올려도 영원히 나뉘지 않는다.
+  // 구현 가정: 중단원 2개 이상인데 대단원이 하나뿐이고 그 이름이 과목명이면 실패 결과(FAILED는 과목명 한 묶음)로 본다.
+  // #222 재리뷰 3: 모델이 정상으로 한 대단원에 묶은 결과(과목명이 아닌 이름)는 다시 씀. 과목명을 모르면 예전처럼 하나뿐이면 실패로 봄
+  if (unitNames.length >= 2 && groups.length < 2 && (courseName === undefined || sameNameKey(groups[0]!.name) === sameNameKey(courseName))) return null;
   if (!numberingOk(unitNames.length, groups) || groups.some((g) => g.units.length > MAX_UNITS_PER_CHAPTER)) return null;
   return groups;
 }
@@ -422,6 +449,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
     let usage: AgentUsage | undefined;
     let feedback = "";
     let best: { groups: { name: string; units: number[] }[]; problems: number } | undefined;
+    let softOnly: { groups: { name: string; units: number[] }[]; problems: number } | undefined;
     // 구현 가정: 첫 요청 + 고쳐 달라는 요청 1번 (해석 1번당 Gemini 호출은 최대 3번 — 앱 호출 한도는 해석 1번을 1회로 셈)
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -429,9 +457,13 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         const r = await opts.client.generateJson("readSyllabus", GroupOutput, GROUP_SYSTEM,
           `과목: ${course.name}\n중단원 ${unitNames.length}개:\n${list}${hintText}${feedback}`);
         usage = addUsage(usage, r.usage);
-        const problems = groupingProblems(unitNames, r.value.groups, hints);
+        const hard = groupingProblems(unitNames, r.value.groups);
+        const joined = joinedNameProblems(unitNames, r.value.groups, hints);
+        const problems = [...hard, ...joined];
         if (!problems.length) return { groups: r.value.groups, usage, clean: true };
-        // 번호(순서·빠짐)·대단원당 개수(5개 이하)는 반드시 지켜야 함. 이름(모호함·언어·이어 붙인 이름) 위반만 남은 답은 후보로 둠
+        // 이어 붙인 이름만 남은 답은 오탐일 수 있어 한 번 더 요청하되, 끝내 남으면 규칙을 지킨 답(clean)으로 씀 (#222 재리뷰 2)
+        if (!hard.length && (!softOnly || joined.length < softOnly.problems)) softOnly = { groups: r.value.groups, problems: joined.length };
+        // 번호(순서·빠짐)·대단원당 개수(5개 이하)는 반드시 지켜야 함. 이름(모호함·언어)·번호 이웃 위반만 남은 답은 후보로 둠
         const shapeOk = r.value.groups.every((g) => g.units.length <= MAX_UNITS_PER_CHAPTER);
         if (numberingOk(unitNames.length, r.value.groups) && shapeOk && (!best || problems.length < best.problems)) best = { groups: r.value.groups, problems: problems.length };
         feedback = `\n\n앞의 답은 규칙을 어겼다. 고쳐서 다시 내라:\n- ${problems.join("\n- ")}\n앞의 답: ${JSON.stringify(r.value.groups)}`;
@@ -441,6 +473,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         break;
       }
     }
+    if (softOnly) return { groups: softOnly.groups, usage, clean: true };
     return { ...(best ? { groups: best.groups, clean: false } : {}), usage };
   };
 
@@ -475,7 +508,7 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
       let grouping: "REUSED" | "CLEAN" | "PARTIAL" | "FAILED" | null = null;
       if (!out.chapters_in_source && !outline) {
         const flat = out.chapters.flatMap((c) => c.units);
-        const reused = reuseGrouping(flat.map((u) => u.name), input.previous);
+        const reused = reuseGrouping(flat.map((u) => u.name), input.previous, course.name);
         const regrouped = reused ? { groups: reused, clean: true, usage: undefined } : await regroup(course, flat.map((u) => u.name), cleanHints(out.topic_hints, course.name));
         usage = addUsage(usage, regrouped.usage);
         grouping = reused ? "REUSED" : regrouped.groups ? (regrouped.clean ? "CLEAN" : "PARTIAL") : "FAILED";
