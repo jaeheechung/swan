@@ -131,7 +131,19 @@ const SyllabusReadOutput = SyllabusOutput.extend({
   scope_source: z.enum(["USER_INPUT", "DOCUMENT", "WHOLE_COURSE"]),
   /** 원문에 대단원(장·Part 등 상위 구분)이 적혀 있었는지. false면 코드가 과목명 한 묶음으로 정한다 */
   chapters_in_source: z.boolean(),
+  /**
+   * #221: 단원을 무엇에서 뽑았는지. SCHEDULE = 주차별 진도표, OUTLINE = 진도표가 없어 강의목표·개요·목차의 주제 목록.
+   * OUTLINE이면 주차 근거가 없으므로 코드가 workloads를 붙이지 않고 사용자에게 알린다.
+   */
+  structure_source: z.enum(["SCHEDULE", "OUTLINE"]),
+  /**
+   * #226: 강의목표·개요·교재 목차에 적힌 큰 주제 이름 목록(원문 순서). 대단원 묶기 단계에 이름 후보로 넘긴다. 없으면 빈 배열.
+   * 묶기 단계는 중단원 이름만 보므로, 원문이 이미 나눠 둔 큰 주제(예: 인공지능 "Games, Bayesian network, Logic …")를 이 목록으로 전한다.
+   */
+  topic_hints: z.array(z.string()).default([]),
 });
+/** #221: 대단원 묶기 전용 단계. 대단원마다 중단원 번호(1부터)를 받고, 순서·빠짐·연속 여부는 코드가 검사한다 */
+const GroupOutput = z.object({ groups: z.array(z.object({ name: Name, units: z.array(z.number().int()) })) });
 const ProblemListOutput = z.object({
   problem_sets: z.array(z.object({
     label: Name,
@@ -147,7 +159,7 @@ const SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. �
 - 단원 이름은 원문의 제목만 쓴다. 번호(예: "1.1")는 있어도 되지만 "대단원"·"중단원" 같은 표시어는 빼고, 제목 뒤에 붙은 세부 주제 나열(콜론·괄호 뒤의 키워드 목록)과 출처(주차·교안 쪽수)도 쓰지 않는다.
 - 소단원은 따로 단원으로 만들지 않는다.
 - 시험범위가 표시되어 있으면 범위 안의 단원만 옮긴다.
-- 대단원 구분이 없으면 대단원 하나에 모든 중단원을 넣고 warnings에 알린다.
+- 대단원 구분이 없거나 뚜렷하지 않으면 내용이 이어지는 연속된 중단원끼리 묶어 대단원을 만들고 이름을 짓는다. 순서를 바꾸지 않고, 대단원 하나에 보통 2~5개 중단원을 넣으며, 모든 중단원을 대단원 하나에 몰아넣지 않는다. 대단원 이름은 묶인 중단원에 공통으로 나오는 말을 우선 쓰고, 없으면 그 분야에서 통용되는 짧은 이름을 원문과 같은 언어로 짓는다. 이렇게 지었으면 warnings에 \"대단원 구분이 없어 내용에 맞춰 대단원을 묶었습니다\"라고 한 문장 적는다.
 - 빠졌거나 불명확한 부분은 warnings에 한국어 한 문장씩 적는다. 없으면 빈 배열.`;
 
 const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 올린 강의계획서(실라버스) 파일·텍스트를 직접 읽고, 시험범위에 해당하는 학습 내용을 대단원(chapters)과 중단원(units)으로 옮긴다.
@@ -160,11 +172,33 @@ const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기�
   - 진도표에 적힌 절만 넣는다. 번호가 건너뛰어도(예: "sections 1, 2, 4, 5") 빠진 절(1.3)은 넣지 않는다. 범위 표기일 때만 사이를 채운다.
   - 같은 장·절이 여러 주차에 나뉘어 나와도 한 번만 넣는다. 원문에 없는 장·절 제목을 교재 지식으로 채우지 않는다.
 - (나) 장·절 번호 없이 주차마다 학습 주제 이름만 있으면 그 주제가 중단원이다.
-  - 대단원: 원문에 중단원보다 한 단계 위의 이름 있는 구분(예: Part·단원군)이 명시되어 있으면 그 구분과 이름을 원문 그대로 쓰고 chapters_in_source는 true. 없으면 대단원을 새로 만들거나 주제별로 묶지 말고, 모든 중단원을 대단원 하나에 순서대로 넣고 chapters_in_source는 false(그 대단원 이름은 코드가 정한다).
+  - 대단원: 원문에 중단원보다 한 단계 위의 이름 있는 구분(예: Part·단원군)이 명시되어 있으면 그 구분과 이름을 원문 그대로 쓰고 chapters_in_source는 true. 없으면 직접 묶지 말고 모든 중단원을 대단원 하나에 순서대로 넣고 chapters_in_source는 false로 둔다(대단원은 다음 단계에서 따로 묶는다).
+  - 한 주차에 서로 다른 교재 장(章) 제목 둘이 "&"·"and"로 이어져 있으면(예: "The Seeing Brain & The Hearing Brain") 각각 중단원으로 나눈다("The Seeing Brain", "The Hearing Brain"). 한 주제의 이름에 원래 "and"가 들어 있으면(예: "Transformer and LLM", "Supply and demand") 나누지 않는다.
   - 주차 행 전체를 중단원 이름으로 쓰지 않는다.
+- (가)·(나)이면 structure_source는 SCHEDULE.
+- (다) 주차별 진도표가 없을 때: 진도계획이 주차 번호 없이 글머리표·번호 목록으로만 적혀 있거나, 진도계획 칸이 비어 있으면(예: "See the syllabus."·"추후 공지"만 있음) 단원을 비워 두지 말고 같은 자료에서 학습 내용을 나열한 부분으로 대단원>중단원을 만든다. structure_source는 OUTLINE, chapters_in_source는 true.
+  - 찾을 곳(앞의 것 우선): 주차 번호 없는 진도계획 목록 → 교재 목차·장 목록 → 강의 개요·주요 내용·다루는 주제 → 강의목표·학습목표의 주제 목록(예: "For this, we explore: 1. … 2. …").
+  - 목록의 각 항목(번호·글머리표 한 줄)이 대단원이다. 항목 순서를 지킨다.
+  - 그 항목 안에 학습 주제가 둘 이상 나열되어 있으면(and·쉼표·"및"·괄호 속 e.g. 예시로 이어진 명사구) 각각이 중단원이다. 하나뿐이면 대단원과 같은 이름의 중단원 하나를 넣는다.
+    예: "1. the basic theory of interest rates and financial derivative pricing," → 대단원 "Interest rates and financial derivative pricing", 중단원 "Interest rates", "Financial derivative pricing".
+    예: "2. its applications to real assets (e.g., patent valuation)," → 대단원 "Applications to real assets", 중단원 "Applications to real assets", "Patent valuation".
+    예: "- 공차설계, 품질손실 및 공정능력 (Tolerancing, Quality Loss, and Process Capability)" → 대단원 "공차설계, 품질손실 및 공정능력", 중단원 "공차설계", "품질손실", "공정능력".
+  - 같은 제목을 다른 언어로 함께 적은 괄호(번역 병기)는 빼고 앞의 표기만 쓴다.
+  - 이름은 항목 문장에서 학습 대상인 명사구만 원문 단어 그대로 뽑는다. "the basic theory of"·"introduction to"·"기초 이론"·"이해" 같은 앞뒤 꾸밈말, "its"·관사, 끝의 쉼표·마침표·"and"는 뺀다. 영어는 첫 글자만 대문자로 바꿔도 된다.
+  - 문서에 적히지 않은 하위 주제를 그 과목의 일반 지식으로 만들지 않는다. 목표 문장 하나만 있고 목록이 없으면 그 문장의 명사구로 같은 규칙을 적용한다.
+  - 학습 내용과 무관한 항목(강의 소개·선수과목·성적평가·과제·텀프로젝트·에이전트 구현 같은 실습 활동·장애학생 지원 등)은 넣지 않는다. 한 줄에 학습 주제와 함께 있으면 학습 주제만 남긴다.
+  - 진도계획 칸에 목록이 있어도 주차 번호가 없으면 (다)이고 structure_source는 OUTLINE이다.
+  - 단, 주차 번호 대신 날짜(예: "9/2", "9/9")나 차시(예: "1차시", "2차시")로 행이 나뉘어 강의 순서가 드러나면 진도표가 있는 것이다. (가)·(나)로 보고 week_numbers는 그 순서대로 1, 2, 3…을 매긴다(같은 주의 날짜·차시는 같은 번호).
+  - week_numbers는 모두 빈 배열이다.
+  - "진도표가 없어 목록·강의목표로 만들었다"는 안내는 코드가 붙이므로 warnings에 다시 쓰지 않는다.
+- topic_hints: 강의목표·학습목표·강의 개요·교재 목차에 이 과목이 다루는 큰 주제가 목록이나 쉼표로 나열되어 있으면(예: "Machine Learning, Search algorithms, Markov Decision Process, …") 그 이름을 원문 표기·순서 그대로 적는다. 진도표의 주차 주제를 다시 옮기는 칸이 아니다. 그런 목록이 없으면 빈 배열이고, 지어내지 않는다.
+- 강의 소개 주차의 "Course Introduction"·"강의 소개" 같은 말은 중단원 이름에서 빼고 학습 주제만 남긴다.
+- 진도표가 표로 되어 있으면 표의 칸 안에 실제로 보이는 항목만 쓴다. PDF 글자 정보가 어긋나 강의목표 같은 다른 부분의 목록이 진도표 사이에 섞여 읽힐 수 있으니, 진도표가 있으면 강의목표·개요의 목록을 단원으로 넣지 않는다.
+- 같은 번호의 대단원이 두 번 나오거나 같은 주제가 표기만 달리(단수·복수, 대소문자) 두 번 나오면 하나만 넣는다. 이름 끝의 마침표는 뺀다.
+- 참고문헌 표기("(Ref: Chapter 12 of [H])", "(mimeo if available)" 같은 괄호)는 이름에서 뺀다.
 - 학습 단원에 넣지 않는 것: 강의 소개·오리엔테이션, 행정 안내, 출석·평가 방법, 휴강, 시험 주차 자체, 과제 공지.
-- 자료에 없는 내용을 그 과목의 일반 지식으로 보충하지 않는다. 읽을 수 없거나 서로 맞지 않는 부분은 warnings에 적는다.
-- 단원 이름의 제목 부분은 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자를 고치지 않는다. (가)의 장 제목을 감싼 괄호만 벗겨 번호 옆에 붙인다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색"). (나)에서는 교재 장 번호도 뺀다.
+- 자료에 없는 내용(단원·주제)을 그 과목의 일반 지식으로 보충하지 않는다. 읽을 수 없거나 서로 맞지 않는 부분은 warnings에 적는다.
+- 단원 이름의 제목 부분은 원문 표기 그대로 옮긴다. 번역하거나 맞춤법·대소문자를 고치지 않는다. (가)의 장 제목을 감싼 괄호만 벗겨 번호 옆에 붙인다. (다)는 그 항목의 이름 규칙을 따른다. 괄호나 콜론 뒤의 세부 키워드 목록, "N주차"·"대단원"·"중단원" 같은 표시어, 쪽수는 뺀다(예: "비정보 탐색 (BFS, DFS, 균일 비용)" → "비정보 탐색"). (나)에서는 교재 장 번호도 뺀다.
 - 시험범위 결정:
   1. 사용자가 적은 "시험범위"가 있으면 그 범위 안의 단원만 넣고 scope_source는 USER_INPUT. "기말고사"처럼 시험 이름만 적었으면 계획서에 적힌 그 시험의 범위를 쓴다.
   2. 사용자가 적지 않았고 계획서에 시험이 하나뿐이면 그 범위를 따르고 DOCUMENT.
@@ -173,6 +207,18 @@ const READ_SYLLABUS_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기�
 - 여러 파일이 있으면 함께 읽고 같은 단원을 두 번 넣지 않는다.
 - week_numbers: 각 중단원이 진도표의 몇 주차 행에 나오는지 주차 번호를 모두 적는다(예: 3주차와 4주차에 나오면 [3, 4], 1주차에 다른 절과 함께 나오면 [1]). 진도표가 없거나 주차를 알 수 없으면 빈 배열로 두고 추측하지 않는다. 주 수를 나누거나 걸리는 시간(분)을 계산하지 않는다(코드가 한다).
 - warnings는 한국어 한 문장씩. 없으면 빈 배열.`;
+
+const GROUP_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 한 과목의 중단원 목록(강의 순서, 번호 붙음)을 받아, 대단원을 정하고 이름을 짓는다.
+규칙:
+- 대단원마다 이름(name)과 들어갈 중단원 번호(units)를 낸다. 1번부터 마지막 번호까지 모든 번호를 순서대로 정확히 한 번씩 쓴다. 한 대단원의 번호는 이어진 번호여야 한다(예: [1, 2], [3], [4, 5, 6]). 순서를 바꾸거나 건너뛰지 않는다.
+- 먼저 중단원 하나하나의 크기를 본다. 중단원이 그 자체로 하나의 큰 주제(교재 한 장, 독립된 분야 — 예: "Games", "The Attending Brain", "Reinforcement Learning")이면 그 중단원 혼자 대단원이 된다. 이것은 예외가 아니라 정상이다. 대단원 수를 줄이려고 서로 다른 주제를 합치지 않는다.
+- 같은 주제가 이어지면 한 대단원으로 묶는다: 번호만 다른 같은 이름(예: "Bayesian networks 1", "Bayesian networks 2" → "Bayesian networks"), 같은 분야의 세부 주제(예: "Propositional logic", "First-order logic" → "Logic"; "Tree and graph search", "Dynamic programming, A*" → "Search").
+- "큰 주제 목록"이 주어지면 그 목록이 원문(강의목표·개요)이 정한 대단원 후보다. 각 중단원이 어느 큰 주제에 속하는지 보고, 같은 큰 주제에 속한 연속된 중단원을 묶어 그 큰 주제의 이름을 원문 표기 그대로 대단원 이름으로 쓴다. 목록의 큰 주제 둘을 한 대단원으로 합치지 않는다. 어느 큰 주제에도 속하지 않는 중단원은 위 규칙대로 정한다.
+- 대단원 하나에 중단원은 5개 이하다.
+- 이름은 묶인 내용을 대표하는 짧은 명사구 하나다. 혼자인 대단원은 그 중단원 이름을 그대로 쓴다. 묶인 중단원 이름에 공통으로 나오는 말이 있으면 그 말을 쓰고, 없으면 그 분야에서 통용되는 이름을 쓴다(예: "Stacks", "Queues" → "Linear data structures"; "수요 이론", "공급 이론", "시장 균형" → "시장 이론").
+- 서로 다른 두 분야를 "A and B"·"A 및 B"·"A, B"·"A & B"로 이어 붙인 이름은 쓰지 않는다. 그렇게밖에 설명이 안 되면 두 대단원으로 나눈다(예: "Games"와 "Bayesian networks"는 "Game theory and probability"로 합치지 않고 따로 둔다). 원래 한 주제의 이름이거나(예: "Transformer and LLM") 큰 주제 목록에 그대로 있는 이름은 괜찮다.
+- "Advanced"·"Topics"·"Other"·"기타"·"최신"·"심화" 같은 모호한 이름은 쓰지 않는다.
+- 이름은 중단원 이름과 같은 언어로 짓는다(중단원이 영어면 영어, 한국어면 한국어). 번호·"대단원"·"Part" 같은 표시어는 붙이지 않는다.`;
 
 const PROBLEM_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사용자가 붙여넣은 외부 AI의 문제 목록 텍스트를 문제 자료(problem_sets)와 문항(questions)으로 옮긴다.
 규칙:
@@ -210,6 +256,160 @@ export function workloadsFromWeekNumbers(units: StudyUnit[], weekNumbers: number
   });
 }
 
+const MAX_UNITS_PER_CHAPTER = 5;
+const VAGUE_NAME = /\b(advanced|topics?|other|misc(ellaneous)?)\b|기타|최신|심화/i;
+const HANGUL = /[\uac00-\ud7a3]/;
+
+/** 대단원별 번호가 1부터 n까지 순서대로 한 번씩 쓰였는가 (연속·순서·빠짐 없음) */
+export const numberingOk = (n: number, groups: { units: number[] }[]) => {
+  const flat = groups.flatMap((g) => g.units);
+  return flat.length === n && flat.every((u, i) => u === i + 1);
+};
+
+/** 두 이름을 잇는 말: and·&·및·쉼표 (#226) */
+const JOINED_NAME = /\s(and|&)\s|\s및\s|,/i;
+
+/** 끝 번호를 뗀 이름 키 ("Hash tables 2" → "hash table"). 끝에 번호가 없으면 null */
+const numberedStem = (name: string) => {
+  const m = name.trim().match(/^(.*\S)\s*(\d+|[ivx]+|[①-⑳])$/i);
+  return m ? sameNameKey(m[1]!) : null;
+};
+
+/**
+ * #221·#226: 모델이 묶은 대단원이 규칙을 지키는지 코드로 확인한다. 문제 목록(빈 배열이면 통과).
+ * 구현 가정: 대단원당 중단원 최대 5개, 모호한 이름 금지, 중단원과 같은 문자(한글/로마자)로 짓기,
+ * 번호만 다른 같은 주제("Bayesian networks 1"·"2")가 이웃해 있으면 같은 대단원에 두기(#222 재리뷰 1 — 상한이 없어진 뒤의 퇴화 방지선).
+ * #226: "대단원 수 ≤ 중단원 수의 절반" 상한은 없앴다 — 주차 주제가 장 크기인 과목(인공지능·인지신경과학)에서 다른 분야끼리 묶기를 강제했다.
+ * 이어 붙인 이름("A and B")은 오탐이 있어(예: "Signals and Systems") 여기 넣지 않고 joinedNameProblems로 따로 본다.
+ */
+export function groupingProblems(unitNames: string[], groups: { name: string; units: number[] }[]): string[] {
+  const problems: string[] = [];
+  const n = unitNames.length;
+  const flat = groups.flatMap((g) => g.units);
+  if (!numberingOk(n, groups)) problems.push(`번호는 1부터 ${n}까지 순서대로 한 번씩 써야 하는데 [${flat.join(", ")}]였다`);
+  const koreanUnits = unitNames.filter((name) => HANGUL.test(name)).length * 2 > n;
+  for (const g of groups) {
+    if (g.units.length > MAX_UNITS_PER_CHAPTER) problems.push(`"${g.name}"에 중단원이 ${g.units.length}개다. ${MAX_UNITS_PER_CHAPTER}개 이하로 나눠라`);
+    if (VAGUE_NAME.test(g.name)) problems.push(`"${g.name}"은 모호한 이름이다. 묶인 내용을 대표하는 이름을 써라`);
+    if (koreanUnits !== HANGUL.test(g.name)) problems.push(`"${g.name}"은 중단원과 다른 언어다. ${koreanUnits ? "한국어" : "중단원과 같은 언어(영어)"}로 지어라`);
+  }
+  // 번호만 다른 같은 주제가 이웃해 있는데 다른 대단원에 들어갔는가
+  const groupOf = new Map(groups.flatMap((g, gi) => g.units.map((u) => [u, gi] as const)));
+  for (let i = 1; i < n; i++) {
+    const a = numberedStem(unitNames[i - 1]!);
+    if (a && a === numberedStem(unitNames[i]!) && groupOf.get(i) !== groupOf.get(i + 1)) {
+      problems.push(`${i}번 "${unitNames[i - 1]}"과 ${i + 1}번 "${unitNames[i]}"은 번호만 다른 같은 주제다. 한 대단원에 넣어라`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * #226: 여러 주제를 "A and B"·"A 및 B"·"A, B"로 이어 붙인 대단원 이름. 그 이름이 중단원 이름·큰 주제 목록(topic_hints)에 그대로 있거나
+ * 그 안의 이름이면 원래 한 주제의 이름으로 보고 허용(예: "Transformer and LLM").
+ * #222 재리뷰 2: "Probability and Statistics"·"Signals and Systems" 같은 통용 이름도 잡히므로(오탐), 다시 요청하는 이유로만 쓰고
+ * 끝내 남아도 PARTIAL로 보지 않는다(regroup). 구현 가정: 한국어 "와/과"는 보지 않음 — "수요와 공급"처럼 한 분야 이름에 흔해서.
+ */
+export function joinedNameProblems(unitNames: string[], groups: { name: string; units: number[] }[], hints: string[] = []): string[] {
+  const known = [...unitNames, ...hints].map(sameNameKey);
+  return groups.flatMap((g) => {
+    const key = sameNameKey(g.name);
+    return JOINED_NAME.test(g.name) && !known.some((k) => k === key || k.includes(key))
+      ? [`"${g.name}"은 두 주제를 이어 붙인 이름이다. 서로 다른 주제면 대단원을 나누고, 같은 주제면 하나의 이름으로 지어라`]
+      : [];
+  });
+}
+
+/**
+ * #226: 첫 해석이 준 큰 주제 목록을 묶기 단계에 넘기기 전에 다듬는다 — 빈 이름·과목명·중복 제거, 끝 문장부호 제거.
+ * 구현 가정: 최대 20개, 이름당 80자 (원문 목록을 그대로 다 넘기지 않게)
+ */
+export function cleanHints(hints: string[] | undefined, courseName: string): string[] {
+  const seen = new Set([sameNameKey(courseName)]);
+  const out: string[] = [];
+  for (const raw of hints ?? []) {
+    const name = raw.replace(/^\s*\d+\s*[.)]\s*/, "").replace(/[.,;:\s]+$/, "").trim().slice(0, 80);
+    const key = sameNameKey(name);
+    if (!name || seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+/** 표기만 다른 같은 이름을 하나로 보기 위한 키: 앞 번호·끝 문장부호·대소문자·영어 복수형 s 차이를 무시 */
+export const sameNameKey = (name: string) => name.normalize("NFKC").toLowerCase()
+  .replace(/^\s*\d+\s*[.)]\s*/, "").replace(/[.,;:\s]+$/, "")
+  .split(/\s+/).map(singular).join(" ");
+/** 영어 단어의 단순 단수형 (businesses → business, theories → theory, models → model, class → class) */
+function singular(w: string) {
+  if (!/^[a-z]{4,}$/.test(w)) return w;
+  if (/(ss|sh|ch|x)es$/.test(w)) return w.slice(0, -2);
+  if (/[^aeiou]ies$/.test(w)) return `${w.slice(0, -3)}y`;
+  if (/[^s]s$/.test(w)) return w.slice(0, -1);
+  return w;
+}
+
+type ReadChapter = { name: string; units: { name: string; week_numbers: number[] }[] };
+/**
+ * #221: 같은 대단원·중단원이 표기만 달리 두 번 나오면 하나로 합친다(앞의 것 이름 유지, 주차 근거는 합침).
+ * PDF 글자 정보가 어긋나 다른 부분(강의목표 목록)의 항목이 진도표에 섞여 읽히는 경우가 있다 — 예: 금융공학 15–16주차.
+ */
+export function mergeDuplicateNames(chapters: ReadChapter[]): ReadChapter[] {
+  const byKey = new Map<string, ReadChapter>();
+  const merged: ReadChapter[] = [];
+  // 글자 정보가 끊겨 "or ML modelling…"처럼 앞에 접속사·끝에 마침표가 붙어 읽힌 이름을 다듬는다
+  // 소문자 "or "/"and "만 뗌 — "OR models"(경영과학)·"AND gates"(디지털 논리) 같은 정상 이름은 그대로 (#222 리뷰)
+  const tidy = (name: string) => name.replace(/^(or|and|및|또는)\s+/, "").replace(/\.$/, "").trim() || name;
+  chapters = chapters.map((c) => ({ name: tidy(c.name), units: c.units.map((u) => ({ ...u, name: tidy(u.name) })) }));
+  for (const c of chapters) {
+    const key = sameNameKey(c.name);
+    const target = byKey.get(key);
+    if (target) target.units.push(...c.units.map((u) => ({ ...u })));
+    else { const copy = { name: c.name, units: c.units.map((u) => ({ ...u })) }; byKey.set(key, copy); merged.push(copy); }
+  }
+  for (const c of merged) {
+    const seen = new Map<string, { name: string; week_numbers: number[] }>();
+    c.units = c.units.filter((u) => {
+      const prev = seen.get(sameNameKey(u.name));
+      if (!prev) { seen.set(sameNameKey(u.name), u); return true; }
+      prev.week_numbers = [...new Set([...prev.week_numbers, ...u.week_numbers])].sort((a, b) => a - b);
+      return false;
+    });
+  }
+  return merged;
+}
+
+/** 대단원 묶기 결과별 안내 (#221) */
+const GROUPING_WARNING = {
+  REUSED: "같은 강의계획서라 앞서 묶은 대단원을 그대로 썼습니다",
+  CLEAN: "강의계획서에 대단원 구분이 없어 내용에 맞춰 대단원을 묶고 이름을 붙였습니다. 묶음과 이름이 맞는지 확인하세요",
+  PARTIAL: "강의계획서에 대단원 구분이 없어 대단원을 묶었지만 이름 규칙을 다 지키지 못했습니다. 같은 과목에 같은 파일을 다시 올려도 이 묶음을 그대로 쓰니, 대단원 이름을 꼭 확인하고 필요하면 해석 결과에서 직접 고치세요",
+  FAILED: "강의계획서에 대단원 구분이 없고 대단원을 나누지 못해 중단원을 한 묶음으로 넣었습니다. 다시 올리거나 직접 나눠 주세요",
+} as const;
+
+/**
+ * 같은 내용을 다시 올렸을 때(#187 결정성): 뽑은 중단원 이름·순서가 앞의 묶음과 같으면 그 묶음을 번호 목록으로 돌려줌. 다르면 null
+ */
+export function reuseGrouping(unitNames: string[], previous: { chapters: { name: string; units: string[] }[] } | undefined, courseName?: string): { name: string; units: number[] }[] | null {
+  if (!previous?.chapters.length) return null;
+  const prevNames = previous.chapters.flatMap((c) => c.units);
+  if (prevNames.length !== unitNames.length || prevNames.some((n, i) => sameNameKey(n) !== sameNameKey(unitNames[i]!))) return null;
+  let at = 0;
+  const groups = previous.chapters.filter((c) => c.units.length).map((c) => ({ name: c.name, units: c.units.map(() => ++at) }));
+  // #222 리뷰(재희·유진): 묶기에 실패해 저장된 한 묶음(FAILED — 과목명 한 묶음)이나 개수 규칙을 어긴 묶음은 다시 쓰지 않고 새로 묶는다.
+  // 그대로 쓰면 "다시 올려 보세요" 안내대로 다시 올려도 영원히 나뉘지 않는다.
+  // 구현 가정: 중단원 2개 이상인데 대단원이 하나뿐이고 그 이름이 과목명이면 실패 결과(FAILED는 과목명 한 묶음)로 본다.
+  // #222 재리뷰 3: 모델이 정상으로 한 대단원에 묶은 결과(과목명이 아닌 이름)는 다시 씀. 과목명을 모르면 예전처럼 하나뿐이면 실패로 봄
+  if (unitNames.length >= 2 && groups.length < 2 && (courseName === undefined || sameNameKey(groups[0]!.name) === sameNameKey(courseName))) return null;
+  if (!numberingOk(unitNames.length, groups) || groups.some((g) => g.units.length > MAX_UNITS_PER_CHAPTER)) return null;
+  return groups;
+}
+
+const addUsage = (a: AgentUsage | undefined, b: AgentUsage | undefined): AgentUsage | undefined =>
+  !a ? b : !b ? a : { model: a.model, input_tokens: a.input_tokens + b.input_tokens, output_tokens: a.output_tokens + b.output_tokens, total_tokens: a.total_tokens + b.total_tokens };
+
 export interface GeminiAgentOptions {
   client: GeminiClient;
   newId?: (prefix: string) => string;
@@ -237,6 +437,47 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
     return { chapters, units, warnings };
   };
 
+  /**
+   * 대단원 묶기 단계(#221·#226). 규칙을 다 지킨 답이 나오면 바로 쓰고(clean), 끝내 남으면 번호(순서·빠짐)·대단원당 개수가 맞는 답 중
+   * 위반이 가장 적은 것을 쓴다(clean=false — 사용자에게 따로 알림).
+   * 번호가 맞는 답이 하나도 없거나 요청이 실패하면 groups 없이 돌려준다.
+   */
+  const regroup = async (course: Course, unitNames: string[], hints: string[]): Promise<{ groups?: { name: string; units: number[] }[]; usage?: AgentUsage; clean?: boolean }> => {
+    if (unitNames.length < 2) return {};
+    const list = unitNames.map((n, i) => `${i + 1}. ${n}`).join("\n");
+    const hintText = hints.length ? `\n\n큰 주제 목록(강의계획서 원문): ${hints.join(" / ")}` : "";
+    let usage: AgentUsage | undefined;
+    let feedback = "";
+    let best: { groups: { name: string; units: number[] }[]; problems: number } | undefined;
+    let softOnly: { groups: { name: string; units: number[] }[]; problems: number } | undefined;
+    // 구현 가정: 첫 요청 + 고쳐 달라는 요청 1번 (해석 1번당 Gemini 호출은 최대 3번 — 앱 호출 한도는 해석 1번을 1회로 셈)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        // #226: 대단원 수 범위를 숫자로 주지 않는다 — 숫자가 있으면 모델이 상한에 맞추려고 다른 분야끼리 묶었다
+        const r = await opts.client.generateJson("readSyllabus", GroupOutput, GROUP_SYSTEM,
+          `과목: ${course.name}\n중단원 ${unitNames.length}개:\n${list}${hintText}${feedback}`);
+        usage = addUsage(usage, r.usage);
+        const hard = groupingProblems(unitNames, r.value.groups);
+        const joined = joinedNameProblems(unitNames, r.value.groups, hints);
+        const problems = [...hard, ...joined];
+        if (!problems.length) return { groups: r.value.groups, usage, clean: true };
+        // 이어 붙인 이름만 남은 답은 오탐일 수 있어 한 번 더 요청하되, 끝내 남으면 규칙을 지킨 답(clean)으로 씀 (#222 재리뷰 2)
+        if (!hard.length && (!softOnly || joined.length < softOnly.problems)) softOnly = { groups: r.value.groups, problems: joined.length };
+        // 번호(순서·빠짐)·대단원당 개수(5개 이하)는 반드시 지켜야 함. 이름(모호함·언어)·번호 이웃 위반만 남은 답은 후보로 둠
+        const shapeOk = r.value.groups.every((g) => g.units.length <= MAX_UNITS_PER_CHAPTER);
+        if (numberingOk(unitNames.length, r.value.groups) && shapeOk && (!best || problems.length < best.problems)) best = { groups: r.value.groups, problems: problems.length };
+        feedback = `\n\n앞의 답은 규칙을 어겼다. 고쳐서 다시 내라:\n- ${problems.join("\n- ")}\n앞의 답: ${JSON.stringify(r.value.groups)}`;
+      } catch (e) {
+        if (e instanceof AgentOutputError) { usage = addUsage(usage, e.usage); continue; }
+        // 한도 초과·시간 초과 등: 첫 해석은 이미 성공했으므로 버리지 않는다
+        break;
+      }
+    }
+    if (softOnly) return { groups: softOnly.groups, usage, clean: true };
+    return { ...(best ? { groups: best.groups, clean: false } : {}), usage };
+  };
+
+
   return {
     ...base,
 
@@ -257,18 +498,37 @@ export function createGeminiAgent(opts: GeminiAgentOptions): SwanAgent {
         input.files.length ? `올린 파일: ${names}` : "",
         input.text?.trim() ? `붙여넣은 강의계획서 텍스트:\n${input.text.trim()}` : "",
       ].filter(Boolean).join("\n\n");
-      const { value: out, usage } = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
-      // 원문에 대단원이 없으면 모델이 묶은 방식·이름을 쓰지 않고, 과목명 한 묶음으로 정한다.
-      // 같은 파일을 여러 번 넣어도 대단원이 매번 달라지던 문제(#166) 때문. 중단원 순서는 그대로 둔다.
-      const grouped = out.chapters_in_source ? out : {
-        ...out,
-        chapters: [{ name: course.name, units: out.chapters.flatMap((c) => c.units) }],
-      };
-      const { chapters, units, warnings } = toSyllabus(course, ctx, grouped);
+      const first = await opts.client.generateJson("readSyllabus", SyllabusReadOutput, READ_SYLLABUS_SYSTEM, user, input.files);
+      let out = { ...first.value, chapters: mergeDuplicateNames(first.value.chapters) };
+      let usage = first.usage;
+      const outline = out.structure_source === "OUTLINE";
+      // #221: 원문에 대단원 구분이 없어도(가·다가 아님) 대단원>중단원 구조를 만든다(기획 §4.2·§8.3.3). #166 때의 '과목명 한 묶음'은 없앴다.
+      // 묶기는 따로 맡긴다: 중단원 목록만 주고 연속 묶음의 크기·이름을 받아 코드가 규칙을 검사하고, 어기면 무엇을 어겼는지
+      // 알려 다시 요청한다. 끝내 어기면 번호가 맞는 답 중 위반이 가장 적은 것을, 그것도 없으면 과목명 한 묶음을 쓰고 알린다. 구현 가정: 묶음·이름은 실행마다 조금 다를 수 있어 확인을 안내한다.
+      let grouping: "REUSED" | "CLEAN" | "PARTIAL" | "FAILED" | null = null;
+      if (!out.chapters_in_source && !outline) {
+        const flat = out.chapters.flatMap((c) => c.units);
+        const reused = reuseGrouping(flat.map((u) => u.name), input.previous, course.name);
+        const regrouped = reused ? { groups: reused, clean: true, usage: undefined } : await regroup(course, flat.map((u) => u.name), cleanHints(out.topic_hints, course.name));
+        usage = addUsage(usage, regrouped.usage);
+        grouping = reused ? "REUSED" : regrouped.groups ? (regrouped.clean ? "CLEAN" : "PARTIAL") : "FAILED";
+        if (regrouped.groups) {
+          out = { ...out, chapters: regrouped.groups.map((g) => ({ name: g.name, units: g.units.map((i) => flat[i - 1]!) })) };
+        } else {
+          // 묶지 못하면 첫 해석이 붙인 임시 이름("강의진도계획" 등) 대신 과목명 한 묶음으로 둔다
+          out = { ...out, chapters: [{ name: course.name, units: flat }] };
+        }
+      }
+      // 모델이 "진도표가 없어…" 안내를 직접 적어도 코드 안내 하나만 남긴다
+      // 코드 안내와 같은 내용("진도표가 없어 … 단원을 만들었다")만 거르고, 다른 내용의 경고(예: 시험범위를 확인 못 함)는 남김
+      const deduped = outline ? { ...out, warnings: out.warnings.filter((w) => !(w.includes("진도표가 없어") && /단원|구성/.test(w))) } : out;
+      const { chapters, units, warnings } = toSyllabus(course, ctx, deduped);
       // toSyllabus는 중단원이 없는 대단원을 건너뛰므로, 같은 순서로 펼쳐 단원 ID와 주차 번호를 짝짓는다
-      const sourceUnits = grouped.chapters.filter((c) => c.units.length).flatMap((c) => c.units);
-      const workloads = workloadsFromWeekNumbers(units, sourceUnits.map((u) => u.week_numbers));
-      if (!out.chapters_in_source && units.length) warnings.push(`강의계획서에 대단원 구분이 없어 중단원을 '${course.name}' 한 묶음으로 넣었습니다`);
+      const sourceUnits = out.chapters.filter((c) => c.units.length).flatMap((c) => c.units);
+      // 구현 가정: OUTLINE에는 주차 근거가 없으므로 모델이 주차를 적었더라도 주 수를 붙이지 않는다(분량 기본값은 기존 규칙)
+      const workloads = outline ? [] : workloadsFromWeekNumbers(units, sourceUnits.map((u) => u.week_numbers));
+      if (outline && units.length) warnings.push("강의계획서에 주차별 진도표가 없어 진도계획·교재 목차·강의 개요·강의목표에 적힌 주제로 대단원과 중단원을 만들었습니다. 실제 진도와 다를 수 있으니 확인하세요");
+      if (grouping && units.length) warnings.push(GROUPING_WARNING[grouping]);
       if (out.scope_source === "WHOLE_COURSE") {
         warnings.push("시험범위를 정하지 못해 강의계획서의 학습 단원을 모두 넣었습니다. 시험범위 칸에 '기말고사'·'3~7주차'처럼 적으면 그 범위만 넣습니다");
       } else if (out.scope_source === "DOCUMENT" && !scope) {

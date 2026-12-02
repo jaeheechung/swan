@@ -1,6 +1,6 @@
 import { Course } from "@swan/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { createGeminiAgent, createGeminiClient, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
+import { cleanHints, createGeminiAgent, createGeminiClient, groupingProblems, joinedNameProblems, mergeDuplicateNames, reuseGrouping, sameNameKey, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
 import {
   AgentInputError,
   AgentOutputError,
@@ -123,7 +123,7 @@ describe("Gemini 클라이언트 (#164)", () => {
     const parsed = await syllabus.agent.parseSyllabus(ai, "SYLLABUS", "x", empty());
     expect(parsed.usage).toEqual(expected);
 
-    const read = agentWith(reply({ chapters_in_source: true, scope_source: "USER_INPUT", chapters: [{ name: "탐색", units: [{ name: "A", week_numbers: [1] }] }], warnings: [] }));
+    const read = agentWith(reply({ chapters_in_source: true, structure_source: "SCHEDULE", scope_source: "USER_INPUT", chapters: [{ name: "탐색", units: [{ name: "A", week_numbers: [1] }] }], warnings: [] }));
     expect((await read.agent.readSyllabus(ai, { files: [], text: "1주 탐색" }, empty())).usage).toEqual(expected);
 
     const ctx = { ...empty(), chapters: parsed.chapters, units: parsed.units };
@@ -256,7 +256,7 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
   const read = (scope_source: string, extra: { chapters?: ReadChapter[]; [k: string]: unknown } = {}) => {
     const chapters = extra.chapters ?? [{ name: "1. 탐색", units: [{ name: "1.1 비정보 탐색" }, { name: "1.2 휴리스틱 탐색" }] }];
     return {
-      warnings: [], scope_source, chapters_in_source: true, ...extra,
+      warnings: [], scope_source, chapters_in_source: true, structure_source: "SCHEDULE", ...extra,
       // 모델 응답에는 단원마다 week_numbers가 있다(없으면 빈 배열)
       chapters: chapters.map((c) => ({ ...c, units: c.units.map((u) => ({ week_numbers: [], ...u })) })),
     };
@@ -283,21 +283,214 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     expect(doc.warnings).toContainEqual(expect.stringContaining("강의계획서에 적힌 시험범위"));
   });
 
-  it("원문에 대단원이 없으면 모델이 묶은 방식을 버리고 과목명 한 묶음으로 넣는다 (같은 파일 → 같은 대단원)", async () => {
-    const { agent } = agentWith(read("USER_INPUT", {
+  describe("원문에 대단원 구분이 없으면 묶기를 따로 맡긴다 (#221)", () => {
+    const six = ["Stacks", "Queues", "Hash tables 1", "Hash tables 2", "Sorting", "Searching"];
+    const flatRead = read("USER_INPUT", {
       chapters_in_source: false,
-      chapters: [
-        { name: "벡터와 함수", units: [{ name: "Vectors and matrices" }, { name: "Functions" }] },
-        { name: "미분", units: [{ name: "Differentiation" }] },
-      ],
-    }));
-    const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "중간고사" }, empty());
-    expect(r.chapters.map((c) => c.name)).toEqual(["인공지능"]);
-    expect(r.units.map((u) => [u.name, u.display_order])).toEqual([["Vectors and matrices", 1], ["Functions", 2], ["Differentiation", 3]]);
-    expect(r.warnings).toContainEqual(expect.stringContaining("대단원 구분이 없어"));
+      chapters: [{ name: "자료구조", units: six.map((name, i) => ({ name, week_numbers: [i + 1] })) }],
+    });
+    const good = { groups: [{ name: "Linear data structures", units: [1, 2] }, { name: "Hash tables", units: [3, 4] }, { name: "Algorithms", units: [5, 6] }] };
+
+    it("중단원 목록만 보내 대단원별 중단원 번호·이름을 받아 대단원을 만들고, 주차 근거와 순서는 그대로 둔다", async () => {
+      const { agent, calls } = agentWith(flatRead, good);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(calls).toHaveLength(2);
+      expect(JSON.parse(String(calls[0]!.init.body)).systemInstruction.parts[0].text).toContain("대단원은 다음 단계에서 따로 묶는다");
+      const second = JSON.parse(String(calls[1]!.init.body));
+      expect(second.systemInstruction.parts[0].text).toContain("모든 번호를 순서대로 정확히 한 번씩");
+      expect(second.contents[0].parts[0].text).toContain("1. Stacks\n2. Queues");
+      expect(second.contents[0].parts).toHaveLength(1); // 파일은 다시 보내지 않는다
+      expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Algorithms"]);
+      expect(r.units.map((u) => u.name)).toEqual(six);
+      expect(r.units.map((u) => r.chapters.findIndex((c) => c.chapter_id === u.chapter_id))).toEqual([0, 0, 1, 1, 2, 2]);
+      expect(r.workloads).toHaveLength(6);
+      expect(r.warnings).toContainEqual(expect.stringContaining("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"));
+    });
+
+    it("규칙을 어기면 무엇을 어겼는지 알려 한 번 더 요청하고, 고친 답을 쓴다", async () => {
+      const { agent, calls } = agentWith(flatRead, { groups: [{ name: "Advanced Topics", units: [1, 2, 3, 4, 5, 6] }] }, good);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(calls).toHaveLength(3);
+      const retry = JSON.parse(String(calls[2]!.init.body)).contents[0].parts[0].text as string;
+      expect(retry).toContain("규칙을 어겼다");
+      expect(retry).toContain("6개다");
+      expect(retry).toContain("모호한 이름");
+      expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Algorithms"]);
+    });
+
+    it("두 번 모두 번호가 틀리면 과목명 한 묶음으로 두고(첫 해석의 임시 이름을 쓰지 않음), 나누지 못했다고 알린다", async () => {
+      const bad = { groups: [{ name: "Linear data structures", units: [1, 3] }] };
+      const { agent, calls } = agentWith(flatRead, bad, bad);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(calls).toHaveLength(3); // 첫 해석 1 + 묶기 2 (재요청 1번까지)
+      expect(r.chapters.map((c) => c.name)).toEqual(["인공지능"]);
+      expect(r.units).toHaveLength(6);
+      expect(r.warnings).toContainEqual(expect.stringContaining("대단원을 나누지 못해"));
+    });
+
+    it("번호·개수·대단원 수는 맞고 가벼운 위반(이름)만 끝내 남으면 위반이 가장 적은 답을 쓰되, 규칙을 다 지키지 못했다고 따로 알린다", async () => {
+      const twoProblems = { groups: [{ name: "Other topics", units: [1, 2, 3] }, { name: "기타", units: [4, 5, 6] }] };
+      const oneProblem = { groups: [{ name: "Linear data structures", units: [1, 2] }, { name: "Hash tables", units: [3, 4] }, { name: "Advanced", units: [5, 6] }] };
+      const { agent, calls } = agentWith(flatRead, twoProblems, oneProblem);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(calls).toHaveLength(3);
+      expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Advanced"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("규칙을 다 지키지 못했습니다"));
+      expect(r.warnings.some((w) => w.includes("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"))).toBe(false);
+    });
+
+    it("혼자인 대단원(중단원이 그 자체로 큰 주제)도 정상으로 쓰고, 대단원 수 범위를 숫자로 주지 않는다 (#226)", async () => {
+      const topics = ["Search", "Games", "Logic", "Probability", "Learning", "Planning"];
+      const read6 = read("USER_INPUT", { chapters_in_source: false, chapters: [{ name: "x", units: topics.map((name, i) => ({ name, week_numbers: [i + 1] })) }] });
+      const singles = { groups: topics.map((name, i) => ({ name, units: [i + 1] })) };
+      const { agent, calls } = agentWith(read6, singles);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(calls).toHaveLength(2);
+      expect(r.chapters.map((c) => c.name)).toEqual(topics);
+      const sent = JSON.parse(String(calls[1]!.init.body));
+      expect(sent.contents[0].parts[0].text).not.toContain("대단원 수:");
+      expect(sent.systemInstruction.parts[0].text).toContain("혼자 대단원이 된다. 이것은 예외가 아니라 정상이다");
+    });
+
+    it("인공지능 \"Games 부터\": 다른 분야를 and로 이어 붙인 대단원(\"Game theory and probability\")은 고쳐 달라고 다시 요청하고, 큰 주제 목록을 묶기 단계에 넘긴다 (#226)", async () => {
+      const units = ["Games", "Bayesian networks 1", "Bayesian networks 2", "Propositional logic", "First-order logic", "RNN, Attention", "Transformer and LLM"];
+      const hints = ["Machine Learning", "Search algorithms", "Markov Decision Process", "Reinforcement Learning", "Games", "Bayesian network", "Logic", "Transformer and LLM"];
+      const first = read("USER_INPUT", { chapters_in_source: false, topic_hints: hints, chapters: [{ name: "강의진도계획", units: units.map((name, i) => ({ name, week_numbers: [i + 9] })) }] });
+      const merged = { groups: [{ name: "Game theory and probability", units: [1, 2, 3] }, { name: "Logic and deep learning", units: [4, 5, 6, 7] }] };
+      const fixed = { groups: [
+        { name: "Games", units: [1] }, { name: "Bayesian network", units: [2, 3] }, { name: "Logic", units: [4, 5] }, { name: "Transformer and LLM", units: [6, 7] },
+      ] };
+      const { agent, calls } = agentWith(first, merged, fixed);
+      const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "기말고사, Games 부터" }, empty());
+      expect(calls).toHaveLength(3);
+      const firstGroup = JSON.parse(String(calls[1]!.init.body)).contents[0].parts[0].text as string;
+      expect(firstGroup).toContain("큰 주제 목록(강의계획서 원문): Machine Learning / Search algorithms / Markov Decision Process / Reinforcement Learning / Games / Bayesian network / Logic / Transformer and LLM");
+      const retry = JSON.parse(String(calls[2]!.init.body)).contents[0].parts[0].text as string;
+      expect(retry).toContain("\"Game theory and probability\"은 두 주제를 이어 붙인 이름");
+      expect(retry).toContain("\"Logic and deep learning\"은 두 주제를 이어 붙인 이름");
+      expect(r.chapters.map((c) => c.name)).toEqual(["Games", "Bayesian network", "Logic", "Transformer and LLM"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"));
+    });
+
+    it("큰 주제 목록 다듬기: 번호·끝 문장부호·빈 이름·과목명·중복을 빼고 최대 20개 (#226)", () => {
+      expect(cleanHints(["1. Machine Learning,", " ", "인공지능", "machine learning", "Games."], "인공지능")).toEqual(["Machine Learning", "Games"]);
+      expect(cleanHints(undefined, "x")).toEqual([]);
+      expect(cleanHints(Array.from({ length: 30 }, (_, i) => `T${i}`), "x")).toHaveLength(20);
+    });
+
+    it("대단원당 6개 이상인 답은 끝내 남아도 쓰지 않는다 (개수는 반드시 지킴)", async () => {
+      const tooBig = { groups: [{ name: "Data structures", units: [1, 2, 3, 4, 5, 6] }] };
+      const { agent } = agentWith(flatRead, tooBig, tooBig);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.chapters.map((c) => c.name)).toEqual(["인공지능"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("대단원을 나누지 못해"));
+    });
+
+    it("같은 내용을 다시 올려 앞의 묶음(previous)을 받았고 중단원 이름·순서가 같으면, 묶기를 다시 맡기지 않고 그 묶음을 쓴다 (#187 결정성)", async () => {
+      const previous = { chapters: [{ name: "선형 자료구조", units: ["Stacks", "Queues"] }, { name: "해시", units: ["Hash tables 1", "Hash tables 2"] }, { name: "알고리즘", units: ["Sorting", "Searching"] }] };
+      const { agent, calls } = agentWith(flatRead, good);
+      const r = await agent.readSyllabus(ai, { files: [pdf()], previous }, empty());
+      expect(calls).toHaveLength(1); // 첫 해석만
+      expect(r.chapters.map((c) => c.name)).toEqual(["선형 자료구조", "해시", "알고리즘"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("앞서 묶은 대단원을 그대로"));
+      // 뽑은 중단원이 달라졌으면 앞의 묶음을 쓰지 않고 다시 묶음
+      const changed = { chapters: [{ name: "x", units: ["Stacks", "Queues", "Hash tables 1"] }] };
+      const again = agentWith(flatRead, good);
+      await again.agent.readSyllabus(ai, { files: [pdf()], previous: changed }, empty());
+      expect(again.calls).toHaveLength(2);
+    });
+
+    it("묶기에 실패해 저장된 한 묶음(FAILED)이나 대단원당 6개 이상인 묶음은 다시 올려도 재사용하지 않고 새로 묶는다 (#222 리뷰)", async () => {
+      const failed = { chapters: [{ name: "인공지능", units: six }] };
+      const retry = agentWith(flatRead, good);
+      const r = await retry.agent.readSyllabus(ai, { files: [pdf()], previous: failed }, empty());
+      expect(retry.calls).toHaveLength(2); // 첫 해석 + 다시 묶기
+      expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Algorithms"]);
+      expect(r.warnings.some((w) => w.includes("앞서 묶은 대단원을 그대로"))).toBe(false);
+      const seven = [...six, "Graphs"];
+      expect(reuseGrouping(seven, { chapters: [{ name: "A", units: seven.slice(0, 1) }, { name: "B", units: seven.slice(1) }] })).toBeNull();
+      // 성공한 묶음(PARTIAL 포함)은 그대로 다시 씀 — 안내 문구에 그렇게 적는다
+      expect(reuseGrouping(six, { chapters: [{ name: "A", units: six.slice(0, 3) }, { name: "B", units: six.slice(3) }] })).toEqual([{ name: "A", units: [1, 2, 3] }, { name: "B", units: [4, 5, 6] }]);
+      // 중단원이 하나뿐이면 대단원 하나가 정상
+      expect(reuseGrouping(["Stacks"], { chapters: [{ name: "자료구조", units: ["Stacks"] }] })).toEqual([{ name: "자료구조", units: [1] }]);
+    });
+
+    it("이어 붙인 이름만 끝내 남은 답(예: \"Probability and Statistics\")은 한 번 더 요청하되, 규칙을 지킨 답(CLEAN)으로 쓴다 (#222 재리뷰 2)", async () => {
+      const units = ["Probability", "Statistics", "Regression"];
+      const first = read("USER_INPUT", { chapters_in_source: false, chapters: [{ name: "x", units: units.map((name, i) => ({ name, week_numbers: [i + 1] })) }] });
+      const joined = { groups: [{ name: "Probability and Statistics", units: [1, 2] }, { name: "Regression", units: [3] }] };
+      const { agent, calls } = agentWith(first, joined, joined);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(calls).toHaveLength(3);
+      expect(r.chapters.map((c) => c.name)).toEqual(["Probability and Statistics", "Regression"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"));
+      expect(r.warnings.some((w) => w.includes("규칙을 다 지키지 못했습니다"))).toBe(false);
+    });
+
+    it("모델이 정상으로 한 대단원에 묶은 결과(과목명이 아닌 이름)는 다시 올리면 그대로 쓴다 — 과목명 한 묶음(FAILED)만 새로 묶음 (#222 재리뷰 3)", () => {
+      const three = ["Hash tables 1", "Hash tables 2", "Hash tables 3"];
+      expect(reuseGrouping(three, { chapters: [{ name: "Hash tables", units: three }] }, "자료구조")).toEqual([{ name: "Hash tables", units: [1, 2, 3] }]);
+      expect(reuseGrouping(three, { chapters: [{ name: "자료구조", units: three }] }, "자료구조")).toBeNull();
+    });
+
+    it("PARTIAL 안내에 같은 파일을 다시 올려도 같은 묶음을 쓴다고 적는다 (#222 리뷰)", async () => {
+      const twoProblems = { groups: [{ name: "Other topics", units: [1, 2, 3] }, { name: "기타", units: [4, 5, 6] }] };
+      const { agent } = agentWith(flatRead, twoProblems, twoProblems);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.warnings).toContainEqual(expect.stringContaining("같은 파일을 다시 올려도 이 묶음을 그대로 쓰니"));
+    });
+
+    it("묶기 요청이 실패해도(한도 초과 등) 처음 해석은 버리지 않는다", async () => {
+      const { agent } = agentWith(flatRead, { status: 400, body: { error: { message: "bad" } } });
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.units).toHaveLength(6);
+    });
+
+    it("원문에 대단원이 있거나(장·Part) 진도표 없는 목록이면 묶기를 다시 맡기지 않는다", async () => {
+      const withChapters = agentWith(read("USER_INPUT"));
+      await withChapters.agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(withChapters.calls).toHaveLength(1);
+      const outline = agentWith(read("WHOLE_COURSE", { structure_source: "OUTLINE", chapters_in_source: false }));
+      await outline.agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(outline.calls).toHaveLength(1);
+    });
+
+    it("검사: 번호 순서·빠짐, 대단원당 5개 이하, 모호한 이름, 중단원과 같은 언어, 이어 붙인 이름 — 대단원 수 상한은 없음 (#226)", () => {
+      expect(groupingProblems(six, good.groups)).toEqual([]);
+      expect(groupingProblems(six, [{ name: "A", units: [1, 2, 4] }, { name: "B", units: [3, 5, 6] }])[0]).toContain("순서대로 한 번씩");
+      expect(groupingProblems(six, [{ name: "A", units: [1, 2] }])[0]).toContain("[1, 2]였다");
+      // 혼자인 대단원은 정상이지만, 번호만 다른 같은 주제("Hash tables 1"·"2")가 이웃해 있는데 갈라 놓으면 위반 (#222 재리뷰 1)
+      expect(groupingProblems(six, [1, 2, 3, 4, 5, 6].map((u) => ({ name: `T${u}`, units: [u] })))).toEqual([expect.stringContaining("번호만 다른 같은 주제")]);
+      expect(groupingProblems(["Stacks", "Queues", "Sorting"], [1, 2, 3].map((u) => ({ name: `T${u}`, units: [u] })))).toEqual([]);
+      expect(groupingProblems(["Bayesian networks 1", "Bayesian networks 2", "Logic"], [{ name: "Bayesian networks", units: [1, 2] }, { name: "Logic", units: [3] }])).toEqual([]);
+      // 이어 붙인 이름(따로 검사): 서로 다른 주제를 and·&·및·쉼표로 이으면 위반, 원래 한 주제의 이름(중단원 이름·큰 주제 목록에 있음)이면 허용
+      const ai7 = ["Games", "Bayesian networks 1", "RNN, Attention", "Transformer and LLM"];
+      expect(joinedNameProblems(ai7, [{ name: "Game theory and probability", units: [1, 2] }, { name: "Deep learning", units: [3, 4] }])).toEqual([expect.stringContaining("이어 붙인 이름")]);
+      expect(joinedNameProblems(ai7, [{ name: "Games", units: [1] }, { name: "Bayesian networks", units: [2] }, { name: "RNN, Attention", units: [3] }, { name: "Transformer and LLM", units: [4] }])).toEqual([]);
+      expect(joinedNameProblems(ai7, [{ name: "Games", units: [1, 2] }, { name: "Transformers & LLMs", units: [3, 4] }], ["Transformer and LLM"])).toEqual([expect.stringContaining("이어 붙인 이름")]);
+      expect(joinedNameProblems(["수요", "공급"], [{ name: "수요 및 공급", units: [1, 2] }], ["수요 및 공급"])).toEqual([]);
+      // 오탐 사례(통용 이름)도 잡힘 — 그래서 PARTIAL 판정에는 넣지 않는다 (아래 regroup 테스트)
+      expect(joinedNameProblems(["Probability", "Statistics"], [{ name: "Probability and Statistics", units: [1, 2] }])).toHaveLength(1);
+      // 한국어 "와/과"는 보지 않음 (구현 가정)
+      expect(joinedNameProblems(["수요 이론", "공급 이론"], [{ name: "수요와 공급", units: [1, 2] }])).toEqual([]);
+      expect(groupingProblems(six, [{ name: "Data structures", units: [1, 2, 3, 4, 5, 6] }])[0]).toContain("6개다");
+      expect(groupingProblems(six, [{ name: "Other topics", units: [1, 2] }, { name: "자료구조", units: [3, 4, 5, 6] }])).toEqual([
+        expect.stringContaining("모호한 이름"), expect.stringContaining("다른 언어"),
+      ]);
+      expect(groupingProblems(["수요 이론", "공급 이론"], [{ name: "Market theory", units: [1, 2] }])[0]).toContain("한국어로");
+      expect(groupingProblems(["수요 이론", "공급 이론"], [{ name: "시장 이론", units: [1, 2] }])).toEqual([]);
+    });
   });
 
-  it("장·절 번호로 된 진도표는 장 = 대단원, 절 = 중단원이고, 제목은 번호 옆에 붙인다. 주제 이름만 있으면 지금 규칙 그대로", async () => {
+  it("외부 AI 텍스트(짭라버스) 해석도 대단원 구분이 없으면 내용에 맞춰 묶도록 지시한다 (#221)", async () => {
+    const { agent, calls } = agentWith({ chapters: [{ name: "탐색", units: [{ name: "A" }] }], warnings: [] });
+    await agent.parseSyllabus(ai, "PSEUDO_SYLLABUS", "1. A", empty());
+    const system = JSON.parse(String(calls[0]!.init.body)).systemInstruction.parts[0].text as string;
+    expect(system).toContain("연속된 중단원끼리 묶어 대단원을 만들고 이름을 짓는다");
+    expect(system).not.toContain("대단원 하나에 모든 중단원을 넣고");
+  });
+
+  it("장·절 번호로 된 진도표는 장 = 대단원, 절 = 중단원이고, 제목은 번호 옆에 붙인다", async () => {
     const { agent, calls } = agentWith(read("WHOLE_COURSE", {
       chapters: [
         { name: "Chapter 1 Vectors and matrices", units: [{ name: "1.1" }, { name: "1.2" }] },
@@ -339,6 +532,115 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     const schema = JSON.stringify(JSON.parse(String(calls[0]!.init.body)).generationConfig.responseJsonSchema);
     expect(schema).toContain("week_numbers");
     expect(schema).not.toContain("minutes");
+  });
+
+  describe("주차별 진도표가 없는 계획서 (#221)", () => {
+    // 진도계획 칸이 비어 있고("See the syllabus.") 강의목표에만 번호 목록이 있는 계획서 (방어 처리)
+    const finance = (extra: Record<string, unknown> = {}) => read("WHOLE_COURSE", {
+      structure_source: "OUTLINE",
+      chapters: [
+        { name: "Interest rates and financial derivative pricing", units: [{ name: "Interest rates" }, { name: "Financial derivative pricing" }] },
+        { name: "Applications to real assets", units: [{ name: "Applications to real assets" }, { name: "Patent valuation", week_numbers: [3] }] },
+        { name: "Financial risk management", units: [{ name: "Financial risk management" }] },
+      ],
+      ...extra,
+    });
+
+    it("강의목표 목록 항목 = 대단원, 항목 안 주제 = 중단원으로 넣고, 진도표가 없었다고 알린다", async () => {
+      const r = await agentWith(finance()).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.chapters.map((c) => c.name)).toEqual(["Interest rates and financial derivative pricing", "Applications to real assets", "Financial risk management"]);
+      expect(r.units.map((u) => u.name)).toEqual(["Interest rates", "Financial derivative pricing", "Applications to real assets", "Patent valuation", "Financial risk management"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("주차별 진도표가 없어"));
+    });
+
+    it("모델이 '진도표가 없어' 안내를 직접 적어도 코드 안내 하나만 남긴다", async () => {
+      const r = await agentWith(finance({ warnings: ["강의계획서에 주차별 진도표가 없어 강의목표 항목으로 단원을 구성했습니다.", "다른 안내"] })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.warnings.filter((w) => w.includes("진도표가 없어"))).toHaveLength(1);
+      expect(r.warnings).toContain("다른 안내");
+    });
+
+    it("모델의 '진도표가 없어' 경고 중 단원 구성 안내만 거르고, 다른 내용(시험범위 확인 등)은 남긴다", async () => {
+      const r = await agentWith(finance({ warnings: ["진도표가 없어 시험범위를 확인하지 못했습니다"] })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.warnings).toContain("진도표가 없어 시험범위를 확인하지 못했습니다");
+    });
+
+    it("주차 근거가 없으므로 모델이 주차를 적어도 workloads를 붙이지 않는다", async () => {
+      const r = await agentWith(finance()).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.workloads).toBeUndefined();
+    });
+
+    it("chapters_in_source를 false로 내도 목록 항목 구분은 과목명 한 묶음으로 합치지 않는다", async () => {
+      const r = await agentWith(finance({ chapters_in_source: false })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.chapters).toHaveLength(3);
+      expect(r.warnings.some((w) => w.includes("대단원 구분이 없어"))).toBe(false);
+    });
+
+    it("지시에 진도표가 없을 때 강의목표·개요·목차에서 단원을 만드는 규칙과 출력 형식이 들어 있다", async () => {
+      const { agent, calls } = agentWith(finance());
+      await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      const body = JSON.parse(String(calls[0]!.init.body));
+      const system = body.systemInstruction.parts[0].text as string;
+      expect(system).toContain("주차별 진도표가 없을 때");
+      expect(system).toContain("강의목표");
+      expect(system).toContain("주차 번호 없는 진도계획 목록");
+      expect(system).toContain("날짜(예: \"9/2\", \"9/9\")나 차시"); // 날짜·차시로 나뉜 표는 진도표 (#222 리뷰)
+      expect(system).toContain('"Patent valuation"');
+      expect(body.generationConfig.responseJsonSchema.properties).toHaveProperty("structure_source");
+    });
+
+    it("진도표가 있으면(SCHEDULE) 안내 없이 지금처럼 주 수를 붙인다", async () => {
+      const r = await agentWith(read("USER_INPUT", { chapters: [{ name: "1. 탐색", units: [{ name: "1.1", week_numbers: [1] }] }] })).agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.workloads).toHaveLength(1);
+      expect(r.warnings.some((w) => w.includes("진도표가 없어"))).toBe(false);
+    });
+  });
+
+  describe("표기만 다른 같은 이름 합치기 (#221, 금융공학 15–16주차)", () => {
+    it("앞 번호·끝 마침표·대소문자·복수형 차이를 같은 이름으로 본다", () => {
+      expect(sameNameKey("5. Fintech businesses.")).toBe(sameNameKey("6. FinTech Business"));
+      expect(sameNameKey("Credit Risk")).not.toBe(sameNameKey("Credit Derivatives"));
+      expect(sameNameKey("품질의 기본 개념")).toBe("품질의 기본 개념");
+    });
+
+    it("글자 정보가 끊겨 앞에 붙은 접속사와 끝 마침표를 뗀다", () => {
+      const r = mergeDuplicateNames([{ name: "6. FinTech Business.", units: [{ name: "or ML modelling in Finance", week_numbers: [15] }] }]);
+      expect(r).toEqual([{ name: "6. FinTech Business", units: [{ name: "ML modelling in Finance", week_numbers: [15] }] }]);
+    });
+
+    it("대문자로 시작하는 정상 이름(OR models·AND gates)은 그대로 둔다 (#222 리뷰)", () => {
+      const r = mergeDuplicateNames([{ name: "Operations research", units: [{ name: "OR models", week_numbers: [1] }, { name: "AND gates", week_numbers: [2] }] }]);
+      expect(r[0]!.units.map((u) => u.name)).toEqual(["OR models", "AND gates"]);
+    });
+
+    it("reuseGrouping: 이름·순서가 같을 때만 번호 묶음으로 (표기 차이는 같은 이름)", () => {
+      const prev = { chapters: [{ name: "A", units: ["Stacks", "Queues"] }, { name: "B", units: ["Sorting"] }] };
+      expect(reuseGrouping(["stacks", "Queues.", "Sorting"], prev)).toEqual([{ name: "A", units: [1, 2] }, { name: "B", units: [3] }]);
+      expect(reuseGrouping(["Queues", "Stacks", "Sorting"], prev)).toBeNull();
+      expect(reuseGrouping(["Stacks"], undefined)).toBeNull();
+    });
+
+    it("같은 대단원은 앞의 이름으로 합치고, 그 안의 같은 중단원은 주차 근거를 합쳐 하나만 남긴다", () => {
+      const r = mergeDuplicateNames([
+        { name: "5. Portfolio Management", units: [{ name: "Risk Parity Model", week_numbers: [9] }] },
+        { name: "5. Fintech businesses", units: [{ name: "Fintech businesses", week_numbers: [15] }] },
+        { name: "6. FinTech Business", units: [{ name: "FinTech Business", week_numbers: [15, 16] }] },
+      ]);
+      expect(r).toEqual([
+        { name: "5. Portfolio Management", units: [{ name: "Risk Parity Model", week_numbers: [9] }] },
+        { name: "5. Fintech businesses", units: [{ name: "Fintech businesses", week_numbers: [15, 16] }] },
+      ]);
+    });
+
+    it("readSyllabus 결과에 적용돼 중복 대단원·중단원이 생기지 않는다", async () => {
+      const { agent } = agentWith(read("WHOLE_COURSE", { chapters: [
+        { name: "Fintech businesses", units: [{ name: "Fintech businesses", week_numbers: [15] }] },
+        { name: "FinTech Business", units: [{ name: "FinTech Business", week_numbers: [15, 16] }] },
+      ] }));
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.chapters).toHaveLength(1);
+      expect(r.units).toHaveLength(1);
+      expect(r.workloads).toEqual([{ unit_id: r.units[0]!.unit_id, weeks: 2 }]);
+    });
   });
 
   it("세 단원이 한 주를 나누면 소수 둘째 자리로 맞춘다", () => {

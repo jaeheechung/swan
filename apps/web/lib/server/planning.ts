@@ -569,19 +569,28 @@ export async function submitSyllabusUpload(
   ownerId: string,
   input: { course_id: string } & ReadSyllabusInput,
 ): Promise<SourceSubmitResult> {
-  const { course, ctx } = await prepareSourceReplacement(repo, ownerId, input.course_id, "SYLLABUS");
+  const { course, ctx, removed } = await prepareSourceReplacement(repo, ownerId, input.course_id, "SYLLABUS");
   await preflightAgent(agent, "readSyllabus");
-  const source_id = await repo.saveSyllabusUpload(ownerId, course.course_id, {
-    files: input.files.map((f) => ({
-      name: f.name,
-      mime_type: f.mime_type,
-      size_bytes: f.data.byteLength,
-      sha256: createHash("sha256").update(f.data).digest("hex"),
-    })),
-    text: input.text,
-    exam_scope: input.exam_scope,
-  });
-  const out = await agent.readSyllabus(course, { files: input.files, text: input.text, exam_scope: input.exam_scope }, ctx);
+  const files = input.files.map((f) => ({
+    name: f.name,
+    mime_type: f.mime_type,
+    size_bytes: f.data.byteLength,
+    sha256: createHash("sha256").update(f.data).digest("hex"),
+  }));
+  // #187 결정성: 지금 저장된 학습범위를 만든 원본과 내용(파일 SHA-256·텍스트·시험범위)이 같으면 그 대단원 묶음을 넘겨,
+  // 원문에 대단원이 없어 LLM이 묶어야 할 때도 같은 파일 → 같은 대단원이 되게 함 (agent가 중단원 이름·순서가 같을 때만 씀)
+  const last = await repo.latestSyllabusSource(ownerId, course.course_id);
+  const norm = (v: string | null | undefined) => v?.trim() || null;
+  const sameContent =
+    !!last && last.kind === "SYLLABUS" && last.files.join(",") === files.map((f) => f.sha256).join(",") &&
+    norm(last.text) === norm(input.text) && norm(last.exam_scope) === norm(input.exam_scope);
+  const previous = sameContent && removed.units.length ? groupingOf(removed) : undefined;
+  const source_id = await repo.saveSyllabusUpload(ownerId, course.course_id, { files, text: input.text, exam_scope: input.exam_scope });
+  const out = await agent.readSyllabus(
+    course,
+    { files: input.files, text: input.text, exam_scope: input.exam_scope, ...(previous ? { previous } : {}) },
+    ctx,
+  );
   return saveSyllabusResult(repo, ownerId, course, "SYLLABUS", source_id, out);
 }
 
@@ -595,7 +604,17 @@ async function prepareSourceReplacement(repo: Repository, ownerId: string, cours
   const plan = await repo.loadPlanData(ownerId);
   const { removed, kept } = splitForReplacement(plan, course.course_id, kind);
   if (hasReplacementTargets(removed)) assertSourceReplaceable(await repo.courseActivity(ownerId, course.course_id));
-  return { course, ctx: contextOf(kept) };
+  return { course, ctx: contextOf(kept), removed };
+}
+
+/** 저장된 대단원·중단원 → 이름 묶음 (중단원 표시 순서대로, 대단원은 첫 중단원 순서대로) */
+function groupingOf(rows: { chapters: Chapter[]; units: StudyUnit[] }): { chapters: { name: string; units: string[] }[] } {
+  const units = [...rows.units].sort((a, b) => a.display_order - b.display_order);
+  const chapters = rows.chapters
+    .map((c) => ({ c, us: units.filter((u) => u.chapter_id === c.chapter_id) }))
+    .filter((x) => x.us.length)
+    .sort((a, b) => a.us[0]!.display_order - b.us[0]!.display_order);
+  return { chapters: chapters.map((x) => ({ name: x.c.name, units: x.us.map((u) => u.name) })) };
 }
 
 /** 자료 제출 공통 ③: 실라버스 계열 해석 결과를 잠금 안에서 교체 저장하고 응답을 만듦 (텍스트·파일 공용) */

@@ -652,6 +652,22 @@ function buildRepository(db: Db, scope: Scope) {
       }
     },
 
+    /**
+     * 과목의 가장 최근 실라버스 계열 원본(#221 리뷰, #187 결정성): 같은 내용을 다시 올렸는지 확인하는 데 씀.
+     * 파일은 SHA-256만(올린 순서), 텍스트·시험범위는 저장된 값 그대로. 없으면 null
+     */
+    async latestSyllabusSource(
+      ownerId: string,
+      courseId: string,
+    ): Promise<{ kind: ExternalSourceKind; files: string[]; text: string | null; exam_scope: string | null } | null> {
+      const row = await c.externalSource.findFirst({
+        where: { course_id: courseId, course: { owner_id: ownerId }, kind: { in: ["SYLLABUS", "PSEUDO_SYLLABUS"] } },
+        orderBy: [{ created_at: "desc" }, { source_id: "desc" }],
+        include: { files: { orderBy: { position: "asc" } } },
+      });
+      return row ? { kind: row.kind, files: row.files.map((f) => f.sha256), text: row.raw_text, exam_scope: row.exam_scope } : null;
+    },
+
     /** 과목의 실행 기록·블록 수 (조회, 잠금 없음 — 자료 재제출의 잠금 밖 빠른 확인용). 다른 사용자·없는 과목은 NotFoundError */
     async courseActivity(ownerId: string, courseId: string): Promise<CourseActivity> {
       const course = await c.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });

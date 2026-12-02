@@ -852,6 +852,26 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       ]);
     });
 
+    it("같은 내용(파일·텍스트·시험범위)을 다시 올리면 지금 저장된 대단원 묶음을 previous로 넘기고, 내용이 다르면 넘기지 않는다 (#187 결정성)", async () => {
+      const c = await newCourse();
+      const mock = createMockAgent();
+      const calls: Parameters<SwanAgent["readSyllabus"]>[] = [];
+      const a = withValidation({ ...mock, readSyllabus: (...args) => (calls.push(args), mock.readSyllabus(...args)) });
+
+      const first = await submitSyllabusUpload(repo, a, OWNER, { course_id: c.course_id, files: [pdf], exam_scope: "기말고사" });
+      expect(calls[0]![1].previous).toBeUndefined();
+      await submitSyllabusUpload(repo, a, OWNER, { course_id: c.course_id, files: [pdf], exam_scope: " 기말고사 " });
+      const units = [...first.units!].sort((x, y) => x.display_order - y.display_order);
+      expect(calls[1]![1].previous?.chapters.flatMap((ch) => ch.units)).toEqual(units.map((u) => u.name));
+      expect(calls[1]![1].previous?.chapters.map((ch) => ch.name)).toEqual(first.chapters!.map((ch) => ch.name));
+      // 시험범위나 파일이 바뀌면 다시 해석
+      await submitSyllabusUpload(repo, a, OWNER, { course_id: c.course_id, files: [pdf], exam_scope: "중간고사" });
+      expect(calls[2]![1].previous).toBeUndefined();
+      const other = { ...pdf, data: new TextEncoder().encode("%PDF-1.7 다른 파일") };
+      await submitSyllabusUpload(repo, a, OWNER, { course_id: c.course_id, files: [other], exam_scope: "중간고사" });
+      expect(calls[3]![1].previous).toBeUndefined();
+    });
+
     it("텍스트로 낸 실라버스를 파일 업로드로 다시 내면 교체 (#83), 문제 목록이 지워지면 경고", async () => {
       const c = await newCourse();
       await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: "Ch.1 탐색 ..." });
