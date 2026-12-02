@@ -932,7 +932,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       );
     };
 
-    it("주 수가 적힌 실라버스를 올리고 최초 계획을 만들면 단원마다 주 수 비율에 맞는 학습 시간이 나온다 (평균 2주에서 3주 단원은 90분)", async () => {
+    it("주 수가 적힌 실라버스를 올리고 최초 계획을 만들면 단원마다 주 수 비율에 맞는 학습 시간이 나온다 (중요도 보통 = 기준 40분, #227 · 평균 2주에서 3주 단원은 60분)", async () => {
       const c = await newCourse();
       const { agent: a, seen } = withWeeks([3, 1, 2]);
       const r = await submitSyllabusUpload(repo, a, OWNER, { course_id: c.course_id, files: [pdf] });
@@ -945,7 +945,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       await buildInitialPlan(repo, a, OWNER, [c.course_id], at("00:00"));
       expect(seen).toHaveLength(1);
       expect(seen[0]).toHaveLength(3);
-      expect(await learnMinutesByUnit(c.course_id)).toEqual([90, 30, 60]);
+      expect(await learnMinutesByUnit(c.course_id)).toEqual([60, 20, 40]);
     });
 
     it("주 수가 없는 실라버스·짭라버스 텍스트는 지금과 같이 넘기지 않고, 일부 단원만 있으면 그 단원만 넘긴다", async () => {
@@ -955,7 +955,7 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect(await repo.listUnitWorkloads(OWNER)).toEqual([]);
       await buildInitialPlan(repo, none.agent, OWNER, [c.course_id], at("00:00"));
       expect(none.seen).toEqual([undefined]);
-      expect(await learnMinutesByUnit(c.course_id)).toEqual([60, 60, 60]);
+      expect(await learnMinutesByUnit(c.course_id)).toEqual([40, 40, 40]);
 
       const c2 = await repo.createCourse(OWNER, { name: "확률론", exam_date: "2026-12-18" });
       const part = withWeeks([2, null, 2]);

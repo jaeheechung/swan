@@ -18,12 +18,12 @@ export const INITIAL_TASK_POLICY = Object.freeze({
   maxMinutes: 60,
   // 구현 가정(#90): 최초 과업의 예상시간은 10분 단위. 재계획 때 잔여분 올림은 스케줄러 담당.
   minuteStep: 10,
-  // 구현 가정(#184, #132 팀 확정 전): 분량 근거가 없을 때의 기본값과, 근거로 계산할 때의 기준·상하한.
-  // 학습 = 기준 × (단원 주 수 ÷ 과목 평균 주 수), 30~180분. 복습 = 학습의 1/2, 20~60분 (근거 없을 때의 60→30과 맞춤).
-  learnMinutes: 60,
-  reviewMinutes: 30,
+  // 구현 가정(#227 선택지 C — 팀 결정 대기, #132·#184): 중단원 학습 기준 시간은 과목 중요도로 정한다(낮음 30 · 보통 40 · 높음 50분).
+  // 분량 근거가 있으면 학습 = 기준 × (단원 주 수 ÷ 과목 평균 주 수), 20~180분. 없으면 기준 그대로.
+  // 복습 = 학습의 1/2, 20~60분. 예전(#184)에는 중요도와 관계없이 기준 60분이었다.
+  learnMinutesByPriority: Object.freeze({ LOW: 30, NORMAL: 40, HIGH: 50 } as const),
   questionMinutes: 20,
-  learnMinMinutes: 30,
+  learnMinMinutes: 20,
   learnMaxMinutes: 180,
   reviewRatio: 0.5,
   reviewMinMinutes: 20,
@@ -233,25 +233,26 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
         const allUnitIds = units.map((u) => u.unit_id);
         const lastLearn = new Map<string, string>();
 
-        // #184 단원별 시간: 강의에서 다룬 주 수의 비율로 계산한다. 근거가 없는 단원은 과목 평균(= 기본 60분)으로 본다.
+        // #184·#227 단원별 시간: 과목 중요도로 정한 기준 시간에, 강의에서 다룬 주 수의 비율을 곱한다. 근거가 없는 단원은 기준 시간 그대로.
         const P = INITIAL_TASK_POLICY;
+        const baseLearn = P.learnMinutesByPriority[course.priority_level];
         const known = units.map((u) => weeksOf.get(u.unit_id)).filter((w): w is number => w !== undefined);
         const avgWeeks = known.length ? known.reduce((a, b) => a + b, 0) / known.length : undefined;
         const round10 = (m: number) => Math.round(m / P.minuteStep) * P.minuteStep;
         const learnMinutesOf = (unitId: string) => {
           const w = weeksOf.get(unitId);
-          if (w === undefined || avgWeeks === undefined) return P.learnMinutes;
-          return Math.min(P.learnMaxMinutes, Math.max(P.learnMinMinutes, round10(P.learnMinutes * (w / avgWeeks))));
+          if (w === undefined || avgWeeks === undefined) return baseLearn;
+          return Math.min(P.learnMaxMinutes, Math.max(P.learnMinMinutes, round10(baseLearn * (w / avgWeeks))));
         };
-        const reviewMinutesOf = (unitId: string) => weeksOf.has(unitId)
-          ? Math.min(P.maxMinutes, Math.max(P.reviewMinMinutes, round10(learnMinutesOf(unitId) * P.reviewRatio)))
-          : P.reviewMinutes;
+        const reviewMinutesOf = (unitId: string) => Math.min(P.maxMinutes, Math.max(P.reviewMinMinutes, round10(learnMinutesOf(unitId) * P.reviewRatio)));
+        const baseReview = Math.min(P.maxMinutes, Math.max(P.reviewMinMinutes, round10(baseLearn * P.reviewRatio)));
+        const priorityLabel = { HIGH: "높음", NORMAL: "보통", LOW: "낮음" }[course.priority_level];
         const missing = units.filter((u) => !weeksOf.has(u.unit_id));
         if (missing.length) {
           diagnostics.push({ code: "NO_WORKLOAD", scope_id: course.course_id, unit_ids: missing.map((u) => u.unit_id),
             message: known.length
-              ? `${course.name}: 다음 중단원은 강의계획서에 분량 정보가 없어 기본 시간(학습 ${P.learnMinutes}분·복습 ${P.reviewMinutes}분)으로 잡았습니다 — ${missing.map((u) => u.name).join(", ")}`
-              : `${course.name}: 분량 정보가 없어 모든 중단원을 기본 시간(학습 ${P.learnMinutes}분·복습 ${P.reviewMinutes}분)으로 잡았습니다.` });
+              ? `${course.name}: 다음 중단원은 강의계획서에 분량 정보가 없어 중요도(${priorityLabel}) 기준 시간(학습 ${baseLearn}분·복습 ${baseReview}분)으로 잡았습니다 — ${missing.map((u) => u.name).join(", ")}`
+              : `${course.name}: 분량 정보가 없어 모든 중단원을 중요도(${priorityLabel}) 기준 시간(학습 ${baseLearn}분·복습 ${baseReview}분)으로 잡았습니다.` });
         }
         /** 60분을 넘는 학습은 10분 단위로 고르게 나눈다 (예: 90분 → 50+40분) */
         const splitMinutes = (total: number) => {
@@ -261,9 +262,9 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
         };
         const learnRationale = (unitId: string, minutes: number) => {
           const w = weeksOf.get(unitId);
-          if (w === undefined || avgWeeks === undefined) return "시험범위의 모든 중단원을 먼저 한 번씩 학습합니다.";
+          if (w === undefined || avgWeeks === undefined) return `시험범위의 모든 중단원을 먼저 한 번씩 학습합니다. 과목 중요도(${priorityLabel}) 기준 ${minutes}분으로 잡았습니다.`;
           const avg = Math.round(avgWeeks * 10) / 10;
-          return `시험범위의 모든 중단원을 먼저 한 번씩 학습합니다. 강의에서 ${w}주 다룬 단원이라 ${minutes}분으로 잡았습니다(과목 평균 ${avg}주 = ${P.learnMinutes}분 기준).`;
+          return `시험범위의 모든 중단원을 먼저 한 번씩 학습합니다. 강의에서 ${w}주 다룬 단원이라 ${minutes}분으로 잡았습니다(과목 평균 ${avg}주 = 중요도 ${priorityLabel} 기준 ${baseLearn}분).`;
         };
 
         // ① 학습: 시험범위의 모든 중단원. 기출·복습은 이 과목의 모든 중단원을 선행조건으로 갖는다.
