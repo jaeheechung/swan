@@ -960,6 +960,12 @@ function buildRepository(db: Db, scope: Scope) {
       await c.agentCall.updateMany({ where: { call_id: callId, user_id: ownerId }, data: { ...r, ...(usage ?? {}) } });
     },
 
+    /** 창 안에서 상한에 세는 가장 오래된 호출의 시작 시각 (대기 시간 계산, #234). 없으면 null */
+    async oldestAgentCallAt(ownerId: string, since: Date): Promise<Date | null> {
+      const row = await c.agentCall.findFirst({ where: { user_id: ownerId, counted: true, started_at: { gte: since } }, orderBy: { started_at: "asc" }, select: { started_at: true } });
+      return row?.started_at ?? null;
+    },
+
     /** since 이후 시작해 상한에 세는 에이전트 호출 수 (#85, 진행 중 포함). 잠금 없는 사전 확인용 */
     async countAgentCalls(ownerId: string, since: Date): Promise<number> {
       return c.agentCall.count({ where: { user_id: ownerId, counted: true, started_at: { gte: since } } });

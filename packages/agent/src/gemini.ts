@@ -232,7 +232,7 @@ const PROBLEM_SYSTEM = `너는 학습 계획 서비스 SWAN의 해석기다. 사
 
 function requireLength(text: string) {
   if (text.length > GEMINI_LIMITS.maxInputChars) {
-    throw new AgentInputError(`붙여넣은 텍스트가 너무 깁니다(${text.length}자). ${GEMINI_LIMITS.maxInputChars}자 이하로 나눠 제출하세요`);
+    throw new AgentInputError(`붙여넣은 텍스트가 너무 깁니다(${text.length}자). ${GEMINI_LIMITS.maxInputChars}자 이하여야 합니다. 필요한 부분만 남겨 다시 제출하세요`);
   }
 }
 

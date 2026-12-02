@@ -20,17 +20,18 @@ export const runtime = "nodejs";
 // 구현 가정: Vercel Fluid compute 기본 플랜 상한 300초 — 파일 해석 90초 × (1회 + 재시도 1회) + DB 여유
 export const maxDuration = 300;
 
-// 구현 가정: 붙여넣기 텍스트 최대 100,000자 (§11 LLM 운영·입력 상한 미정)
+// 구현 가정: 붙여넣기 텍스트 상한은 에이전트와 같은 값(5만 자) — 고칠 수 없는 입력은 상한 확인(429)·원문 저장보다 먼저 400 (#234)
 const Body = z.object({
   kind: ExternalSourceKind,
-  text: z.string().trim().min(1, "붙여넣은 텍스트가 비어 있습니다").max(100_000),
+  text: z.string().trim().min(1, "붙여넣은 텍스트가 비어 있습니다").max(SYLLABUS_INPUT_LIMITS.maxTextChars, `텍스트는 ${SYLLABUS_INPUT_LIMITS.maxTextChars}자 이하여야 합니다. 시험범위에 필요한 부분만 남겨 주세요`),
 });
 
-// 업로드 제한은 에이전트와 같은 값(SYLLABUS_INPUT_LIMITS, 구현 가정 #166): 최대 5개·합계 20MB, 텍스트 5만 자, 시험범위 200자
+// 업로드 제한은 에이전트와 같은 값(SYLLABUS_INPUT_LIMITS, 구현 가정 #166): 최대 5개·합계 4MB, 텍스트 5만 자, 시험범위 200자
 const L = SYLLABUS_INPUT_LIMITS;
 const MB = 1024 * 1024;
-// 구현 가정: 본문 전체가 파일 합계 한도 + 1MB(텍스트·시험범위·multipart 경계)를 넘으면 읽기 전에 거절
-const MAX_UPLOAD_BODY_BYTES = L.maxTotalBytes + MB;
+// 구현 가정(#232): 본문 전체 = 파일 합계 한도 + 0.4MB(텍스트 5만 자 ≈ 0.15MB·시험범위·multipart 경계). Vercel 요청 본문 상한(4.5MB)보다
+// 작아야 플랫폼의 413이 아니라 우리 에러 형식으로 알릴 수 있음
+const MAX_UPLOAD_BODY_BYTES = L.maxTotalBytes + Math.floor(0.4 * MB);
 
 const UploadFile = z.object({
   name: z.string(),
@@ -53,12 +54,40 @@ const Upload = z
 const tooLarge = () =>
   new z.ZodError([{ code: "custom", path: ["files"], message: `파일 크기 합계가 ${L.maxTotalBytes / MB}MB를 넘습니다`, input: undefined }]);
 
+/** 본문을 max바이트까지만 읽음. content-length가 없거나(chunked) 틀려도 메모리에 무제한으로 쌓지 않음 (#232) */
+async function readBody(req: Request, max: number): Promise<Uint8Array<ArrayBuffer>> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = req.body?.getReader();
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => undefined);
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.byteLength;
+  }
+  return out;
+}
+
 /** multipart 본문을 읽어 검증. 문자열 필드는 첫 값만, 빈 문자열은 없는 것으로 봄 */
 async function readUpload(req: Request) {
   if (Number(req.headers.get("content-length") ?? 0) > MAX_UPLOAD_BODY_BYTES) throw tooLarge();
+  // 크기 초과는 그대로, 업로드 중 연결이 끊긴 것 같은 읽기 실패는 400으로
+  const body = await readBody(req, MAX_UPLOAD_BODY_BYTES).catch((e: unknown) => {
+    throw e instanceof z.ZodError ? e : new BadRequestError("요청 본문을 끝까지 받지 못했습니다. 다시 올려 주세요");
+  });
   let form: FormData;
   try {
-    form = await req.formData();
+    form = await new Response(body, { headers: { "content-type": req.headers.get("content-type") ?? "" } }).formData();
   } catch {
     throw new BadRequestError("요청 본문이 올바른 multipart/form-data가 아닙니다");
   }

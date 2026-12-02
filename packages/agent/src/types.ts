@@ -112,10 +112,10 @@ export const SyllabusFileMime = z.enum(["application/pdf", "image/png", "image/j
 export type SyllabusFileMime = z.infer<typeof SyllabusFileMime>;
 
 /**
- * 구현 가정(#166 운영 한도 결정 전): 파일 최대 5개·합계 20MB(Gemini에 파일을 요청 본문에 함께 보내는 방식의 한도 안),
+ * 구현 가정(#166 운영 한도 결정 전): 파일 최대 5개·합계 4MB(#232: Vercel 함수 요청 본문 상한 4.5MB 안 — 텍스트·multipart 경계 몫을 남김),
  * 함께 붙여넣는 텍스트 최대 50,000자, 시험범위 입력 최대 200자. 더 큰 파일은 Files API가 필요해 후속.
  */
-export const SYLLABUS_INPUT_LIMITS = Object.freeze({ maxFiles: 5, maxTotalBytes: 20 * 1024 * 1024, maxTextChars: 50_000, maxScopeChars: 200 });
+export const SYLLABUS_INPUT_LIMITS = Object.freeze({ maxFiles: 5, maxTotalBytes: 4 * 1024 * 1024, maxTextChars: 50_000, maxScopeChars: 200 });
 
 export interface SyllabusFile {
   /** 사용자가 올린 파일 이름 (안내 메시지용) */

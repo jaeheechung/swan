@@ -54,7 +54,7 @@ describe("POST /api/courses/:courseId/sources 업로드 검증 (DB 불필요)", 
   it.each([
     ["지원하지 않는 형식", { files: [file("계획서.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")] }, "files.0.mime_type", "PDF·PNG·JPEG·WebP"],
     ["파일 6개", { files: Array.from({ length: 6 }, (_, i) => pdf(`${i}.pdf`)) }, "files", "최대 5개"],
-    ["합계 20MB 초과", { files: [pdf("a.pdf", 7 * MB), pdf("b.pdf", 7 * MB), pdf("c.pdf", 7 * MB)] }, "files", "20MB"],
+    ["합계 4MB 초과", { files: [pdf("a.pdf", 2 * MB), pdf("b.pdf", 2.1 * MB)] }, "files", "4MB"],
     ["빈 파일", { files: [pdf("빈.pdf", 0)] }, "files.0.size", "빈 파일"],
     ["파일·텍스트 모두 없음", { exam_scope: "기말고사" }, "files", "하나 이상"],
     ["파일 칸에 문자열", { files: ["not-a-file"] }, "files.0", ""],
@@ -67,6 +67,31 @@ describe("POST /api/courses/:courseId/sources 업로드 검증 (DB 불필요)", 
     const { error } = (await res.json()) as ErrorBody;
     expect(error.code).toBe("VALIDATION");
     expect(error.issues).toEqual(expect.arrayContaining([expect.objectContaining({ path, message: expect.stringContaining(message) })]));
+    expect(state.calls).toBe(0);
+  });
+
+  it("content-length가 없는(chunked) 큰 본문도 한도까지만 읽고 400 VALIDATION (#232)", async () => {
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (sent >= 50 * MB) return c.close();
+        sent += MB;
+        c.enqueue(new Uint8Array(MB));
+      },
+    });
+    const req = new Request("http://localhost/api/courses/course_x/sources", { method: "POST", body, headers: { "content-type": "multipart/form-data; boundary=x" }, duplex: "half" } as RequestInit);
+    const res = await POST(req, { params: Promise.resolve({ courseId: "course_x" }) });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as ErrorBody).error.code).toBe("VALIDATION");
+    expect(sent).toBeLessThan(8 * MB); // 50MB를 다 읽지 않음
+    expect(state.calls).toBe(0);
+  });
+
+  it("JSON 텍스트 5만 자 초과는 상한 확인·원문 저장 전에 400 VALIDATION (#234)", async () => {
+    const req = new Request("http://localhost/api/courses/course_x/sources", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "SYLLABUS", text: "가".repeat(50_001) }) });
+    const res = await POST(req, { params: Promise.resolve({ courseId: "course_x" }) });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as ErrorBody).error.code).toBe("VALIDATION");
     expect(state.calls).toBe(0);
   });
 
