@@ -371,6 +371,14 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .course-info { display: flex; flex-direction: column; gap: 2px; }
 .course-info strong { font-size: 1.4rem; font-weight: 800; letter-spacing: -0.02em; }
 .prio { display: flex; gap: 14px; }
+/* 과목 수정·삭제 (#225) */
+.course-actions { display: flex; gap: 12px; margin-top: 2px; }
+.link-btn { border: none; background: none; padding: 0; color: var(--faint); font-size: 0.85rem; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.link-btn:hover:not(:disabled) { background: none; color: var(--ink); }
+.link-btn.danger:hover:not(:disabled) { color: var(--storm-ink); text-decoration-color: var(--storm-ink); }
+.course-edit { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; }
+.course-edit input { min-width: 0; }
+.course-edit input:not([type="date"]) { flex: 1 1 140px; }
 .prio-btn { border: none; border-radius: 0; padding: 0 0 4px; background: none; color: var(--faint); font-weight: 500; border-bottom: 2px solid transparent; }
 .prio-btn:hover:not(:disabled) { background: none; color: var(--ink); }
 .prio-btn.on { color: var(--ink); font-weight: 700; border-bottom-color: var(--ink); }

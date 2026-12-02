@@ -7,7 +7,7 @@ import type { ExternalOutputKind } from "@swan/agent";
 import type { Chapter, Course, PriorityLevel, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
 import Link from "next/link";
 import { type PointerEvent, useEffect, useMemo, useState } from "react";
-import { api, errorText } from "@/lib/client/api";
+import { api, ApiError, errorText } from "@/lib/client/api";
 import {
   daysBetween,
   formatDayKey,
@@ -137,6 +137,8 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   const [etUrl, setEtUrl] = useState("");
   const [schedule, setSchedule] = useState<ScheduleView | null>(null);
   const [busy, setBusy] = useState(false);
+  /** 1단계에서 고치는 중인 과목 (#225) */
+  const [editing, setEditing] = useState<{ course_id: string; name: string; exam_date: string } | null>(null);
   const [message, setMessage] = useState<{ type: "ok" | "error"; text: string } | null>(null);
 
   useEffect(() => {
@@ -202,6 +204,47 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
       const r = await api<{ course: Course }>(`/api/courses/${c.course_id}`, { method: "PATCH", body: { priority_level } });
       setCourses((cs) => cs.map((x) => (x.course_id === c.course_id ? r.course : x)));
     });
+
+  /** 과목명·시험일 고치기 (#225). 바뀐 값만 보냄 — 시험일이 바뀌고 계획이 있으면 서버가 재계획 */
+  const saveCourse = (c: Course) =>
+    run(async () => {
+      if (!editing) return;
+      const body: { name?: string; exam_date?: string } = {};
+      if (editing.name.trim() !== c.name) body.name = editing.name.trim();
+      if (editing.exam_date !== c.exam_date) body.exam_date = editing.exam_date;
+      if (!Object.keys(body).length) {
+        setEditing(null);
+        return;
+      }
+      const r = await api<{ course: Course; replanned: boolean }>(`/api/courses/${c.course_id}`, { method: "PATCH", body });
+      setCourses((cs) => cs.map((x) => (x.course_id === c.course_id ? r.course : x)));
+      setEditing(null);
+      return `과목을 "${r.course.name}" · ${r.course.exam_date.slice(5).replace("-", "월 ")}일 시험으로 고쳤어요${r.replanned ? ". 바뀐 시험일로 계획도 다시 짰어요" : ""}`;
+    });
+
+  /** 과목 지우기 (#225). 계획(블록)·실행 기록이 있으면 서버가 409로 막음 — 그 이유를 그대로 보여 줌 */
+  const removeCourse = (c: Course) => {
+    if (!confirm(`"${c.name}" 과목을 지울까요? 올린 학습 범위(실라버스·문제 리스트 해석 결과)도 함께 지워져요.`)) return;
+    void run(async () => {
+      try {
+        await api(`/api/courses/${c.course_id}`, { method: "DELETE" });
+      } catch (e) {
+        if (e instanceof ApiError && (e.code === "COURSE_HAS_BLOCKS" || e.code === "COURSE_HAS_RECORDS")) {
+          throw new Error(e.code === "COURSE_HAS_RECORDS"
+            ? `"${c.name}"은 이미 공부한 기록(타이머·수행률)이 있어 지울 수 없어요`
+            : `"${c.name}"은 이미 계획이 있는 과목이라 지울 수 없어요`);
+        }
+        throw e;
+      }
+      const rest = courses.filter((x) => x.course_id !== c.course_id);
+      setCourses(rest);
+      setResults(({ [c.course_id]: _, ...others }) => others);
+      setSelected((s) => (s === c.course_id ? rest[0]?.course_id ?? "" : s));
+      if (editing?.course_id === c.course_id) setEditing(null);
+      refreshColors();
+      return `과목 "${c.name}"을 지웠어요`;
+    });
+  };
 
   const importTimetable = () =>
     run(async () => {
@@ -284,10 +327,32 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
               {courses.map((c) => (
                 <li key={c.course_id}>
                   <Stone seed={c.course_id} size={PRIORITY_SIZE[c.priority_level]} fill={1} color={courseColor(c.course_id)} />
-                  <div className="course-info">
-                    <strong>{c.name}</strong>
-                    <span className="label">{c.exam_date.slice(5).replace("-", "월 ")}일 시험 · {formatDday(kstDatePlus(0), c.exam_date)}</span>
-                  </div>
+                  {editing?.course_id === c.course_id ? (
+                    <form
+                      className="course-edit"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void saveCourse(c);
+                      }}
+                      onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
+                    >
+                      <input required autoFocus aria-label="과목명" value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
+                      <input required type="date" aria-label="시험일" value={editing.exam_date} onChange={(e) => setEditing({ ...editing, exam_date: e.target.value })} />
+                      <span className="row" style={{ gap: 8 }}>
+                        <button type="submit" className="sm" disabled={busy || !editing.name.trim() || !editing.exam_date}>저장</button>
+                        <button type="button" className="ghost small" disabled={busy} onClick={() => setEditing(null)}>취소</button>
+                      </span>
+                    </form>
+                  ) : (
+                    <div className="course-info">
+                      <strong>{c.name}</strong>
+                      <span className="label">{c.exam_date.slice(5).replace("-", "월 ")}일 시험 · {formatDday(kstDatePlus(0), c.exam_date)}</span>
+                      <span className="course-actions">
+                        <button type="button" className="link-btn" disabled={busy} onClick={() => setEditing({ course_id: c.course_id, name: c.name, exam_date: c.exam_date })}>수정</button>
+                        <button type="button" className="link-btn danger" disabled={busy} onClick={() => removeCourse(c)}>삭제</button>
+                      </span>
+                    </div>
+                  )}
                   <div className="prio">
                     {(["HIGH", "NORMAL", "LOW"] as const).map((p) => (
                       <button key={p} className={`prio-btn${c.priority_level === p ? " on" : ""}`} disabled={busy} onClick={() => c.priority_level !== p && setPriority(c, p)}>
