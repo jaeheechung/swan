@@ -43,7 +43,7 @@ enum ScopeKind {
 
 // ───────────────────────── 구현 가정: 사용자 ─────────────────────────
 
-// 구현 가정: 로그인 없이 임시 데모 사용자 한 명으로 구분 (Google 로그인 여부는 팀 결정 대기)
+// 로그인 계정(#87, user_credential)마다 한 행. 로컬 개발은 로그인 없는 데모 사용자 한 명도 씀
 model AppUser {
   user_id        String                   @id
   display_name   String
@@ -61,8 +61,41 @@ model AppUser {
   core_conflict  CoreConflict?
   core_choices   CoreConflictChoice[]
   agent_calls    AgentCall[]
+  credential     UserCredential?
+  login_sessions LoginSession[]
 
   @@map("app_user")
+}
+
+/// #87 ID·비밀번호 로그인 (베타). 구현 가정: 이메일을 받지 않음 — 비밀번호 재설정은 운영 스크립트로 함.
+/// 로그인이 없는 데모 사용자에는 이 행이 없음
+model UserCredential {
+  user_id       String    @id
+  /// 소문자로 저장 (대소문자를 구분하지 않음)
+  login_id      String    @unique
+  /// scrypt 해시 (apps/web/lib/server/password.ts). 평문은 저장하지 않음
+  password_hash String
+  /// 연속 실패 횟수와 잠금 해제 시각 (비밀번호 대입 방지)
+  failed_count  Int       @default(0)
+  locked_until  DateTime? @db.Timestamptz(3)
+  created_at    DateTime  @default(now()) @db.Timestamptz(3)
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@map("user_credential")
+}
+
+/// #87 로그인 세션 (학습 실행 세션 ExecutionSession과 다름). 쿠키의 토큰은 저장하지 않고 SHA-256만 저장
+model LoginSession {
+  token_hash String   @id
+  user_id    String
+  expires_at DateTime @db.Timestamptz(3)
+  created_at DateTime @default(now()) @db.Timestamptz(3)
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id])
+  @@map("login_session")
 }
 
 // ───────────────────────── 2번: Course ─────────────────────────

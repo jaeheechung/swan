@@ -5,7 +5,7 @@
  * - 돌려주는 값은 전부 zod로 검증한 공통 타입(@swan/contracts) 또는 DB 전용 타입(./types)입니다.
  * - 저장 전 검증: 공통 스키마(zod) + validatePlanData(참조·소속·중복)를 모두 통과해야 저장합니다.
  * - 수행률 처리는 recordProgress / applyProgress만 사용합니다 (LLM 사용 금지).
- * - 사용자 구분은 ownerId 하나로 합니다. 구현 가정: 로그인 없이 데모 사용자 한 명.
+ * - 사용자 구분은 ownerId 하나로 합니다. ownerId는 로그인 세션(accounts.ts, #87)에서만 나옴.
  * - 동시성(#84): 같은 사용자의 쓰기는 소유자 advisory 잠금(./lock)으로 직렬화합니다.
  *   · 재계획 입력을 바꾸는 쓰기 메서드는 바깥에서 단독으로 불려도 스스로 잠금을 잡습니다(exclusive).
  *   · 여러 단계를 읽고 쓰는 서비스는 repo.runExclusive(ownerId, (r) => ...) 안에서 넘겨받은 r만 씁니다.

@@ -24,6 +24,10 @@ export async function api<T>(path: string, init?: { method?: string; body?: unkn
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     const e = data?.error;
+    // 로그인이 풀렸으면(만료·다른 곳에서 비밀번호 재설정) 로그인 화면으로, 로그인 뒤 이 화면으로 돌아옴 (#87)
+    if (res.status === 401 && e?.code === "UNAUTHENTICATED" && window.location.pathname !== "/login") {
+      window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+    }
     throw new ApiError(res.status, e?.code ?? "UNKNOWN", e?.message ?? `요청 실패 (${res.status})`, e?.issues);
   }
   return data as T;

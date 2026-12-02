@@ -20,6 +20,7 @@ export function CourseColorProvider({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const [courses, setCourses] = useState<Course[]>([]);
   const refresh = useCallback(() => {
+    if (window.location.pathname === "/login") return; // 로그인 전에는 과목이 없음 (#87)
     api<{ courses: Course[] }>("/api/courses")
       .then((r) => setCourses(r.courses))
       .catch(() => setCourses([]));

@@ -34,7 +34,7 @@
 | 서비스 LLM | 제안: Claude API, 구조화 출력(도구 호출 + JSON 스키마) | **LLM 파트 결정 대기** | 지금은 mock. 출력 → zod + `validatePlanData` 검증 래퍼는 이미 있음 |
 
 > ⚠️ **팀 결정이 필요한 것:** 원본 IA는 로그인을 범위 밖으로 두었는데, Google Calendar 연동에는 Google OAuth 로그인이 사실상 필요합니다. "Google 로그인 = 캘린더 연동"으로 묶을지, MVP 초반엔 가용시간 수동 입력으로 대체할지 정해 주세요.
-> 결정 전까지 코드는 **로그인 없이 데모 사용자 한 명 + S01에서 가용시간 수동 입력**으로 동작합니다.
+> 2026-12-02: 사용자 테스트는 **아이디·비밀번호 로그인**(#87)으로 참가자를 나눕니다. Google 캘린더 연동(#210)은 로그인과 별개이고, 연동하지 않으면 가용시간을 수동 입력합니다.
 
 ## 현재 진행 상태 (뼈대 완료)
 가짜 LLM 응답으로 **S01 입력 → 계획 생성 → S02 스케줄 → S04 타이머 → 수행률·메모 → 잔여율 갱신 → 자동 재계획 → S03 확인**이 브라우저에서 끝까지 돕니다.
@@ -108,7 +108,7 @@ packages/db (백엔드) — Prisma 스키마·마이그레이션·저장소 계�
 | --- | --- | --- |
 | 수행률 | 잔여율 내부 정밀도 소수 4자리 (DB `DECIMAL(7,4)`), 반올림만으로 양수 잔여가 0이 되지 않음 | `contracts/progress.ts`, `db/schema.prisma` |
 | 날짜 | 날짜 표기 `YYYY-MM-DD`, 화면 표시·입력 시간대는 한국 시간(Asia/Seoul) | `contracts/schemas.ts`, `web/lib/client/format.ts` |
-| 사용자 | 로그인 없이 데모 사용자 한 명 (`DEMO_USER_ID`), 데모 초기화 API | `db/src/demo.ts`, `web/lib/server/repo.ts` |
+| 사용자 (#87) | 아이디·비밀번호 로그인(가입 코드, 세션 30일, 10번 틀리면 10분 잠금). 운영 빌드는 언제나 로그인 필수, 로컬 개발은 데모 사용자(`DEMO_USER_ID`)와 데모 초기화 API | `db/src/accounts.ts`, `web/lib/server/login.ts`·`repo.ts`, `web/proxy.ts` |
 | 시간 조건 | Google Calendar 대신 S01에서 날짜별 시간 구간 수동 입력, 기본값 오늘부터 7일 19:00~22:00. `PUT /api/availability`는 날짜 구간(`windows`) 또는 요일별 시간(`weekly`, #92) 중 하나를 받음 | `web/app/plan/new`, `web/app/api/availability` |
 | 주간 가용시간 (#92, 설계 정리 D1) | `PUT /api/availability {weekly: [{weekday: MON~SUN, start: HH:MM, end: HH:MM\|24:00}]}`(최대 28개, `windows`와 함께 보내거나 둘 다 없으면 400). 패턴을 그대로 `weekly_availability_slot`(요일 0=일요일~6, 자정부터 분, 종료 1440 = 그날 끝)에 저장하고 날짜 구간은 비움 — 날짜 구간 입력(`windows`)을 저장하면 반대로 패턴을 비움(둘 중 하나만). 날짜로 펼치는 일은 재계획 때마다 스케줄러가 `weeklyWindows`로 함(한국 시각 기준, 어제 ~ 마지막 시험일, 과목별 마감은 시험일 0시) — 과목 추가·시험일 변경 뒤에도 다시 보낼 필요 없음. 화면용 구간은 스케줄러 `listAvailableWindows`(같은 펼치기 규칙, 맞닿은 구간은 합침)로 만들어 일정 응답 `windows`와 PUT 응답에 담음. 자정을 넘는 구간은 거부(~24:00 + 다음 요일 00:00~으로 나누면 스케줄러가 이어 씀). 저장+재계획 한 트랜잭션. `GET`은 `{windows, weekly}` | `db/prisma/migrations/20261126100000_weekly_availability`, `db/src/repository.ts`, `scheduler/src/dated-availability.ts`, `web/lib/shared/weekly-availability.ts`, `web/lib/server/planning.ts`, `api/availability` |
 | DB 전용 테이블 | 배정(`schedule_block`)·실행 세션·타이머 이벤트·수행률 기록·보류 후보·블록 보조값(예상시간·지침)·외부 AI 원문 — 명세 §8.8 참고안 기반, contracts에는 없음 | `db/prisma/schema.prisma`, `db/src/types.ts` |
@@ -136,7 +136,7 @@ packages/db (백엔드) — Prisma 스키마·마이그레이션·저장소 계�
 | 동시성 (#84) | 같은 사용자의 쓰기는 트랜잭션 수준 advisory 잠금 `(0x5357414E, hashtext(ownerId))`으로 직렬화, 잠금 대기 5초(초과 시 409)·트랜잭션 15초·연결 대기 5초, 격리 수준 READ COMMITTED 유지. 재계획 입력을 바꾸는 쓰기 메서드(계획 추가·가용시간·배정·타이머·수행률·초기화·과목 수정·삭제)와 추가 요청 접수·완료 표시는 단독 호출 때도 스스로 잠금, 메모 수정·과목 등록·원문 저장·추가 요청 실패 표시·조회는 잠금 없음. 가용시간 변경은 저장과 재계획을 한 트랜잭션으로 | `db/src/lock.ts`, `db/src/repository.ts`, `web/lib/server/planning.ts` |
 | 입력 상한 | 붙여넣기 50,000자, 가용시간 한 번에 500구간(날짜 구간 입력)·요일별 시간 28개 | `api/courses/[courseId]/sources`, `api/availability` |
 | 에이전트 운영 | 출력 검증 실패 시 재시도 없음 | `agent/src/validated.ts` |
-| 에이전트 호출 상한 (#85) | 사용자당 최근 1시간 LLM 호출(진행 중 포함) 30회, `AGENT_CALL_LIMIT_PER_HOUR`로 조정(0이면 끔), 넘으면 LLM을 부르지 않고 429 `RATE_LIMITED`(`Retry-After` = 창 안 가장 오래된 호출이 빠지는 시각까지). **로그인 전이라 모든 방문자가 데모 사용자 한 명이므로 사실상 서비스 전체 상한**(방문자별 IP·쿠키 키로 나누지 않음). LLM 호출 전에 `agent_call`에 진행 중 행을 사용자별 advisory 잠금 `(0x53574143, hashtext(user))` 안에서 확인과 함께 INSERT하고 끝나면 결과를 채움 — 동시 요청이 함께 통과하지 못하고, `maxDuration`(300초)에 걸려 강제 종료된 호출도 진행 중 행으로 남아 셈. 세는 것은 실제 LLM 호출만(Gemini의 자료 해석 3단계): 규칙 기반 최초 과업·mock은 로그만, 입력 거부(`AGENT_INPUT`)·모델 없이 끝난 성공(usage 없음)은 끝난 뒤 상한에서 뺌. 연결 실패·시간 초과는 셈(502 `AGENT_UNAVAILABLE`·504 `AGENT_TIMEOUT`). 자료 제출은 원문 저장 전에 상한을 먼저 확인. 호출마다 로그 한 줄(단계·시간·성공 여부·에러 종류·토큰 수, 원문·키 없음). 데모 초기화는 기록을 지우지 않음 | `db/prisma/migrations/20261128040000_agent_call`, `db/src/lock.ts`, `db/src/repository.ts`, `web/lib/server/agent-guard.ts`, `web/lib/server/repo.ts`, `web/lib/server/planning.ts`, `web/lib/server/http.ts` |
+| 에이전트 호출 상한 (#85) | 사용자당 최근 1시간 LLM 호출(진행 중 포함) 30회, `AGENT_CALL_LIMIT_PER_HOUR`로 조정(0이면 끔), 넘으면 LLM을 부르지 않고 429 `RATE_LIMITED`(`Retry-After` = 창 안 가장 오래된 호출이 빠지는 시각까지). 로그인 사용자(#87)마다 세므로 **서비스 전체 상한은 없음**. LLM 호출 전에 `agent_call`에 진행 중 행을 사용자별 advisory 잠금 `(0x53574143, hashtext(user))` 안에서 확인과 함께 INSERT하고 끝나면 결과를 채움 — 동시 요청이 함께 통과하지 못하고, `maxDuration`(300초)에 걸려 강제 종료된 호출도 진행 중 행으로 남아 셈. 세는 것은 실제 LLM 호출만(Gemini의 자료 해석 3단계): 규칙 기반 최초 과업·mock은 로그만, 입력 거부(`AGENT_INPUT`)·모델 없이 끝난 성공(usage 없음)은 끝난 뒤 상한에서 뺌. 연결 실패·시간 초과는 셈(502 `AGENT_UNAVAILABLE`·504 `AGENT_TIMEOUT`). 자료 제출은 원문 저장 전에 상한을 먼저 확인. 호출마다 로그 한 줄(단계·시간·성공 여부·에러 종류·토큰 수, 원문·키 없음). 데모 초기화는 기록을 지우지 않음 | `db/prisma/migrations/20261128040000_agent_call`, `db/src/lock.ts`, `db/src/repository.ts`, `web/lib/server/agent-guard.ts`, `web/lib/server/repo.ts`, `web/lib/server/planning.ts`, `web/lib/server/http.ts` |
 | 배포 | 인스턴스당 DB 연결 풀 기본 5 (`DATABASE_POOL_MAX`) | `db/src/client.ts` |
 
 ## 7. 참고: 두 기획 문서의 관계
