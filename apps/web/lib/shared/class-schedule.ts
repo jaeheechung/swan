@@ -46,19 +46,26 @@ export interface CourseLike {
   exam_date: string;
 }
 
-/**
- * 이름 비교용 키: 유니코드 정규화·소문자, "특강:"·"[특강]" 머리말, 강의 방식만 알리는 괄호("(영어강의)"), 분반 표기(" 01분반"·"-02"), 공백·문장부호를 뺌.
- * 구현 가정: 다른 과목을 가르는 표기는 남김 — 괄호 속 단계·구분("(1)"·"(실험)"), 기호("C++"·"C#"), "-1"(분반 "-01"과 달리 단계일 수 있음),
- *   구분자 없는 머리말 단어("세미나실습")와 "세미나:"(같은 이름의 강의와 따로 듣는 수업일 수 있음).
- */
-export function courseNameKey(name: string): string {
+/** "특강:"·"[특강]"·"Special Topics:" 머리말 (정규화·소문자 뒤에 적용) */
+const SPECIAL_TOPIC_PREFIX = /^\s*(?:[[(]\s*(?:특강|special\s+topics?)\s*[\])]\s*[:-]?|(?:특강|special\s+topics?)\s*[:-])\s*/;
+
+/** 머리말은 남긴 이름 키: "특강: 인공지능"과 "인공지능"을 구별할 때 씀 */
+function fullNameKey(name: string): string {
   return name
     .normalize("NFKC")
     .toLowerCase()
-    .replace(/^\s*(?:[[(]\s*(?:특강|special\s+topics?)\s*[\])]\s*[:-]?|(?:특강|special\s+topics?)\s*[:-])\s*/, "")
     .replace(/[([{]\s*(?:영어\s*강의|영강|원어\s*강의|\d{1,3}\s*분반)\s*[)\]}]/g, " ")
-    .replace(/(?:\s+|\s*-\s*)\d{1,3}\s*분반\s*$|\s*-\s*0\d{1,2}\s*$/, "")
+    .replace(/(?:\s+|\s*-\s*)\d{1,3}\s*분반\s*$|(?<=\p{Script=Hangul}.*|\p{L}{5}.*)\s*-\s*0\d{1,2}\s*$/u, "")
     .replace(/[^\p{L}\p{M}\p{N}\p{S}#]+/gu, "");
+}
+
+/**
+ * 이름 비교용 키: 유니코드 정규화·소문자, "특강:"·"[특강]" 머리말, 강의 방식만 알리는 괄호("(영어강의)"), 분반 표기(" 01분반"·"-02"), 공백·문장부호를 뺌.
+ * 구현 가정: 다른 과목을 가르는 표기는 남김 — 괄호 속 단계·구분("(1)"·"(실험)"), 기호("C++"·"C#"), "-1"(분반 "-01"과 달리 단계일 수 있음),
+ *   짧은 영문 뒤의 "-001"("CS-001" 같은 과목 번호), 구분자 없는 머리말 단어("세미나실습")와 "세미나:"(같은 이름의 강의와 따로 듣는 수업일 수 있음).
+ */
+export function courseNameKey(name: string): string {
+  return fullNameKey(name.normalize("NFKC").toLowerCase().replace(SPECIAL_TOPIC_PREFIX, ""));
 }
 
 /** 구현 가정: 이름 끝에 붙어도 같은 과목으로 보는 말. "실험"·"실습"·"연습"·"회화"·단계 번호처럼 다른 수업을 뜻할 수 있는 말은 넣지 않음 */
@@ -69,15 +76,19 @@ const differsByHarmlessSuffix = (a: string, b: string) =>
   Math.min(a.length, b.length) >= 2 && HARMLESS_SUFFIXES.some((s) => a === b + s || b === a + s);
 
 /**
- * 수업 이름 → 같은 과목으로 보이는 SWAN 과목. 키가 같은 과목이 먼저, 없으면 끝의 "개론"·"원론"만 다른 과목 (예: "금융공학개론" ↔ "금융공학").
+ * 수업 이름 → 같은 과목으로 보이는 SWAN 과목. 머리말까지 같은 과목 → 키가 같은 과목 → 끝의 "개론"·"원론"만 다른 과목 (예: "금융공학개론" ↔ "금융공학").
  * 구현 가정(#246 리뷰): 확실하지 않으면 잇지 않음 — 못 이으면 수업이 일정에 남을 뿐이지만, 잘못 이으면 실제 수업 시간이 빈 시간이 되고 학생이 끊을 수 없음.
  *   그래서 앞부분·포함 비교는 하지 않고("일반화학실험" ↔ "일반화학"), 맞는 과목이 여럿인데 시험일이 다르면 잇지 않음.
  */
 export function matchCourse<C extends CourseLike>(className: string, courses: readonly C[]): C | null {
   const key = courseNameKey(className);
   if (!key) return null;
-  const exact = courses.filter((c) => courseNameKey(c.name) === key);
-  const found = exact.length > 0 ? exact : courses.filter((c) => differsByHarmlessSuffix(key, courseNameKey(c.name)));
+  const steps: ((name: string) => boolean)[] = [
+    (name) => fullNameKey(name) === fullNameKey(className),
+    (name) => courseNameKey(name) === key,
+    (name) => differsByHarmlessSuffix(key, courseNameKey(name)),
+  ];
+  const found = steps.map((same) => courses.filter((c) => same(c.name))).find((list) => list.length > 0) ?? [];
   const [first] = found;
   return first && found.every((c) => c.exam_date === first.exam_date) ? first : null;
 }
@@ -85,16 +96,17 @@ export function matchCourse<C extends CourseLike>(className: string, courses: re
 /**
  * 수업(slot_id)별로 더는 펼치지 않을 첫 날짜 = 이어 붙인 과목의 시험일 (#231). 과목과 이어지지 않은 수업(예: 중급영작문)은 없음 → 끝까지 펼침.
  * 구현 가정: 시험이 끝나면 그 과목 수업도 종강한 것으로 봄 (과목당 시험일은 하나).
- *   시간표에 과목과 키가 같은 수업이 따로 있으면 "개론"·"원론"만 다른 수업은 다른 과목으로 봄 ("금융공학"과 "금융공학개론"을 함께 듣는 경우)
+ *   시간표에 과목과 머리말까지 이름이 같은 수업이 따로 있으면, 머리말이나 "개론"·"원론"이 다른 수업은 다른 과목으로 봄
+ *   ("인공지능"과 "특강: 인공지능", "금융공학"과 "금융공학개론"을 함께 듣는 경우)
  */
 export function classEndDates(classes: readonly WeeklyClass[], courses: readonly CourseLike[]): Map<string, string> {
-  const classKeys = new Set(classes.map((c) => courseNameKey(c.name)));
+  const classKeys = new Set(classes.map((c) => fullNameKey(c.name)));
   const out = new Map<string, string>();
   for (const c of classes) {
     const course = matchCourse(c.name, courses);
     if (!course) continue;
-    const courseKey = courseNameKey(course.name);
-    if (courseKey === courseNameKey(c.name) || !classKeys.has(courseKey)) out.set(c.slot_id, course.exam_date);
+    const courseKey = fullNameKey(course.name);
+    if (courseKey === fullNameKey(c.name) || !classKeys.has(courseKey)) out.set(c.slot_id, course.exam_date);
   }
   return out;
 }

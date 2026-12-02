@@ -92,6 +92,7 @@ describe("수업 ↔ 과목 이름 연결과 시험일부터 수업 지우기 (#
     ["단계 있음 ↔ 없음", "일반물리학", "일반물리학 1"],
     ["-로 적은 단계", "일반물리학-1", "일반물리학-2"],
     ["-로 적은 과목 번호", "CS-101", "CS-102"],
+    ["-로 적은 과목 번호", "CS-001", "CS-002"],
     ["붙여 쓴 번호와 분반", "일반물리학1 01분반", "일반물리학2 01분반"],
     ["괄호로 구분한 과목", "프로그래밍(C++)", "프로그래밍(Java)"],
     ["기호로 구분한 과목", "C++", "C"],
@@ -113,6 +114,8 @@ describe("수업 ↔ 과목 이름 연결과 시험일부터 수업 지우기 (#
     ["인공지능(영어강의) 01분반", "인공지능"],
     ["인공지능 (02분반)", "인공지능"],
     ["일반화학실험-01", "일반화학 실험"],
+    ["일반물리학1-01", "일반물리학 1"],
+    ["Financial Engineering - 02", "Financial Engineering"],
     ["일반물리학(1)", "일반물리학 1"],
     ["일반물리학 Ⅱ", "일반물리학(II)"],
     ["C++ 프로그래밍", "c++프로그래밍"],
@@ -133,6 +136,16 @@ describe("수업 ↔ 과목 이름 연결과 시험일부터 수업 지우기 (#
     const slot = (slot_id: string, name: string): WeeklyClass => ({ slot_id, name, place: null, weekday: 1, start_minute: 600, end_minute: 675 });
     const end = classEndDates([slot("intro", "금융공학개론"), slot("main", "금융공학")], courses);
     expect(Object.fromEntries(end)).toEqual({ main: "2026-12-21" });
+  });
+
+  it("\"인공지능\"과 \"특강: 인공지능\"을 함께 들으면 과목과 머리말까지 같은 수업만 잇는다 (#252 리뷰)", () => {
+    const slot = (slot_id: string, name: string): WeeklyClass => ({ slot_id, name, place: null, weekday: 1, start_minute: 600, end_minute: 675 });
+    const both = [slot("special", "특강: 인공지능"), slot("main", "인공지능")];
+    const main = { name: "인공지능", exam_date: "2026-12-14" };
+    const special = { name: "[특강] 인공지능", exam_date: "2026-12-21" };
+    expect(Object.fromEntries(classEndDates(both, [main]))).toEqual({ main: "2026-12-14" });
+    expect(Object.fromEntries(classEndDates(both, [special]))).toEqual({ special: "2026-12-21" });
+    expect(Object.fromEntries(classEndDates(both, [main, special]))).toEqual({ main: "2026-12-14", special: "2026-12-21" });
   });
 
   const FIN: WeeklyClass = { slot_id: "fin", name: "금융공학개론", place: null, weekday: 1, start_minute: 600, end_minute: 675 }; // 월
