@@ -563,3 +563,15 @@ button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0
 .spin { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+
+/* 해석 결과 대단원·중단원 이름 고치기·지우기 (#229) */
+.scope-name { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.scope-label { cursor: text; border-bottom: 1px dotted transparent; outline: none; }
+.scope-label:hover, .scope-label:focus-visible { border-bottom-color: var(--ink); }
+.scope-pencil { font-style: normal; font-size: 0.8em; margin-left: 4px; color: var(--faint); opacity: 0; transition: opacity 0.15s; }
+.scope-label:hover .scope-pencil, .scope-label:focus-visible .scope-pencil { opacity: 1; }
+.scope-x { border: none; background: none; padding: 0 2px; line-height: 1; font-size: 1rem; color: var(--faint); opacity: 0.45; cursor: pointer; }
+.scope-name:hover .scope-x, .scope-x:focus-visible { opacity: 1; }
+.scope-x:hover:not(:disabled) { background: none; color: var(--storm-ink); }
+.scope-name.editing input { font: inherit; padding: 2px 6px; min-width: 8ch; width: auto; }
+@media (hover: none) { .scope-pencil { opacity: 1; } .scope-x { opacity: 1; } }
