@@ -37,7 +37,8 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
     for (const s of [plain, full]) for (const secret of ["SECRET", "user_a", "a@example.com", a, b]) expect(s, secret).not.toContain(secret);
     expect(plain).not.toContain("원문");
     expect(full).toContain("A과목 원문");
-    await expect(admin.exportUsers({ loginId: "없음" })).rejects.toThrow(NotFoundError);
+    // 빈 아이디를 "전체"로 보지 않음
+    for (const loginId of ["없음", ""]) await expect(admin.exportUsers({ loginId })).rejects.toThrow(NotFoundError);
   });
 
   it("LLM 사용량: 사용자·단계·한국 날짜별 호출·실패·토큰", async () => {
@@ -60,6 +61,6 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
   });
 
   it("상태 확인: 마지막 마이그레이션 이름을 돌려준다", async () => {
-    expect((await admin.health()).last_migration).toMatch(/^2026\d{10}_/);
+    expect(await admin.health()).toEqual({ last_migration: expect.stringMatching(/^2026\d{10}_/), failed_migrations: 0 });
   });
 });

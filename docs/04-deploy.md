@@ -109,7 +109,7 @@ Supabase에서 **Enforce SSL**을 켰다면 암호화되지 않은 연결은 거
 | LLM 사용량 확인 | `usage` |
 | 참가자가 삭제를 요청 | `delete-user 아이디 --yes 아이디` — 되돌릴 수 없음 |
 
-`GET /api/health`는 DB에 닿으면 200과 마지막 마이그레이션 이름을, 못 닿으면 503을 돌려줍니다. 내보낸 파일은 저장소에 커밋하지 마세요.
+`GET /api/health`는 DB에 닿으면 200과 마지막 마이그레이션 이름(`last_migration`)을, 3초 안에 못 닿거나 실패한 마이그레이션이 있으면 503을 돌려줍니다. 배포 뒤 `last_migration`이 `packages/db/prisma/migrations`의 마지막 폴더 이름과 같은지 비교하세요. 내보낸 파일은 저장소에 커밋하지 마세요.
 
 ## 8. 환경변수 목록
 

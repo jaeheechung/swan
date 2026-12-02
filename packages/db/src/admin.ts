@@ -28,10 +28,12 @@ export function createAdminStore(db: Db) {
   return {
     recordServerError: async (e: ServerErrorInput): Promise<void> => void (await db.serverError.create({ data: e })),
     listServerErrors: (limit = 50) => db.serverError.findMany({ orderBy: { at: "desc" }, take: limit }),
-    /** DB 연결과 마지막으로 적용된 마이그레이션 (없으면 null) */
-    async health(): Promise<{ last_migration: string | null }> {
-      const rows = await db.$queryRaw<{ migration_name: string }[]>`SELECT migration_name FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY migration_name DESC LIMIT 1`;
-      return { last_migration: rows[0]?.migration_name ?? null };
+    /** DB 연결, 마지막으로 적용된 마이그레이션(없으면 null), 실패한 채 남은 마이그레이션 수 */
+    async health(): Promise<{ last_migration: string | null; failed_migrations: number }> {
+      const [row] = await db.$queryRaw<{ last: string | null; failed: number }[]>`
+        SELECT max(migration_name) FILTER (WHERE finished_at IS NOT NULL) AS last, (count(*) FILTER (WHERE finished_at IS NULL))::int AS failed
+        FROM "_prisma_migrations" WHERE rolled_back_at IS NULL`;
+      return { last_migration: row?.last ?? null, failed_migrations: row?.failed ?? 0 };
     },
 
     /** 로그인 계정 목록 (데모 사용자 제외) */
@@ -46,7 +48,7 @@ export function createAdminStore(db: Db) {
      */
     async exportUsers(opts: { loginId?: string; withText?: boolean } = {}) {
       const text = opts.withText === true;
-      const ids = opts.loginId ? [await requireUser(opts.loginId)] : (await db.userCredential.findMany({ select: { user_id: true }, orderBy: { created_at: "asc" } })).map((c) => c.user_id);
+      const ids = opts.loginId !== undefined ? [await requireUser(opts.loginId)] : (await db.userCredential.findMany({ select: { user_id: true }, orderBy: { created_at: "asc" } })).map((c) => c.user_id);
       const users = [];
       for (const user_id of ids) {
         const ofTask = { task: { course: { owner_id: user_id } } };
@@ -54,9 +56,9 @@ export function createAdminStore(db: Db) {
           db.course.findMany({
             where: { owner_id: user_id },
             omit: { owner_id: true },
-            include: { chapters: { include: { units: true } }, problem_sets: { include: { exam_set: true } }, sources: { omit: { raw_text: !text, exam_scope: !text } } },
+            include: { chapters: { include: { units: true } }, problem_sets: { include: { exam_set: true, questions: { include: { unit_links: true } } } }, sources: { omit: { raw_text: !text, exam_scope: !text } } },
           }),
-          db.task.findMany({ where: { course: { owner_id: user_id } }, omit: { resume_note: !text }, include: { plan_meta: true, hold_candidate: true, items: true } }),
+          db.task.findMany({ where: { course: { owner_id: user_id } }, omit: { resume_note: !text }, include: { plan_meta: true, hold_candidate: true, items: true, required_units: true } }),
           db.scheduleBlock.findMany({ where: { user_id }, omit: { user_id: true }, orderBy: { start_at: "asc" } }),
           db.executionSession.findMany({ where: ofTask, include: { events: { orderBy: { at: "asc" } } }, orderBy: { started_at: "asc" } }),
           db.progressRecord.findMany({ where: ofTask, omit: { note: !text }, orderBy: { created_at: "asc" } }),

@@ -41,9 +41,11 @@ async function main() {
   else if (command === "errors") console.table(await admin.listServerErrors(Number(target) || 50));
   else if (command === "export") {
     if (!target || target.startsWith("--")) return usageExit("저장할 파일 경로를 적어 주세요");
+    const user = option("--user");
+    if (rest.includes("--user") && (!user || user.startsWith("--"))) return usageExit("--user 뒤에 아이디를 적어 주세요 (전원을 내보내려면 --user를 빼세요)");
     // pnpm이 작업 폴더를 바꾸므로 명령을 친 폴더 기준. 있는 파일은 덮지 않고, 본인만 읽을 수 있게
     const file = resolve(process.env["INIT_CWD"] ?? process.cwd(), target);
-    const data = await admin.exportUsers({ loginId: option("--user"), withText: rest.includes("--with-text") });
+    const data = await admin.exportUsers({ loginId: user?.toLowerCase(), withText: rest.includes("--with-text") });
     writeFileSync(file, JSON.stringify({ exported_at: new Date().toISOString(), users: data }, null, 2), { flag: "wx", mode: 0o600 });
     console.log(`${data.length}명을 ${file}에 저장했습니다. 저장소에 커밋하지 마세요.`);
   } else if (command === "reset-password") {
