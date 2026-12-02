@@ -15,7 +15,7 @@ export type ExternalSourceKind = z.infer<typeof ExternalSourceKind>;
 
 /**
  * 실제 실라버스 파일 업로드 원본 기록 (#168, 구현 가정). 파일 내용은 저장하지 않고 이름·형식·크기·SHA-256만 남김
- * (업로드 한도 최대 20MB·강의계획서 개인정보 — 해석 뒤 다시 읽는 곳이 없음). 형식·개수·크기 제한은 API·에이전트가 먼저 확인.
+ * (업로드 한도 최대 4MB·강의계획서 개인정보 — 해석 뒤 다시 읽는 곳이 없음). 형식·개수·크기 제한은 API·에이전트가 먼저 확인.
  * 파일과 텍스트 중 하나 이상. 텍스트·시험범위는 앞뒤 공백을 지우고, 비면 null로 저장
  */
 export const SyllabusUploadFile = z.object({
