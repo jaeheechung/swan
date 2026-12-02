@@ -584,3 +584,11 @@ button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0
 .exam-x:hover:not(:disabled) { background: none; color: var(--storm-ink); }
 .legacy-paste { margin-top: 24px; }
 .legacy-paste > summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; margin-bottom: 12px; }
+
+/* 로그인·가입 (#87) */
+.login { max-width: 360px; margin: 48px auto; display: flex; flex-direction: column; align-items: stretch; gap: 18px; }
+.login > img { align-self: flex-start; }
+.login-form { display: flex; flex-direction: column; gap: 14px; }
+.login-form label { display: flex; flex-direction: column; gap: 6px; }
+.login-form input { width: 100%; }
+.account { display: flex; align-items: baseline; gap: 10px; white-space: nowrap; }

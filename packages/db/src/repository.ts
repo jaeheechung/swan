@@ -5,7 +5,7 @@
  * - 돌려주는 값은 전부 zod로 검증한 공통 타입(@swan/contracts) 또는 DB 전용 타입(./types)입니다.
  * - 저장 전 검증: 공통 스키마(zod) + validatePlanData(참조·소속·중복)를 모두 통과해야 저장합니다.
  * - 수행률 처리는 recordProgress / applyProgress만 사용합니다 (LLM 사용 금지).
- * - 사용자 구분은 ownerId 하나로 합니다. 구현 가정: 로그인 없이 데모 사용자 한 명.
+ * - 사용자 구분은 ownerId 하나로 합니다. ownerId는 로그인 세션(accounts.ts, #87)에서만 나옴.
  * - 동시성(#84): 같은 사용자의 쓰기는 소유자 advisory 잠금(./lock)으로 직렬화합니다.
  *   · 재계획 입력을 바꾸는 쓰기 메서드는 바깥에서 단독으로 불려도 스스로 잠금을 잡습니다(exclusive).
  *   · 여러 단계를 읽고 쓰는 서비스는 repo.runExclusive(ownerId, (r) => ...) 안에서 넘겨받은 r만 씁니다.
@@ -167,7 +167,9 @@ export type SourceReplacement = z.input<typeof SourceReplacement>;
 
 const WindowInput = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
-  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
+  .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다")
+  // 구현 가정(#233): 가용·불가 구간 하나는 최대 366일 — 잘못된 긴 구간 하나로 재계획이 느려지지 않게
+  .refine((w) => new Date(w.end).getTime() - new Date(w.start).getTime() <= 366 * 86_400_000, "구간 하나는 366일을 넘을 수 없습니다");
 export type WindowInput = z.input<typeof WindowInput>;
 /** 캘린더 바쁜 구간 입력 (#210): 구간 + 선택 제목·이벤트 키 */
 const CalendarBusyInput = z
@@ -960,6 +962,12 @@ function buildRepository(db: Db, scope: Scope) {
       await c.agentCall.updateMany({ where: { call_id: callId, user_id: ownerId }, data: { ...r, ...(usage ?? {}) } });
     },
 
+    /** 창 안에서 상한에 세는 가장 오래된 호출의 시작 시각 (대기 시간 계산, #234). 없으면 null */
+    async oldestAgentCallAt(ownerId: string, since: Date): Promise<Date | null> {
+      const row = await c.agentCall.findFirst({ where: { user_id: ownerId, counted: true, started_at: { gte: since } }, orderBy: { started_at: "asc" }, select: { started_at: true } });
+      return row?.started_at ?? null;
+    },
+
     /** since 이후 시작해 상한에 세는 에이전트 호출 수 (#85, 진행 중 포함). 잠금 없는 사전 확인용 */
     async countAgentCalls(ownerId: string, since: Date): Promise<number> {
       return c.agentCall.count({ where: { user_id: ownerId, counted: true, started_at: { gte: since } } });
@@ -1173,9 +1181,11 @@ function buildRepository(db: Db, scope: Scope) {
     async updateGoogleCalendarConnection(
       ownerId: string,
       patch: { access_token?: string; access_expires_at?: string; last_synced_at?: string; refresh_token?: string },
+      /** 이때 만든 연결일 때만 (그사이 다른 계정으로 다시 연결했으면 옛 토큰으로 덮지 않음, #241) */
+      connectedAt?: string,
     ): Promise<void> {
       await c.googleCalendarConnection.updateMany({
-        where: { user_id: ownerId },
+        where: { user_id: ownerId, ...(connectedAt ? { connected_at: new Date(connectedAt) } : {}) },
         data: {
           // 갱신 때 Google이 새 refresh_token을 주면(rotation) 바꿔 저장
           ...(patch.refresh_token !== undefined ? { refresh_token: patch.refresh_token } : {}),
@@ -1341,7 +1351,7 @@ function buildRepository(db: Db, scope: Scope) {
     },
 
     /** 같은 과목 연속 학습 상한 계산용 이력. [from, until)에 겹치는 실측 구간과 타이머가 없는 지난 배정의 추정 구간. */
-    async listStudyHistory(ownerId: string, from: Date, until: Date) {
+    async listStudyHistory(ownerId: string, from: Date, until: Date, opts: { staleAfterMs?: number } = {}) {
       const [sessions, estimates] = await Promise.all([
         c.executionSession.findMany({
           where: { task: courseWhere(ownerId), started_at: { lt: until }, OR: [{ ended_at: null }, { ended_at: { gt: from } }] },
@@ -1359,7 +1369,9 @@ function buildRepository(db: Db, scope: Scope) {
       ]);
       const measured = sessions.flatMap((s) => {
         const events = s.events.map((e) => ({ type: e.type, at: iso(e.at) }));
-        return activeStudyIntervals(events, iso(until)).map((b) => ({ course_id: s.task.course_id, measured: true, ...b }));
+        // 이벤트 없이 staleAfterMs보다 길게 이어진 구간은 방치로 보고 뺌 (#235) — 아직 끝내지 않은 세션도, 다음 날 돌아와 종료를 눌러
+        // START~END가 10시간이 된 세션도 같은 규칙
+        return activeStudyIntervals(events, iso(until)).filter((b) => b.end - b.start <= (opts.staleAfterMs ?? Infinity)).map((b) => ({ course_id: s.task.course_id, measured: true, ...b }));
       });
       return [
         ...measured,

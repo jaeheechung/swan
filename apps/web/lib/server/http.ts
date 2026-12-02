@@ -9,6 +9,7 @@ import {
   ConflictError,
   CourseNotDeletableError,
   InvalidTimerTransitionError,
+  LoginIdTakenError,
   NotFoundError,
   PlanValidationError,
   RequestIdReusedError,
@@ -20,6 +21,7 @@ import {
 import { z } from "zod";
 import { AgentRateLimitError } from "./agent-guard";
 import { UnauthenticatedError } from "./auth";
+import { AuthError } from "./login";
 import { EverytimeError } from "./everytime";
 import { GoogleCalendarError } from "./google-calendar";
 import { BadFixedEventIdError, CoreConflictStaleError, NotInConflictError } from "./planning";
@@ -48,8 +50,10 @@ export function toErrorResponse(e: unknown): Response {
     return fail(400, "VALIDATION", "입력값이 올바르지 않습니다", e.issues.map((i) => ({ path: i.path.join("."), message: i.message })));
   }
   if (e instanceof BadRequestError) return fail(400, "BAD_REQUEST", e.message);
-  // 미로그인 (#87). 지금은 언제나 데모 사용자라 생기지 않음 — 로그인 도입(#6) 후 currentUserId()가 던짐
+  // 미로그인 (#87): 화면은 로그인으로 보냄(lib/client/api.ts)
   if (e instanceof UnauthenticatedError) return fail(401, e.code, e.message);
+  if (e instanceof AuthError) return fail(e.status, e.code, e.message, undefined, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : undefined);
+  if (e instanceof LoginIdTakenError) return fail(409, e.code, e.message);
   if (e instanceof AgentInputError) return fail(400, "AGENT_INPUT", e.message);
   if (e instanceof InvalidProgressError) return fail(400, "INVALID_PROGRESS", e.message);
   if (e instanceof NotFoundError) return fail(404, "NOT_FOUND", e.message);

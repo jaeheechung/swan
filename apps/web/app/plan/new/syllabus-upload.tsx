@@ -82,7 +82,7 @@ export default function SyllabusUpload<R extends { warnings: string[] }>({
       } else if (!limits.mimes.includes(f.type)) out.push(`${f.name}: ${typesText} 파일만 올릴 수 있어요`);
       else if (f.size === 0) out.push(`${f.name}: 빈 파일이에요`);
       else if (next.length >= limits.maxFiles) out.push(`${f.name}: 파일은 최대 ${limits.maxFiles}개까지예요`);
-      else if (sum + f.size > limits.maxTotalBytes) out.push(`${f.name}: 합계가 ${limits.maxTotalBytes / MB}MB를 넘어요`);
+      else if (sum + f.size > limits.maxTotalBytes) out.push(`${f.name}: 합계가 ${limits.maxTotalBytes / MB}MB를 넘어요. 파일 용량을 줄이거나, 계획서 글을 복사해 아래에 붙여 넣어 주세요`);
       else if (next.some((x) => x.name === f.name && x.size === f.size)) continue;
       else {
         next.push(f);

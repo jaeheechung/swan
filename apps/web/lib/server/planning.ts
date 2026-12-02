@@ -52,11 +52,12 @@ import {
 } from "@swan/db";
 import { listAvailableWindows, type ScheduleInput, type SchedulePlan, type ScheduleResult, schedule } from "@swan/scheduler";
 import type { GuardedAgent } from "./agent-guard";
-import { recentStudyHistory } from "./study-history";
+import { recentStudyHistory, STALE_SESSION_MINUTES } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import { addDays, classBusyForPlanning, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
 import { calendarExclusionKey, parseFixedEventId } from "@/lib/shared/fixed-schedule";
+import { assertExamDateInRange } from "@/lib/shared/exam-range";
 import { EverytimeError, type EverytimeTimetable, fetchEverytimeTimetable, parseEverytimeUrl } from "./everytime";
 import {
   eventsToBusy,
@@ -236,7 +237,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
  * 띄우므로, 그 세 배 동안 아무 조작이 없으면 앱을 닫았거나 잊은 것으로 봄. 세션 자체는 끝내지 않음(실제 학습시간을
  * 추측해 기록하지 않음) — 사용자가 돌아와 종료하면 보통 재계획으로 이어짐.
  */
-export const STALE_SESSION_MINUTES = 180;
+export { STALE_SESSION_MINUTES };
 /**
  * 구현 가정: 앞으로의 배정 없이 RUNNING인 세션(배정 시간을 넘긴 추가시간·지난 배정·배정 없이 시작)은 지금부터 이 시간
  * 동안 공부 중으로 보고 가용시간에서 빼고 같은 과목 연속 학습 시간에도 넣음 (§11 "실행 중 과업 보호" — 진행 중인 시간에
@@ -400,6 +401,7 @@ export async function updateCourseAndReplan(
   patch: CourseUpdate,
   now: Date = new Date(),
 ): Promise<CourseChangeResult> {
+  assertExamDateInRange(patch.exam_date, now);
   return repo.runExclusive(ownerId, async (r) => {
     const { before, course, before_exam_end_at, exam_end_at } = await r.updateCourse(ownerId, courseId, patch);
     const affectsCourse = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
@@ -429,6 +431,7 @@ export interface CourseCreateResult {
  *  - 블록이 하나도 없으면(최초 계획 전) 재계획하지 않음 — 최초 계획이 종료 시각을 읽음
  */
 export async function createCourseAndReplan(repo: Repository, ownerId: string, input: CourseCreate, now: Date = new Date()): Promise<CourseCreateResult> {
+  assertExamDateInRange(input.exam_date, now);
   // 저장된 값(같은 순간의 UTC ISO)으로 응답 — 입력 문자열을 그대로 돌려주지 않음
   const exam_end_at = input.exam_end_at ? new Date(input.exam_end_at).toISOString() : null;
   if (exam_end_at === null) return { course: await repo.createCourse(ownerId, input), exam_end_at, replanned: false, schedule: null };
@@ -785,6 +788,19 @@ export async function buildInitialPlan(
   });
 }
 
+/**
+ * 지금 최초 계획을 만들 수 있는 과목(ready)과, 과업이 없지만 학습범위도 없는 과목(needs_scope) (#214).
+ * 다른 과목에 이미 계획이 있어도 새 과목·실라버스를 다시 올린 과목만 골라 계획을 만들 수 있게 화면이 씀.
+ * 구현 가정: 시험 당일이거나 지난 과목(한국 날짜)은 배정할 자리가 없어(기한 = 시험일 0시) 제안하지 않음.
+ */
+export function planTargets(plan: PlanData, now: Date = new Date()): { ready: Course[]; needs_scope: Course[] } {
+  const planned = new Set(plan.tasks.map((t) => t.course_id));
+  const courseOfChapter = new Map(plan.chapters.map((ch) => [ch.chapter_id, ch.course_id]));
+  const scoped = new Set(plan.units.map((u) => courseOfChapter.get(u.chapter_id)));
+  const open = plan.courses.filter((c) => !planned.has(c.course_id) && c.exam_date > kstDate(now.getTime()));
+  return { ready: open.filter((c) => scoped.has(c.course_id)), needs_scope: open.filter((c) => !scoped.has(c.course_id)) };
+}
+
 /** 최초 계획 대상 과목: 지정한 과목은 존재(404)·계획 없음(409)을 확인, 없으면 계획 없는 모든 과목 */
 function pickInitialTargets(plan: PlanData, courseIds: string[] | undefined): Course[] {
   const planned = new Set(plan.tasks.map((t) => t.course_id));
@@ -1023,13 +1039,18 @@ export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: str
       access_expires_at: t.access_expires_at,
       // Google이 새 refresh_token을 주면(rotation) 바꿔 저장
       ...(t.refresh_token ? { refresh_token: encryptToken(t.refresh_token, config.tokenKey) } : {}),
-    });
+    }, conn.connected_at);
   }
   const courses = (await repo.loadPlanData(ownerId)).courses;
   const { timeMin, timeMax } = calendarSyncRange(courses.map((c) => c.exam_date), now);
   const events = eventsToBusy(await listPrimaryEvents(accessToken, timeMin, timeMax, fetchImpl));
 
   return repo.runExclusive(ownerId, async (r) => {
+    // Google을 읽는 동안(잠금 밖) 연결을 해제했거나 다른 계정으로 다시 연결했으면 옛 일정을 저장하지 않음 (#241)
+    const current = await r.getGoogleCalendarConnection(ownerId);
+    if (!current || current.connected_at !== conn.connected_at) {
+      throw new GoogleCalendarError("NOT_CONNECTED", "동기화하는 동안 Google 캘린더 연결이 바뀌었어요. 연결 상태를 확인한 뒤 다시 동기화해 주세요");
+    }
     // 주차 상세에서 지운 캘린더 일정(#212)은 다시 동기화해도 넣지 않음. 잠금 안에서 읽어, 동기화 중에 확정한 지우기도 반영.
     // 키는 이벤트 키 + 시작 시각 — Google에서 시간을 옮긴 일정은 새 일정으로 보고 다시 막음
     const dismissed = new Set((await r.listFixedExclusions(ownerId)).filter((x) => x.kind === "CALENDAR").map((x) => x.ref_key));

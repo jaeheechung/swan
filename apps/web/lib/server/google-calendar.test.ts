@@ -39,7 +39,10 @@ describe("google-calendar 순수 함수", () => {
     expect(decryptToken(stored, TOKEN_KEY)).toBe("rt-secret");
     expect(decryptToken(stored, Buffer.alloc(32, 1))).toBeNull();
     expect(decryptToken("rt-secret", TOKEN_KEY)).toBeNull();
-    expect(decryptToken(`${stored.slice(0, -2)}xx`, TOKEN_KEY)).toBeNull();
+    // 마지막 바이트를 뒤집어 손상시킴 (글자를 정해 바꾸면 가끔 원래와 같은 값이 되어 테스트가 흔들림)
+    const bytes = Buffer.from(stored.slice("v1:".length), "base64url");
+    bytes[bytes.length - 1]! ^= 1;
+    expect(decryptToken(`v1:${bytes.toString("base64url")}`, TOKEN_KEY)).toBeNull();
     expect(parseTokenKey(undefined)).toBeNull();
   });
 
@@ -160,6 +163,41 @@ describe.skipIf(!testDbUrl)("Google 캘린더 연결·동기화·해제 (#210, �
     expect(conn?.refresh_token).toMatch(/^v1:/);
     expect(decryptToken(conn!.refresh_token, TOKEN_KEY)).toBe("rt-1");
     expect(conn?.access_token).not.toContain("at-authorization_code");
+  });
+
+  it("제목·ID가 500자를 넘는 일정이 있어도 잘라 저장하고 나머지와 함께 동기화된다 — 키는 다시 동기화해도 같음 (#240)", async () => {
+    const at = (h: number) => ({ dateTime: `2026-12-01T${h}:00:00+09:00` });
+    const long = [{ id: "x".repeat(600), summary: "가".repeat(501), start: at(19), end: at(20) }, { id: "ev2", summary: "짧은 일정", start: at(20), end: at(21) }];
+    const deps = { config: CONFIG, fetchImpl: fakeGoogle(() => long) as unknown as typeof fetch };
+    const res = await connectGoogleCalendar(repo, OWNER, "code-1", "cb", now, deps);
+    if (!res.synced) throw new Error("동기화 실패");
+    expect(res.busy.map((b) => b.title!.length)).toEqual([500, 5]);
+    const again = await syncGoogleCalendarAndReplan(repo, OWNER, now, deps);
+    expect(again.busy.map((b) => b.event_key)).toEqual(res.busy.map((b) => b.event_key));
+    expect(again.busy[0]!.event_key!.length).toBeLessThanOrEqual(250);
+  });
+
+  it("일정을 읽는 동안 연결을 해제하거나 다시 연결하면, 늦게 끝난 동기화가 옛 일정을 저장하지 않는다 (#241)", async () => {
+    const deps = { config: CONFIG, fetchImpl: fakeGoogle(() => events) as unknown as typeof fetch };
+    const during = (action: () => Promise<unknown>) => ({
+      config: CONFIG,
+      fetchImpl: (async (u: string, init?: RequestInit) => {
+        if (String(u).includes("/calendars/primary/events")) await action();
+        return deps.fetchImpl(u, init);
+      }) as unknown as typeof fetch,
+    });
+    await connectGoogleCalendar(repo, OWNER, "code-1", "cb", now, deps);
+    await expect(syncGoogleCalendarAndReplan(repo, OWNER, now, during(() => disconnectGoogleCalendarAndReplan(repo, OWNER, now, deps)))).rejects.toMatchObject({ code: "NOT_CONNECTED" });
+    expect(await repo.listCalendarBusy(OWNER)).toEqual([]);
+
+    await connectGoogleCalendar(repo, OWNER, "code-1", "cb", now, deps);
+    const later = new Date(now.getTime() + 60_000);
+    await expect(syncGoogleCalendarAndReplan(repo, OWNER, now, during(() => connectGoogleCalendar(repo, OWNER, "code-2", "cb", later, { config: CONFIG, fetchImpl: fakeGoogle(() => []) as unknown as typeof fetch })))).rejects.toMatchObject({ code: "NOT_CONNECTED" });
+    expect(await repo.listCalendarBusy(OWNER)).toEqual([]);
+    // 옛 연결의 늦은 토큰 갱신이 새 연결의 토큰을 덮지 않음
+    const before = await repo.getGoogleCalendarConnection(OWNER);
+    await repo.updateGoogleCalendarConnection(OWNER, { access_token: "옛 토큰" }, now.toISOString());
+    expect(await repo.getGoogleCalendarConnection(OWNER)).toEqual(before);
   });
 
   it("연결은 됐는데 첫 동기화만 실패하면 연결은 남기고 synced=false로 알린다", async () => {

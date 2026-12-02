@@ -73,7 +73,10 @@ DATABASE_URL='<스테이징 풀링 주소>' DIRECT_URL='<스테이징 직접 연
 3. **Environment Variables** (아래 7절 표) 입력 → Deploy
 4. Settings → Functions에서 Region이 `icn1`(Seoul)인지 확인
 5. **Settings → Deployment Protection → Vercel Authentication 켜기 (권장).**
-   지금은 로그인이 없고(데모 사용자 한 명) `POST /api/demo/reset`으로 누구나 데이터를 지울 수 있습니다. 테스트 참여자만 접근하게 하세요.
+   팀이 점검하는 동안 켜 두고, 참가자에게 열 때 끕니다. 켜 두면 참가자도 Vercel 계정이 있어야 들어올 수 있습니다.
+   운영 빌드에서는 로그인(#87)이 언제나 필수이고 `POST /api/demo/reset`은 404입니다.
+6. **Supabase라면 Data API를 끄세요** (Project Settings → Data API, 화면 이름은 바뀔 수 있음). 앱은 DB에 직접 연결하므로 쓰지 않습니다.
+   켜 두면 Prisma가 만든 테이블에는 행 수준 보안(RLS)이 없어, 공개용 키(anon key)만 알아도 비밀번호 해시·학습 기록을 읽을 수 있습니다.
 
 **Preview 배포 주의:** PR마다 생기는 Preview 배포가 스테이징 DB를 같이 쓰면, 아직 머지되지 않은 코드가 스테이징 데이터를 바꿉니다. 환경변수는 **Production에만** 넣는 것을 권장합니다 (Preview에서는 DB 기능이 동작하지 않음).
 
@@ -89,9 +92,9 @@ DATABASE_URL='<스테이징 풀링 주소>' DIRECT_URL='<스테이징 직접 연
 ### 첫 배포 후 확인
 ```bash
 curl https://<배포 주소>/api/health      # {"ok":true,...}
-curl https://<배포 주소>/api/schedule    # {"schedule":{...}} (500이면 DATABASE_URL 확인)
+curl https://<배포 주소>/api/courses     # 401 UNAUTHENTICATED (200이면 안 됨). 500이면 DATABASE_URL 확인
 ```
-그다음 브라우저에서 S01 → 계획 생성 → S04 타이머 → 수행률 기록까지 한 번 진행합니다.
+그다음 브라우저에서 가입 코드로 가입하고 S01 → 계획 생성 → S04 타이머 → 수행률 기록까지 한 번 진행합니다.
 Supabase에서 **Enforce SSL**을 켰다면 암호화되지 않은 연결은 거부되므로, 위 확인이 통과하면 앱과 마이그레이션 모두 TLS로 연결된 것입니다.
 `self-signed certificate` 류의 오류가 나면 `DATABASE_URL`의 TLS 옵션(3-A의 4번)을 다시 확인하세요.
 
@@ -103,7 +106,9 @@ Supabase에서 **Enforce SSL**을 켰다면 암호화되지 않은 연결은 거
 | `DATABASE_POOL_MAX` | Vercel (Production) | `3` (인스턴스당 연결 수. Vercel Fluid compute는 한 인스턴스가 여러 요청을 처리하므로 1보다 조금 크게) | 권장 |
 | `STAGING_DIRECT_URL` | GitHub Secrets (Repository secret) | 스테이징 **직접** 연결 주소 (Supabase Session pooler + `?sslmode=require` / Neon 풀링 끈 주소) | 마이그레이션 자동화 시 필수 |
 | `DATABASE_URL_UNPOOLED` | Vercel (Neon 연동이 자동 생성) | Neon 직접 연결 주소. 앱 실행에는 쓰지 않음 | — |
-| `LLM_PROVIDER`, `ANTHROPIC_API_KEY` | Vercel | 실제 서비스 LLM 연결 시 (지금은 mock이라 불필요) | LLM 파트 작업 후 |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Vercel | Google 로그인·캘린더 연동 시 (팀 결정 대기) | 결정 후 |
+| `LLM_PROVIDER`, `GEMINI_API_KEY` | Vercel (Production) | `gemini`와 키. 비우면 자료 해석이 **고정 예시(mock)** 로 나와 테스트가 안 됨 | 사용자 테스트 시 필수 |
+| `SWAN_SIGNUP_CODE` | Vercel (Production) | 참가자에게 나눠 줄 가입 코드. 8자 이상, 추측하기 어렵게. 비우거나 짧으면 **가입이 닫힘**. 모집이 끝나면 지워서 가입을 닫을 수 있음 (이미 가입한 사람은 그대로 로그인) | 가입을 받으려면 필수 |
+| `AGENT_CALL_LIMIT_PER_HOUR` | Vercel (Production) | 로그인 사용자 **한 명당** 시간당 자료 해석 횟수 (기본 30). 서비스 전체 상한은 없으므로 참가자 수 × 이 값으로 Gemini 한도를 가늠 | 선택 |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_TOKEN_KEY`, `GOOGLE_REDIRECT_URI` | Vercel | Google 캘린더 연동을 켤 때만 (로그인에는 쓰지 않음). 비우면 연동 버튼이 꺼짐 | 선택 |
 
 로컬 개발용 `.env`(`DATABASE_URL`, `DIRECT_URL`, `TEST_DATABASE_URL`)는 `docs/02-dev-environment.md` 참고.

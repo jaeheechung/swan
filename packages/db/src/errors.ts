@@ -91,6 +91,13 @@ export class ExamSetLockedError extends ConflictError {
     );
   }
 }
+/** 이미 쓰는 로그인 ID (409 LOGIN_ID_TAKEN, #87) */
+export class LoginIdTakenError extends ConflictError {
+  readonly code = "LOGIN_ID_TAKEN" as const;
+  constructor() {
+    super("이미 쓰고 있는 아이디예요. 다른 아이디를 골라 주세요");
+  }
+}
 /** 같은 request_id로 다른 내용이 옴 (409 REQUEST_ID_REUSED, 하루 정리 #88) — 새 요청 ID로 보내야 함 */
 export class RequestIdReusedError extends ConflictError {
   readonly code = "REQUEST_ID_REUSED" as const;
