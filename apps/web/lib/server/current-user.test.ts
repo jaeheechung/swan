@@ -13,7 +13,7 @@ describe.skipIf(!testDbUrl)("currentUserId (테스트 DB)", () => {
     vi.resetModules();
     vi.stubEnv("DATABASE_URL", testDbUrl!);
     jar.token = undefined;
-    await db.appUser.deleteMany({ where: { credential: { login_id: "t87_me" } } });
+    await db.appUser.deleteMany({ where: { google_account: { google_sub: "t-me" } } });
   });
   afterEach(() => vi.unstubAllEnvs());
   afterAll(() => db.$disconnect());
@@ -22,13 +22,13 @@ describe.skipIf(!testDbUrl)("currentUserId (테스트 DB)", () => {
     vi.stubEnv("NODE_ENV", "production");
     const { currentUserId } = await import("./repo");
     const { toErrorResponse } = await import("./http");
-    const { signup } = await import("./login");
+    const { enter } = await import("./login");
     for (const token of [undefined, "", "fake"]) {
       jar.token = token;
       const e = await currentUserId().catch((x: unknown) => x);
       expect(toErrorResponse(e).status, String(token)).toBe(401);
     }
-    const r = await signup(createAccountStore(db), { login_id: "t87_me", password: "correct-horse", code: "beta-2026-code" }, new Date(), { NODE_ENV: "production", SWAN_SIGNUP_CODE: "beta-2026-code" });
+    const r = await enter(createAccountStore(db), { sub: "t-me", email: "me@example.com" }, "beta-2026-code", new Date(), { NODE_ENV: "production", SWAN_SIGNUP_CODE: "beta-2026-code" });
     jar.token = r.token;
     expect(await currentUserId()).toBe(r.user.user_id);
   });

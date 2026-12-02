@@ -585,7 +585,7 @@ button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0
 .legacy-paste { margin-top: 24px; }
 .legacy-paste > summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; margin-bottom: 12px; }
 
-/* 로그인·가입 (#87) */
+/* 로그인 (#87, #261) */
 .login { max-width: 360px; margin: 48px auto; display: flex; flex-direction: column; align-items: stretch; gap: 18px; }
 .login > img { align-self: flex-start; }
 .login-form { display: flex; flex-direction: column; gap: 14px; }
@@ -620,3 +620,5 @@ button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0
   .exam-times { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; }
   .exam-times label { justify-content: space-between; }
 }
+.account-id { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 760px) { .account-id { max-width: 120px; } }

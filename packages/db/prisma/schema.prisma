@@ -43,7 +43,7 @@ enum ScopeKind {
 
 // ───────────────────────── 구현 가정: 사용자 ─────────────────────────
 
-// 로그인 계정(#87, user_credential)마다 한 행. 로컬 개발은 로그인 없는 데모 사용자 한 명도 씀
+// 로그인 계정(#261, google_account)마다 한 행. 로컬 개발은 로그인 없는 데모 사용자 한 명도 씀
 model AppUser {
   user_id        String                   @id
   display_name   String
@@ -61,28 +61,24 @@ model AppUser {
   core_conflict  CoreConflict?
   core_choices   CoreConflictChoice[]
   agent_calls    AgentCall[]
-  credential     UserCredential?
+  google_account GoogleAccount?
   login_sessions LoginSession[]
 
   @@map("app_user")
 }
 
-/// #87 ID·비밀번호 로그인 (베타). 구현 가정: 이메일을 받지 않음 — 비밀번호 재설정은 운영 스크립트로 함.
-/// 로그인이 없는 데모 사용자에는 이 행이 없음
-model UserCredential {
-  user_id       String    @id
-  /// 소문자로 저장 (대소문자를 구분하지 않음)
-  login_id      String    @unique
-  /// scrypt 해시 (apps/web/lib/server/password.ts). 평문은 저장하지 않음
-  password_hash String
-  /// 연속 실패 횟수와 잠금 해제 시각 (비밀번호 대입 방지)
-  failed_count  Int       @default(0)
-  locked_until  DateTime? @db.Timestamptz(3)
-  created_at    DateTime  @default(now()) @db.Timestamptz(3)
+/// #261 Google 로그인 계정. 비밀번호는 받지 않음. 사람은 google_sub(Google 계정 고유 번호)로만 알아봄 — 이메일은 바뀔 수 있어 연락·운영용.
+/// 로그인이 없는 데모 사용자에는 이 행이 없음. 캘린더 연동(google_calendar_connection)과는 별개의 동의
+model GoogleAccount {
+  user_id    String   @id
+  google_sub String   @unique
+  email      String
+  created_at DateTime @default(now()) @db.Timestamptz(3)
 
   user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 
-  @@map("user_credential")
+  @@index([email])
+  @@map("google_account")
 }
 
 /// #87 로그인 세션 (학습 실행 세션 ExecutionSession과 다름). 쿠키의 토큰은 저장하지 않고 SHA-256만 저장

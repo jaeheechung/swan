@@ -9,7 +9,6 @@ import {
   ConflictError,
   CourseNotDeletableError,
   InvalidTimerTransitionError,
-  LoginIdTakenError,
   NotFoundError,
   PlanValidationError,
   RequestIdReusedError,
@@ -53,8 +52,7 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof BadRequestError) return fail(400, "BAD_REQUEST", e.message);
   // 미로그인 (#87): 화면은 로그인으로 보냄(lib/client/api.ts)
   if (e instanceof UnauthenticatedError) return fail(401, e.code, e.message);
-  if (e instanceof AuthError) return fail(e.status, e.code, e.message, undefined, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : undefined);
-  if (e instanceof LoginIdTakenError) return fail(409, e.code, e.message);
+  if (e instanceof AuthError) return fail(e.status, e.code, e.message);
   if (e instanceof AgentInputError) return fail(400, "AGENT_INPUT", e.message);
   if (e instanceof InvalidProgressError) return fail(400, "INVALID_PROGRESS", e.message);
   if (e instanceof NotFoundError) return fail(404, "NOT_FOUND", e.message);

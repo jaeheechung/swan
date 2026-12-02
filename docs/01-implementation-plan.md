@@ -34,7 +34,7 @@
 | 서비스 LLM | 제안: Claude API, 구조화 출력(도구 호출 + JSON 스키마) | **LLM 파트 결정 대기** | 지금은 mock. 출력 → zod + `validatePlanData` 검증 래퍼는 이미 있음 |
 
 > ⚠️ **팀 결정이 필요한 것:** 원본 IA는 로그인을 범위 밖으로 두었는데, Google Calendar 연동에는 Google OAuth 로그인이 사실상 필요합니다. "Google 로그인 = 캘린더 연동"으로 묶을지, MVP 초반엔 가용시간 수동 입력으로 대체할지 정해 주세요.
-> 2026-12-02: 사용자 테스트는 **아이디·비밀번호 로그인**(#87)으로 참가자를 나눕니다. Google 캘린더 연동(#210)은 로그인과 별개이고, 연동하지 않으면 가용시간을 수동 입력합니다.
+> 2026-12-02: 사용자 테스트는 로그인(#87)으로 참가자를 나눕니다. 2026-12-03에 방식을 **Google 로그인**(#261)으로 바꿨습니다. Google 캘린더 연동(#210)은 로그인과 별개이고, 연동하지 않으면 가용시간을 수동 입력합니다.
 
 ## 현재 진행 상태 (뼈대 완료)
 가짜 LLM 응답으로 **S01 입력 → 계획 생성 → S02 스케줄 → S04 타이머 → 수행률·메모 → 잔여율 갱신 → 자동 재계획 → S03 확인**이 브라우저에서 끝까지 돕니다.
@@ -108,7 +108,7 @@ packages/db (백엔드) — Prisma 스키마·마이그레이션·저장소 계�
 | --- | --- | --- |
 | 수행률 | 잔여율 내부 정밀도 소수 4자리 (DB `DECIMAL(7,4)`), 반올림만으로 양수 잔여가 0이 되지 않음 | `contracts/progress.ts`, `db/schema.prisma` |
 | 날짜 | 날짜 표기 `YYYY-MM-DD`, 화면 표시·입력 시간대는 한국 시간(Asia/Seoul) | `contracts/schemas.ts`, `web/lib/client/format.ts` |
-| 사용자 (#87) | 아이디·비밀번호 로그인(가입 코드, 세션 30일, 10번 틀리면 10분 잠금). 운영 빌드는 언제나 로그인 필수, 로컬 개발은 데모 사용자(`DEMO_USER_ID`)와 데모 초기화 API | `db/src/accounts.ts`, `web/lib/server/login.ts`·`repo.ts`, `web/proxy.ts` |
+| 사용자 (#87, #261) | Google 로그인(OpenID Connect, 범위 `openid email`), 서버 세션 30일. 처음이면 가입 코드(`SWAN_SIGNUP_CODE`)와 인원 상한(`SWAN_SIGNUP_LIMIT`) 확인. 비밀번호 없음. 운영 빌드는 언제나 로그인 필수, 로컬 개발은 데모 사용자(`DEMO_USER_ID`)와 데모 초기화 API | `db/src/accounts.ts`, `web/lib/server/login.ts`·`repo.ts`, `web/proxy.ts` |
 | 시간 조건 | Google Calendar 대신 S01에서 날짜별 시간 구간 수동 입력, 기본값 오늘부터 7일 19:00~22:00. `PUT /api/availability`는 날짜 구간(`windows`) 또는 요일별 시간(`weekly`, #92) 중 하나를 받음 | `web/app/plan/new`, `web/app/api/availability` |
 | 주간 가용시간 (#92, 설계 정리 D1) | `PUT /api/availability {weekly: [{weekday: MON~SUN, start: HH:MM, end: HH:MM\|24:00}]}`(최대 28개, `windows`와 함께 보내거나 둘 다 없으면 400). 패턴을 그대로 `weekly_availability_slot`(요일 0=일요일~6, 자정부터 분, 종료 1440 = 그날 끝)에 저장하고 날짜 구간은 비움 — 날짜 구간 입력(`windows`)을 저장하면 반대로 패턴을 비움(둘 중 하나만). 날짜로 펼치는 일은 재계획 때마다 스케줄러가 `weeklyWindows`로 함(한국 시각 기준, 어제 ~ 마지막 시험일, 과목별 마감은 시험일 0시) — 과목 추가·시험일 변경 뒤에도 다시 보낼 필요 없음. 화면용 구간은 스케줄러 `listAvailableWindows`(같은 펼치기 규칙, 맞닿은 구간은 합침)로 만들어 일정 응답 `windows`와 PUT 응답에 담음. 자정을 넘는 구간은 거부(~24:00 + 다음 요일 00:00~으로 나누면 스케줄러가 이어 씀). 저장+재계획 한 트랜잭션. `GET`은 `{windows, weekly}` | `db/prisma/migrations/20261126100000_weekly_availability`, `db/src/repository.ts`, `scheduler/src/dated-availability.ts`, `web/lib/shared/weekly-availability.ts`, `web/lib/server/planning.ts`, `api/availability` |
 | DB 전용 테이블 | 배정(`schedule_block`)·실행 세션·타이머 이벤트·수행률 기록·보류 후보·블록 보조값(예상시간·지침)·외부 AI 원문 — 명세 §8.8 참고안 기반, contracts에는 없음 | `db/prisma/schema.prisma`, `db/src/types.ts` |
