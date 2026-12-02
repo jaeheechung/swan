@@ -1,6 +1,6 @@
 import { Course } from "@swan/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { createGeminiAgent, createGeminiClient, groupingProblems, mergeDuplicateNames, reuseGrouping, sameNameKey, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
+import { cleanHints, createGeminiAgent, createGeminiClient, groupingProblems, mergeDuplicateNames, reuseGrouping, sameNameKey, GEMINI_DEFAULT_MODEL, GEMINI_LIMITS, usageFromMetadata, workloadsFromWeekNumbers } from "./gemini";
 import {
   AgentInputError,
   AgentOutputError,
@@ -339,12 +339,41 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
       expect(r.warnings.some((w) => w.includes("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"))).toBe(false);
     });
 
-    it("대단원이 너무 많은 답(혼자인 대단원투성이)은 끝내 남아도 쓰지 않고, 허용 범위를 숫자로 알려 준다", async () => {
-      const singles = { groups: [1, 2, 3, 4, 5, 6].map((u) => ({ name: `Topic ${u}`, units: [u] })) };
-      const { agent, calls } = agentWith(flatRead, singles, singles);
+    it("혼자인 대단원(중단원이 그 자체로 큰 주제)도 정상으로 쓰고, 대단원 수 범위를 숫자로 주지 않는다 (#226)", async () => {
+      const singles = { groups: six.map((name, i) => ({ name, units: [i + 1] })) };
+      const { agent, calls } = agentWith(flatRead, singles);
       const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
-      expect(r.chapters).toHaveLength(1);
-      expect(JSON.parse(String(calls[1]!.init.body)).contents[0].parts[0].text).toContain("대단원 수: 2~3개");
+      expect(calls).toHaveLength(2);
+      expect(r.chapters.map((c) => c.name)).toEqual(six);
+      const sent = JSON.parse(String(calls[1]!.init.body));
+      expect(sent.contents[0].parts[0].text).not.toContain("대단원 수:");
+      expect(sent.systemInstruction.parts[0].text).toContain("혼자 대단원이 된다. 이것은 예외가 아니라 정상이다");
+    });
+
+    it("인공지능 \"Games 부터\": 다른 분야를 and로 이어 붙인 대단원(\"Game theory and probability\")은 고쳐 달라고 다시 요청하고, 큰 주제 목록을 묶기 단계에 넘긴다 (#226)", async () => {
+      const units = ["Games", "Bayesian networks 1", "Bayesian networks 2", "Propositional logic", "First-order logic", "RNN, Attention", "Transformer and LLM"];
+      const hints = ["Machine Learning", "Search algorithms", "Markov Decision Process", "Reinforcement Learning", "Games", "Bayesian network", "Logic", "Transformer and LLM"];
+      const first = read("USER_INPUT", { chapters_in_source: false, topic_hints: hints, chapters: [{ name: "강의진도계획", units: units.map((name, i) => ({ name, week_numbers: [i + 9] })) }] });
+      const merged = { groups: [{ name: "Game theory and probability", units: [1, 2, 3] }, { name: "Logic and deep learning", units: [4, 5, 6, 7] }] };
+      const fixed = { groups: [
+        { name: "Games", units: [1] }, { name: "Bayesian network", units: [2, 3] }, { name: "Logic", units: [4, 5] }, { name: "Transformer and LLM", units: [6, 7] },
+      ] };
+      const { agent, calls } = agentWith(first, merged, fixed);
+      const r = await agent.readSyllabus(ai, { files: [pdf()], exam_scope: "기말고사, Games 부터" }, empty());
+      expect(calls).toHaveLength(3);
+      const firstGroup = JSON.parse(String(calls[1]!.init.body)).contents[0].parts[0].text as string;
+      expect(firstGroup).toContain("큰 주제 목록(강의계획서 원문): Machine Learning / Search algorithms / Markov Decision Process / Reinforcement Learning / Games / Bayesian network / Logic / Transformer and LLM");
+      const retry = JSON.parse(String(calls[2]!.init.body)).contents[0].parts[0].text as string;
+      expect(retry).toContain("\"Game theory and probability\"은 두 주제를 이어 붙인 이름");
+      expect(retry).toContain("\"Logic and deep learning\"은 두 주제를 이어 붙인 이름");
+      expect(r.chapters.map((c) => c.name)).toEqual(["Games", "Bayesian network", "Logic", "Transformer and LLM"]);
+      expect(r.warnings).toContainEqual(expect.stringContaining("내용에 맞춰 대단원을 묶고 이름을 붙였습니다"));
+    });
+
+    it("큰 주제 목록 다듬기: 번호·끝 문장부호·빈 이름·과목명·중복을 빼고 최대 20개 (#226)", () => {
+      expect(cleanHints(["1. Machine Learning,", " ", "인공지능", "machine learning", "Games."], "인공지능")).toEqual(["Machine Learning", "Games"]);
+      expect(cleanHints(undefined, "x")).toEqual([]);
+      expect(cleanHints(Array.from({ length: 30 }, (_, i) => `T${i}`), "x")).toHaveLength(20);
     });
 
     it("대단원당 6개 이상인 답은 끝내 남아도 쓰지 않는다 (개수는 반드시 지킴)", async () => {
@@ -369,6 +398,28 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
       expect(again.calls).toHaveLength(2);
     });
 
+    it("묶기에 실패해 저장된 한 묶음(FAILED)이나 대단원당 6개 이상인 묶음은 다시 올려도 재사용하지 않고 새로 묶는다 (#222 리뷰)", async () => {
+      const failed = { chapters: [{ name: "인공지능", units: six }] };
+      const retry = agentWith(flatRead, good);
+      const r = await retry.agent.readSyllabus(ai, { files: [pdf()], previous: failed }, empty());
+      expect(retry.calls).toHaveLength(2); // 첫 해석 + 다시 묶기
+      expect(r.chapters.map((c) => c.name)).toEqual(["Linear data structures", "Hash tables", "Algorithms"]);
+      expect(r.warnings.some((w) => w.includes("앞서 묶은 대단원을 그대로"))).toBe(false);
+      const seven = [...six, "Graphs"];
+      expect(reuseGrouping(seven, { chapters: [{ name: "A", units: seven.slice(0, 1) }, { name: "B", units: seven.slice(1) }] })).toBeNull();
+      // 성공한 묶음(PARTIAL 포함)은 그대로 다시 씀 — 안내 문구에 그렇게 적는다
+      expect(reuseGrouping(six, { chapters: [{ name: "A", units: six.slice(0, 3) }, { name: "B", units: six.slice(3) }] })).toEqual([{ name: "A", units: [1, 2, 3] }, { name: "B", units: [4, 5, 6] }]);
+      // 중단원이 하나뿐이면 대단원 하나가 정상
+      expect(reuseGrouping(["Stacks"], { chapters: [{ name: "자료구조", units: ["Stacks"] }] })).toEqual([{ name: "자료구조", units: [1] }]);
+    });
+
+    it("PARTIAL 안내에 같은 파일을 다시 올려도 같은 묶음을 쓴다고 적는다 (#222 리뷰)", async () => {
+      const twoProblems = { groups: [{ name: "Other topics", units: [1, 2, 3] }, { name: "기타", units: [4, 5, 6] }] };
+      const { agent } = agentWith(flatRead, twoProblems, twoProblems);
+      const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
+      expect(r.warnings).toContainEqual(expect.stringContaining("같은 파일을 다시 올려도 이 묶음을 그대로 쓰니"));
+    });
+
     it("묶기 요청이 실패해도(한도 초과 등) 처음 해석은 버리지 않는다", async () => {
       const { agent } = agentWith(flatRead, { status: 400, body: { error: { message: "bad" } } });
       const r = await agent.readSyllabus(ai, { files: [pdf()] }, empty());
@@ -384,11 +435,17 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
       expect(outline.calls).toHaveLength(1);
     });
 
-    it("검사: 번호 순서·빠짐, 대단원 수(절반 이하), 대단원당 5개 이하, 모호한 이름, 중단원과 같은 언어", () => {
+    it("검사: 번호 순서·빠짐, 대단원당 5개 이하, 모호한 이름, 중단원과 같은 언어, 이어 붙인 이름 — 대단원 수 상한은 없음 (#226)", () => {
       expect(groupingProblems(six, good.groups)).toEqual([]);
       expect(groupingProblems(six, [{ name: "A", units: [1, 2, 4] }, { name: "B", units: [3, 5, 6] }])[0]).toContain("순서대로 한 번씩");
       expect(groupingProblems(six, [{ name: "A", units: [1, 2] }])[0]).toContain("[1, 2]였다");
-      expect(groupingProblems(six, [1, 2, 3, 4, 5, 6].map((u) => ({ name: `T${u}`, units: [u] })))).toEqual(["대단원이 6개다. 중단원 6개면 3개 이하로 묶어라"]);
+      expect(groupingProblems(six, [1, 2, 3, 4, 5, 6].map((u) => ({ name: `T${u}`, units: [u] })))).toEqual([]);
+      // 이어 붙인 이름: 서로 다른 주제를 and·&·및·쉼표로 이으면 위반, 원래 한 주제의 이름(중단원 이름·큰 주제 목록에 있음)이면 허용
+      const ai7 = ["Games", "Bayesian networks 1", "RNN, Attention", "Transformer and LLM"];
+      expect(groupingProblems(ai7, [{ name: "Game theory and probability", units: [1, 2] }, { name: "Deep learning", units: [3, 4] }])).toEqual([expect.stringContaining("이어 붙인 이름")]);
+      expect(groupingProblems(ai7, [{ name: "Games", units: [1] }, { name: "Bayesian networks", units: [2] }, { name: "RNN, Attention", units: [3] }, { name: "Transformer and LLM", units: [4] }])).toEqual([]);
+      expect(groupingProblems(ai7, [{ name: "Games", units: [1, 2] }, { name: "Transformers & LLMs", units: [3, 4] }], ["Transformer and LLM"])).toEqual([expect.stringContaining("이어 붙인 이름")]);
+      expect(groupingProblems(["수요", "공급"], [{ name: "수요 및 공급", units: [1, 2] }], ["수요 및 공급"])).toEqual([]);
       expect(groupingProblems(six, [{ name: "Data structures", units: [1, 2, 3, 4, 5, 6] }])[0]).toContain("6개다");
       expect(groupingProblems(six, [{ name: "Other topics", units: [1, 2, 3] }, { name: "자료구조", units: [4, 5, 6] }])).toEqual([
         expect.stringContaining("모호한 이름"), expect.stringContaining("다른 언어"),
