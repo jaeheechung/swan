@@ -4,6 +4,12 @@ type HistoryReader = Pick<Repository, "listStudyHistory">;
 type History = Awaited<ReturnType<HistoryReader["listStudyHistory"]>>;
 const HOUR = 3_600_000;
 
+/**
+ * 구현 가정: 마지막 타이머 이벤트가 이보다 오래된 세션은 방치로 봄 (#70). 재계획의 실행 중 보호(planning.ts activeSessionProtection)와
+ * 직전 학습 이력(#235)이 같은 기준을 써야, 방치된 세션이 보호는 안 되면서 "공부 중"으로 남아 배정을 막는 일이 없음.
+ */
+export const STALE_SESSION_MINUTES = 180;
+
 /** 같은 시각을 한 번만 센다. 겹친 추정 배정보다 타이머가 우선하며, 동시에 켠 두 타이머는 최근 시작 구간을 따른다. */
 function studyIntervals(history: History, now: number) {
   history.sort((a, b) => Number(b.measured) - Number(a.measured) || b.start - a.start || a.course_id.localeCompare(b.course_id));
@@ -25,7 +31,7 @@ export async function recentStudyHistory(repo: HistoryReader, ownerId: string, n
   const at = now.getTime();
   for (let lookback = 4 * HOUR; ; lookback *= 2) {
     const from = at - lookback;
-    const history = await repo.listStudyHistory(ownerId, new Date(from), now);
+    const history = await repo.listStudyHistory(ownerId, new Date(from), now, { staleBefore: new Date(at - STALE_SESSION_MINUTES * 60_000) });
     const recent: History = [];
     let edge = at;
     for (const b of history.sort((a, b) => b.end - a.end)) {

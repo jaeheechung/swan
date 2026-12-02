@@ -1341,7 +1341,7 @@ function buildRepository(db: Db, scope: Scope) {
     },
 
     /** 같은 과목 연속 학습 상한 계산용 이력. [from, until)에 겹치는 실측 구간과 타이머가 없는 지난 배정의 추정 구간. */
-    async listStudyHistory(ownerId: string, from: Date, until: Date) {
+    async listStudyHistory(ownerId: string, from: Date, until: Date, opts: { staleBefore?: Date } = {}) {
       const [sessions, estimates] = await Promise.all([
         c.executionSession.findMany({
           where: { task: courseWhere(ownerId), started_at: { lt: until }, OR: [{ ended_at: null }, { ended_at: { gt: from } }] },
@@ -1359,7 +1359,10 @@ function buildRepository(db: Db, scope: Scope) {
       ]);
       const measured = sessions.flatMap((s) => {
         const events = s.events.map((e) => ({ type: e.type, at: iso(e.at) }));
-        return activeStudyIntervals(events, iso(until)).map((b) => ({ course_id: s.task.course_id, measured: true, ...b }));
+        // 방치된 RUNNING 세션(마지막 이벤트가 staleBefore보다 오래됨)은 until까지 늘리지 않고 마지막 이벤트에서 끊음 (#235)
+        const last = s.events.at(-1);
+        const stale = !!last && !!opts.staleBefore && last.at < opts.staleBefore;
+        return activeStudyIntervals(events, stale ? undefined : iso(until)).map((b) => ({ course_id: s.task.course_id, measured: true, ...b }));
       });
       return [
         ...measured,
