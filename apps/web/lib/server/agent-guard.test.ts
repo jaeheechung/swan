@@ -214,6 +214,11 @@ describe.skipIf(!testDbUrl)("에이전트 호출 상한·로그 (#85)", () => {
     await parse(guarded);
     await expect(guarded.assertAvailable("readSyllabus")).rejects.toBeInstanceOf(AgentRateLimitError);
     await guarded.assertAvailable("buildInitialTasks");
+    // 대기 시간은 언제나 1시간이 아니라, 가장 오래된 호출이 1시간을 벗어날 때까지 (#234)
+    const [first] = await db.agentCall.findMany({ where: { user_id: OWNER }, orderBy: { started_at: "asc" } });
+    const later = guardAgent(agent, repo, OWNER, { ...opts(1), now: () => new Date(first!.started_at.getTime() + 50 * 60_000) });
+    const err = await later.assertAvailable("parseSyllabus").catch((e: unknown) => e);
+    expect((err as AgentRateLimitError).retryAfterSeconds).toBe(600);
     // 0이면 상한을 끔 (기록은 남김)
     const off = guardAgent(agent, repo, OWNER, opts(0));
     await off.assertAvailable("parseSyllabus");
