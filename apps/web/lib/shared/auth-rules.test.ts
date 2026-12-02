@@ -1,0 +1,44 @@
+/** 로그인 규칙 (#87, DB 없음) */
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { crossSiteWrite, loginRequired, safeNext } from "./auth-rules";
+
+describe("로그인 규칙", () => {
+  it("운영 빌드는 언제나 로그인 필수 — 환경변수로 끌 수 없다. 로컬은 SWAN_REQUIRE_LOGIN=1일 때만", () => {
+    expect(loginRequired({ NODE_ENV: "production" })).toBe(true);
+    expect(loginRequired({ NODE_ENV: "production", SWAN_REQUIRE_LOGIN: "0" })).toBe(true);
+    expect(loginRequired({ NODE_ENV: "development" })).toBe(false);
+    expect(loginRequired({ NODE_ENV: "development", SWAN_REQUIRE_LOGIN: "1" })).toBe(true);
+  });
+
+  it("로그인 뒤 돌아갈 곳은 우리 화면만", () => {
+    expect(safeNext("/weeks/2026-12-07?x=1")).toBe("/weeks/2026-12-07?x=1");
+    for (const bad of [null, "", "https://evil.example", "//evil.example", "/\\evil.example", "/\t/evil.example", "javascript:alert(1)", "/api/auth/logout", "/login", "/login?next=/login"]) expect(safeNext(bad), String(bad)).toBe("/");
+  });
+
+  it("다른 사이트에서 온 쓰기만 막는다", () => {
+    expect(crossSiteWrite("POST", "https://evil.example", "swan.example")).toBe(true);
+    expect(crossSiteWrite("DELETE", "null", "swan.example")).toBe(true);
+    expect(crossSiteWrite("POST", "https://swan.example", "swan.example")).toBe(false);
+    expect(crossSiteWrite("POST", null, "swan.example")).toBe(false);
+    expect(crossSiteWrite("GET", "https://evil.example", "swan.example")).toBe(false);
+  });
+});
+
+describe("API 라우트의 사용자 확인", () => {
+  // 로그인 없이 부를 수 있는 라우트. 새로 더할 때는 사용자 데이터를 다루지 않는지 확인할 것
+  const PUBLIC = ["auth/login", "auth/logout", "auth/me", "auth/signup", "health", "calendar/google/connect"];
+  const root = join(__dirname, "../../app/api");
+  const routes = (readdirSync(root, { recursive: true }) as string[]).filter((f) => f.endsWith("route.ts")).map((f) => f.slice(0, -"/route.ts".length));
+
+  it("공개 목록에 없는 라우트는 모두 currentUserId()를 거친다", () => {
+    expect(routes.length).toBeGreaterThan(30);
+    const source = (r: string) => {
+      const s = readFileSync(join(root, r, "route.ts"), "utf8");
+      // 대단원·중단원 라우트는 공통 구현(scope-route.ts)에서 확인함
+      return s.includes("scopeRoutes(") ? readFileSync(join(__dirname, "../server/scope-route.ts"), "utf8") : s;
+    };
+    expect(routes.filter((r) => !PUBLIC.includes(r) && !source(r).includes("currentUserId()"))).toEqual([]);
+  });
+});

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useCourseColors } from "./course-colors";
+import { api } from "@/lib/client/api";
 import { formatDateLong, formatDday, formatTime, kstDateKey } from "@/lib/client/format";
 
 const NAV = [
@@ -17,6 +18,16 @@ export default function SideNav() {
   const pathname = usePathname();
   const [now, setNow] = useState<Date | null>(null);
   const { courses, color: courseColor } = useCourseColors();
+  /** 로그인한 아이디 (#87). 로컬 개발에서 로그인하지 않았으면 null = 데모 사용자 */
+  const [user, setUser] = useState<string | null>(null);
+  useEffect(() => {
+    if (pathname === "/login") return;
+    api<{ user: { login_id: string } | null }>("/api/auth/me").then((r) => setUser(r.user?.login_id ?? null)).catch(() => undefined);
+  }, [pathname]);
+  const logout = async () => {
+    await api("/api/auth/logout", { method: "POST" }).catch(() => undefined);
+    window.location.replace("/login");
+  };
 
   useEffect(() => {
     setNow(new Date());
@@ -28,6 +39,7 @@ export default function SideNav() {
   const current = pathname;
   const todayKey = now ? kstDateKey(now.toISOString()) : null;
 
+  if (pathname === "/login") return null;
   return (
     <header className="topbar">
       <Link href="/" className="logo" aria-label="SWAN 홈 (오늘)">
@@ -59,6 +71,12 @@ export default function SideNav() {
           </Link>
         ))}
       </nav>
+      {user && (
+        <span className="account small">
+          <span className="muted">{user}</span>
+          <button type="button" className="ghost small" onClick={() => void logout()}>로그아웃</button>
+        </span>
+      )}
     </header>
   );
 }

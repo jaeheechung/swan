@@ -123,7 +123,7 @@ function windowsFromWeek(week: Week, lastExam: string | null): { start: string; 
   return out.slice(0, 500);
 }
 
-export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: Record<ExternalOutputKind, string>; syllabusLimits: SyllabusLimits; ai: "gemini" | "mock" }) {
+export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: { canReset: boolean; prompts: Record<ExternalOutputKind, string>; syllabusLimits: SyllabusLimits; ai: "gemini" | "mock" }) {
   const { color: courseColor, refresh: refreshColors } = useCourseColors();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [courses, setCourses] = useState<Course[]>([]);
@@ -366,7 +366,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
     });
 
   const resetDemo = () => {
-    if (!confirm("데모 사용자의 과목·계획·기록을 모두 지웁니다. 계속할까요?")) return;
+    if (!confirm("지금 사용자의 과목·계획·기록을 모두 지웁니다. 계속할까요?")) return;
     void run(async () => {
       await api("/api/demo/reset", { method: "POST" });
       setCourses([]);
@@ -413,7 +413,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
           );
         })}
         <span className="tabs-gap" />
-        <button className="ghost small" disabled={busy} onClick={resetDemo}>데모 초기화</button>
+        {canReset && <button className="ghost small" disabled={busy} onClick={resetDemo}>데모 초기화</button>}
       </div>
       {message && <p className={`notice ${message.type === "ok" ? "ok" : "error"}`}>{message.text}</p>}
 
