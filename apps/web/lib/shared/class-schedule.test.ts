@@ -47,6 +47,11 @@ describe("수업 ↔ 과목 이름 연결과 시험일부터 수업 지우기 (#
     expect(courseNameKey("[특강] 인지신경과학")).toBe("인지신경과학");
     expect(courseNameKey("인공지능(영어강의) 01분반")).toBe("인공지능");
     expect(courseNameKey(" Financial Engineering - 02 ")).toBe("financialengineering");
+    // 구분자 없는 머리말 단어는 이름의 일부 (#246 리뷰)
+    expect(courseNameKey("세미나실습")).toBe("세미나실습");
+    expect(courseNameKey("(특강) 인지신경과학")).toBe("인지신경과학");
+    expect(courseNameKey("일반물리학(1)")).toBe("일반물리학1");
+    expect(courseNameKey("선형대수(II)")).toBe("선형대수ii");
   });
 
   it("에브리타임 이름 \"금융공학개론\"·\"특강: 인지신경과학\"은 SWAN 과목과 이어지고, \"중급영작문\"은 이어지지 않는다", () => {
@@ -56,8 +61,17 @@ describe("수업 ↔ 과목 이름 연결과 시험일부터 수업 지우기 (#
     expect(matchCourse("중급영작문", courses)).toBeNull();
     // 한 글자 키는 포함 비교로 잇지 않음 (오연결 방지)
     expect(matchCourse("법", [{ name: "법학개론", exam_date: "2026-12-20" }])).toBeNull();
+    // 가운데·뒤쪽 포함이나 너무 짧은 앞부분은 잇지 않음 (#246 리뷰 — 오연결 방지)
+    expect(matchCourse("국제경제학", [{ name: "경제학", exam_date: "2026-12-20" }])).toBeNull();
+    expect(matchCourse("노동경제학", [{ name: "경제학", exam_date: "2026-12-20" }])).toBeNull();
+    expect(matchCourse("Philosophy", [{ name: "OS", exam_date: "2026-12-20" }])).toBeNull();
+    expect(matchCourse("경영과학원론", [{ name: "경영", exam_date: "2026-12-20" }])).toBeNull();
+    expect(matchCourse("인지신경과학", [{ name: "신경과학", exam_date: "2026-12-20" }])).toBeNull();
+    // 단계 번호가 다른 과목은 다른 과목
+    expect(matchCourse("일반물리학(2)", [{ name: "일반물리학(1)", exam_date: "2026-12-20" }])).toBeNull();
+    expect(matchCourse("일반물리학(1)", [{ name: "일반물리학 1", exam_date: "2026-12-20" }])?.name).toBe("일반물리학 1");
     // 여러 과목이 맞으면 더 많이 겹치는 과목
-    expect(matchCourse("인지신경과학", [{ name: "신경과학", exam_date: "2026-12-01" }, { name: "인지신경과학", exam_date: "2026-12-22" }])?.exam_date).toBe("2026-12-22");
+    expect(matchCourse("금융공학개론", [{ name: "금융", exam_date: "2026-12-01" }, { name: "금융공학", exam_date: "2026-12-21" }])?.exam_date).toBe("2026-12-21");
   });
 
   const FIN: WeeklyClass = { slot_id: "fin", name: "금융공학개론", place: null, weekday: 1, start_minute: 600, end_minute: 675 }; // 월

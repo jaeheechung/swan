@@ -49,20 +49,25 @@ export interface CourseLike {
 /**
  * 이름 비교용 키: 유니코드 정규화·소문자, "특강:"·"[특강]" 같은 머리말, 괄호 속 덧말("(영어강의)"), 분반 표기("01분반"·"-02"), 공백·문장부호를 뺌.
  * 구현 가정: 에브리타임 수업 이름과 학생이 적은 과목 이름은 표기만 조금 다르다 (예: "특강: 인지신경과학" ↔ "인지신경과학")
+ * #246 리뷰: 머리말은 괄호로 감쌌거나 뒤에 구분자(: -)가 있을 때만 뗌("세미나실습"은 그대로). 괄호 속이 단계 번호("(1)"·"(II)")면 번호는 남김
+ *   — "일반물리학(1)"과 "일반물리학(2)"가 같은 키가 되지 않게.
  */
 export function courseNameKey(name: string): string {
   return name
     .normalize("NFKC")
     .toLowerCase()
-    .replace(/^\s*[[(]?\s*(특강|세미나|special\s+topics?)\s*[\])]?\s*[:：-]?\s*/i, "")
+    .replace(/^\s*(?:[[(]\s*(?:특강|세미나|special\s+topics?)\s*[\])]\s*[:：-]?|(?:특강|세미나|special\s+topics?)\s*[:：-])\s*/i, "")
+    .replace(/[([{]\s*([0-9]+|[ivx]+)\s*[)\]}]/gi, "$1")
     .replace(/[([{][^)\]}]*[)\]}]/g, "")
     .replace(/\s*-?\s*\d{1,3}\s*분반\s*$|\s*-\s*\d{1,3}\s*$/, "")
     .replace(/[\s\p{P}\p{S}]+/gu, "");
 }
 
 /**
- * 수업 이름 → 같은 과목으로 보이는 SWAN 과목. 키가 같거나 한쪽이 다른 쪽을 포함하면 같은 과목 (예: "금융공학개론" ↔ "금융공학").
- * 여러 과목이 맞으면 키가 가장 많이 겹치는(긴) 과목. 구현 가정: 키가 2글자 미만이면 포함 비교를 하지 않음 (오연결 방지)
+ * 수업 이름 → 같은 과목으로 보이는 SWAN 과목. 키가 같거나, 짧은 키가 긴 키의 **앞부분**이고 길이가 절반 이상이면 같은 과목
+ * (예: "금융공학개론" ↔ "금융공학"). 여러 과목이 맞으면 키가 가장 많이 겹치는(긴) 과목.
+ * 구현 가정(#246 리뷰): 가운데·뒤쪽 포함은 잇지 않음 — "경제학" ↔ "국제경제학", "OS" ↔ "Philosophy" 같은 오연결 방지.
+ *   키가 2글자 미만이면 앞부분 비교도 하지 않음.
  */
 export function matchCourse<C extends CourseLike>(className: string, courses: readonly C[]): C | null {
   const key = courseNameKey(className);
@@ -71,7 +76,9 @@ export function matchCourse<C extends CourseLike>(className: string, courses: re
   for (const course of courses) {
     const k = courseNameKey(course.name);
     if (!k) continue;
-    const score = k === key ? Number.MAX_SAFE_INTEGER : Math.min(k.length, key.length) >= 2 && (key.includes(k) || k.includes(key)) ? Math.min(k.length, key.length) : 0;
+    const [short, long] = k.length <= key.length ? [k, key] : [key, k];
+    const prefix = short.length >= 2 && short.length * 2 >= long.length && long.startsWith(short);
+    const score = k === key ? Number.MAX_SAFE_INTEGER : prefix ? short.length : 0;
     if (score > 0 && (!best || score > best.score)) best = { course, score };
   }
   return best?.course ?? null;
