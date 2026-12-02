@@ -408,6 +408,41 @@ export async function deleteCourse(repo: Repository, ownerId: string, courseId: 
   });
 }
 
+// ───────────────────────── F02 학습범위 직접 고치기 (#229) ─────────────────────────
+
+export interface CourseScope {
+  chapters: Chapter[];
+  units: StudyUnit[];
+  problemSets: ProblemSet[];
+  questions: QuestionItem[];
+}
+
+/** 한 과목의 학습범위(대단원·중단원)와 문제 자료만 골라냄 */
+export function courseScopeOf(plan: PlanData, courseId: string): CourseScope {
+  const chapters = plan.chapters.filter((ch) => ch.course_id === courseId);
+  const ids = new Set(chapters.map((ch) => ch.chapter_id));
+  const problemSets = plan.problemSets.filter((p) => p.course_id === courseId);
+  const setIds = new Set(problemSets.map((p) => p.problem_set_id));
+  return { chapters, units: plan.units.filter((u) => ids.has(u.chapter_id)), problemSets, questions: plan.questions.filter((q) => setIds.has(q.problem_set_id)) };
+}
+
+/** 저장된 학습범위 조회 — 계획 만들기 2단계를 다시 열어도 해석 결과를 보고 고칠 수 있게. 다른 사용자의 과목이면 404 */
+export async function getCourseScope(repo: Repository, ownerId: string, courseId: string): Promise<CourseScope> {
+  await repo.getCourse(ownerId, courseId);
+  return courseScopeOf(await repo.loadPlanData(ownerId), courseId);
+}
+
+/** 대단원·중단원 이름 바꾸기. ID는 그대로라 계획이 있어도 재계획하지 않음(과업 이름은 단원 이름에서 다시 만들어짐) */
+export async function renameCourseScope(repo: Repository, ownerId: string, courseId: string, input: { kind: "CHAPTER" | "UNIT"; id: string; name: string }): Promise<CourseScope> {
+  return courseScopeOf(await repo.renameScope(ownerId, courseId, input), courseId);
+}
+
+/** 대단원·중단원 지우기. 계획(블록)·실행 기록이 있는 과목이면 409 (구현 가정 — 이슈 #229) */
+export async function deleteCourseScope(repo: Repository, ownerId: string, courseId: string, input: { kind: "CHAPTER" | "UNIT"; id: string }): Promise<CourseScope & { removed: { chapters: number; units: number; questions: number; problemSets: number } }> {
+  const r = await repo.deleteScope(ownerId, courseId, input);
+  return { ...courseScopeOf(r.plan, courseId), removed: r.removed };
+}
+
 // ───────────────────────── F02·F03 외부 AI 텍스트 ─────────────────────────
 
 export const PROBLEM_LIST_REMOVED_WARNING = "이전 문제 목록은 옛 단원에 연결돼 있어 함께 지웠습니다. 문제 목록을 다시 제출하세요";

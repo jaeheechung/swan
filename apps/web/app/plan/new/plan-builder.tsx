@@ -7,7 +7,7 @@ import type { ExternalOutputKind } from "@swan/agent";
 import type { Chapter, Course, PriorityLevel, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
 import Link from "next/link";
 import { type PointerEvent, useEffect, useMemo, useState } from "react";
-import { api, errorText } from "@/lib/client/api";
+import { api, ApiError, errorText } from "@/lib/client/api";
 import {
   daysBetween,
   formatDayKey,
@@ -25,6 +25,7 @@ import { groupStudyDays } from "@/lib/client/study-days";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../../stone";
 import SyllabusUpload, { isScopeWarning, type SyllabusLimits } from "./syllabus-upload";
+import { ScopeName } from "./scope-name";
 import { useCourseColor, useCourseColors } from "../../course-colors";
 import { CalendarPanel } from "../../calendar-sync";
 
@@ -33,6 +34,8 @@ const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
   { kind: "PSEUDO_SYLLABUS", title: "짭라버스", hint: "실라버스가 없으면 교안·학습 자료와 함께 넣어 주세요" },
   { kind: "RECALL_PROBLEM_LIST", title: "문제 리스트", hint: "연습문제 자료와 함께 넣어 주세요 (실라버스를 먼저 내세요)" },
 ];
+
+type CourseScope = { chapters: Chapter[]; units: StudyUnit[]; problemSets: ProblemSet[]; questions: QuestionItem[] };
 
 type SourceResult = {
   kind: ExternalOutputKind;
@@ -161,6 +164,24 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
       .catch(() => undefined);
   }, []);
 
+  // #229: 2단계를 다시 열면(새로고침 등) 저장된 학습범위를 불러와 보고 고칠 수 있게
+  useEffect(() => {
+    if (step !== 2 || !selected || results[selected]) return;
+    let gone = false;
+    api<CourseScope>(`/api/courses/${selected}/scope`)
+      .then((scope) => {
+        if (gone) return;
+        const saved: SourceResult[] = [];
+        if (scope.chapters.length) saved.push({ kind: "SYLLABUS", chapters: scope.chapters, units: scope.units, warnings: [] });
+        if (scope.problemSets.length) saved.push({ kind: "RECALL_PROBLEM_LIST", problemSets: scope.problemSets, questions: scope.questions, warnings: [] });
+        setResults((all) => (all[selected] ? all : { ...all, [selected]: saved }));
+      })
+      .catch(() => undefined);
+    return () => {
+      gone = true;
+    };
+  }, [step, selected, results]);
+
   useEffect(() => {
     if (step !== 3) return;
     api<{ schedule: ScheduleView }>("/api/schedule")
@@ -232,6 +253,48 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
       setTexts((t) => ({ ...t, [kind]: "" }));
       return "읽어서 학습 범위에 연결했어요";
     });
+
+  /** 고친 뒤 서버가 돌려준 학습범위로 화면의 해석 결과를 바꿈 (경고는 그대로) */
+  const applyScope = (courseId: string, scope: CourseScope) =>
+    setResults((all) => ({
+      ...all,
+      [courseId]: (all[courseId] ?? []).map((r) =>
+        r.chapters ? { ...r, chapters: scope.chapters, units: scope.units } : r.problemSets ? { ...r, problemSets: scope.problemSets, questions: scope.questions } : r,
+      ),
+    }));
+
+  const scopePath = (kind: "CHAPTER" | "UNIT", id: string) => `/api/courses/${selected}/${kind === "CHAPTER" ? "chapters" : "units"}/${id}`;
+
+  /** 대단원·중단원 이름 바꾸기 (#229). 성공하면 true (입력란을 닫음) */
+  const renameScope = async (kind: "CHAPTER" | "UNIT", id: string, name: string) => {
+    let ok = false;
+    const courseId = selected;
+    await run(async () => {
+      applyScope(courseId, await api<CourseScope>(scopePath(kind, id), { method: "PATCH", body: { name } }));
+      ok = true;
+      return `${kind === "CHAPTER" ? "대단원" : "중단원"} 이름을 "${name}"(으)로 바꿨어요`;
+    });
+    return ok;
+  };
+
+  /** 대단원·중단원 지우기 (#229). 대단원이면 그 안의 중단원도 함께. 계획이 있는 과목이면 409 안내 */
+  const deleteScope = (kind: "CHAPTER" | "UNIT", id: string, name: string, unitCount = 0) => {
+    const what = kind === "CHAPTER" ? `대단원 "${name}"과 그 안의 중단원 ${unitCount}개를` : `중단원 "${name}"을`;
+    if (!confirm(`${what} 학습범위에서 지울까요? 지우면 계획에 들어가지 않아요.`)) return;
+    const courseId = selected;
+    void run(async () => {
+      try {
+        const r = await api<CourseScope & { removed: { questions: number } }>(scopePath(kind, id), { method: "DELETE" });
+        applyScope(courseId, r);
+        return `"${name}"을 학습범위에서 지웠어요${r.removed.questions ? ` (그 단원에만 연결된 문항 ${r.removed.questions}개도 함께)` : ""}`;
+      } catch (e) {
+        if (e instanceof ApiError && (e.code === "COURSE_HAS_BLOCKS" || e.code === "COURSE_HAS_RECORDS")) {
+          throw new Error("이미 계획이 있는 과목은 단원을 지울 수 없어요. 이름은 바꿀 수 있어요");
+        }
+        throw e;
+      }
+    });
+  };
 
   const createPlan = () =>
     run(async () => {
@@ -409,16 +472,30 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
           <section>
             <span className="label">해석 결과</span>
             {(results[selected] ?? []).length === 0 && <p className="muted" style={{ marginTop: 14 }}>아직 해석한 결과가 없어요. 왼쪽에서 자료를 넣고 해석하세요.</p>}
+            {(results[selected] ?? []).some((r) => r.chapters?.length) && <p className="label" style={{ marginTop: 10 }}>이름을 더블클릭하면 고칠 수 있고, ×로 지울 수 있어요.</p>}
             {(results[selected] ?? []).map((r) => (
               <div key={r.kind} className="result">
                 {r.chapters?.map((ch, i) => (
                   <div key={ch.chapter_id} className="chapter">
                     <div className="row spread">
-                      <span><span className="muted num" style={{ marginRight: 12 }}>{i + 1}</span><strong>{ch.name}</strong></span>
+                      <span className="row" style={{ gap: 0 }}>
+                        <span className="muted num" style={{ marginRight: 12 }}>{i + 1}</span>
+                        <ScopeName
+                          strong
+                          kind="대단원"
+                          name={ch.name}
+                          busy={busy}
+                          onRename={(name) => renameScope("CHAPTER", ch.chapter_id, name)}
+                          onDelete={() => deleteScope("CHAPTER", ch.chapter_id, ch.name, r.units?.filter((u) => u.chapter_id === ch.chapter_id).length)}
+                        />
+                      </span>
                     </div>
                     <div className="units">
                       {r.units?.filter((u) => u.chapter_id === ch.chapter_id).map((u) => (
-                        <span key={u.unit_id} className="unit"><Stone seed={u.unit_id} size={11} fill={0} color={courseColor(selected)} />{u.name}</span>
+                        <span key={u.unit_id} className="unit">
+                          <Stone seed={u.unit_id} size={11} fill={0} color={courseColor(selected)} />
+                          <ScopeName kind="중단원" name={u.name} busy={busy} onRename={(name) => renameScope("UNIT", u.unit_id, name)} onDelete={() => deleteScope("UNIT", u.unit_id, u.name)} />
+                        </span>
                       ))}
                     </div>
                   </div>

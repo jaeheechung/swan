@@ -14,6 +14,7 @@ import {
   type PlanAdditions,
   RequestIdReusedError,
   ReviewBlockError,
+  ScopeNotDeletableError,
   SourceNotReplaceableError,
 } from "../src/repository";
 import { CourseUpdate } from "../src/types";
@@ -776,6 +777,85 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       await repo.startSession(OWNER, { task_id: "t-learn", at: "2026-12-01T09:00:00Z" });
       await repo.submitProgress(OWNER, { request_id: "req-src-0002", task_id: "t-recall", session_id: null, progress_percent: 0 });
       expect(await repo.courseActivity(OWNER, course.course_id)).toEqual({ sessions: 1, progress_records: 1, tasks: 3 });
+    });
+  });
+
+  describe("학습범위 이름 바꾸기·지우기 (F02, #229)", () => {
+    /** 대단원 2개(ch1: u1·u2, ch2: u3) + 기출 문항 q1(u1만)·q2(u1·u3) — 블록 없음 */
+    const scope = (): PlanAdditions => ({
+      chapters: [
+        { chapter_id: "ch1", course_id: course.course_id, name: "Ch.3 파생상품" },
+        { chapter_id: "ch2", course_id: course.course_id, name: "AI 기반 품질관리" },
+      ],
+      units: [
+        { unit_id: "u1", chapter_id: "ch1", name: "바이노미얼 모델", display_order: 1 },
+        { unit_id: "u2", chapter_id: "ch1", name: "블랙-숄즈 모형", display_order: 2 },
+        { unit_id: "u3", chapter_id: "ch2", name: "AI 기반 품질관리", display_order: 3 },
+      ],
+      problemSets: [{ problem_set_id: "ps1", course_id: course.course_id, label: "2025년 기출", question_range_raw: "1-2" }],
+      questions: [
+        { question_id: "q1", problem_set_id: "ps1", label: "1", unit_ids: ["u1"] },
+        { question_id: "q2", problem_set_id: "ps1", label: "2", unit_ids: ["u1", "u3"] },
+      ],
+    });
+
+    it("대단원·중단원 이름을 바꿔도 ID·순서는 그대로다 (§8.3.3)", async () => {
+      await repo.savePlanAdditions(OWNER, scope());
+      await repo.renameScope(OWNER, course.course_id, { kind: "CHAPTER", id: "ch1", name: "  파생상품 가격결정 " });
+      const p = await repo.renameScope(OWNER, course.course_id, { kind: "UNIT", id: "u2", name: "Black-Scholes-Merton" });
+      expect(p.chapters.map((c) => [c.chapter_id, c.name])).toEqual([["ch1", "파생상품 가격결정"], ["ch2", "AI 기반 품질관리"]]);
+      expect(p.units.map((u) => [u.unit_id, u.name, u.display_order])).toEqual([["u1", "바이노미얼 모델", 1], ["u2", "Black-Scholes-Merton", 2], ["u3", "AI 기반 품질관리", 3]]);
+    });
+
+    it("계획이 있는 과목도 이름은 바꿀 수 있다 (ID가 그대로라 과업 참조가 깨지지 않음)", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      const p = await repo.renameScope(OWNER, course.course_id, { kind: "UNIT", id: "u1", name: "이항 모형" });
+      expect(p.units.find((u) => u.unit_id === "u1")!.name).toBe("이항 모형");
+      expect(p.tasks).toHaveLength(3);
+    });
+
+    it("빈 이름·다른 사용자·다른 과목·없는 행은 거부하고 아무것도 바뀌지 않는다", async () => {
+      await repo.savePlanAdditions(OWNER, scope());
+      const before = await repo.loadPlanData(OWNER);
+      const other = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18" });
+      await expect(repo.renameScope(OWNER, course.course_id, { kind: "UNIT", id: "u1", name: "   " })).rejects.toThrow();
+      await expect(repo.renameScope(OTHER, course.course_id, { kind: "UNIT", id: "u1", name: "x" })).rejects.toThrow(NotFoundError);
+      await expect(repo.renameScope(OWNER, other.course_id, { kind: "CHAPTER", id: "ch1", name: "x" })).rejects.toThrow(NotFoundError);
+      await expect(repo.deleteScope(OWNER, other.course_id, { kind: "UNIT", id: "u1" })).rejects.toThrow(NotFoundError);
+      await expect(repo.deleteScope(OTHER, course.course_id, { kind: "CHAPTER", id: "ch1" })).rejects.toThrow(NotFoundError);
+      await expect(repo.deleteScope(OWNER, course.course_id, { kind: "UNIT", id: "u_없음" })).rejects.toThrow(NotFoundError);
+      const after = await repo.loadPlanData(OWNER);
+      expect({ ...after, courses: before.courses }).toEqual(before);
+    });
+
+    it("품질경영 \"AI 기반 품질관리\" 중단원을 지우면 빈 대단원도 사라지고, 그 단원에만 연결된 문항 링크만 빠진다", async () => {
+      await repo.savePlanAdditions(OWNER, scope());
+      const r = await repo.deleteScope(OWNER, course.course_id, { kind: "UNIT", id: "u3" });
+      expect(r.removed).toEqual({ chapters: 1, units: 1, questions: 0, problemSets: 0 });
+      expect(r.plan.chapters.map((c) => c.chapter_id)).toEqual(["ch1"]);
+      expect(r.plan.units.map((u) => u.unit_id)).toEqual(["u1", "u2"]);
+      expect(r.plan.questions.map((q) => [q.question_id, q.unit_ids])).toEqual([["q1", ["u1"]], ["q2", ["u1"]]]);
+    });
+
+    it("대단원을 지우면 그 안의 중단원도 지워지고, 지운 단원에만 연결된 문항과 문항이 없어진 문제 자료도 지워진다", async () => {
+      await repo.savePlanAdditions(OWNER, scope());
+      const r = await repo.deleteScope(OWNER, course.course_id, { kind: "CHAPTER", id: "ch1" });
+      expect(r.removed).toEqual({ chapters: 1, units: 2, questions: 1, problemSets: 0 });
+      expect(r.plan.units.map((u) => u.unit_id)).toEqual(["u3"]);
+      expect(r.plan.questions.map((q) => [q.question_id, q.unit_ids])).toEqual([["q2", ["u3"]]]);
+      const r2 = await repo.deleteScope(OWNER, course.course_id, { kind: "CHAPTER", id: "ch2" });
+      expect(r2.removed).toEqual({ chapters: 1, units: 1, questions: 1, problemSets: 1 });
+      expect(r2.plan.problemSets).toEqual([]);
+    });
+
+    it("계획(블록)이 있는 과목은 단원을 지울 수 없다 (409, 구현 가정) — 아무것도 바뀌지 않음", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      const before = await repo.loadPlanData(OWNER);
+      const err = await repo.deleteScope(OWNER, course.course_id, { kind: "UNIT", id: "u1" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ScopeNotDeletableError);
+      expect(err).toBeInstanceOf(ConflictError);
+      expect((err as ScopeNotDeletableError).code).toBe("COURSE_HAS_BLOCKS");
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
     });
   });
 
