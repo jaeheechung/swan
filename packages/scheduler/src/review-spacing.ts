@@ -3,7 +3,7 @@ import type { AvailabilityWindow, ScheduleBlock, ScheduleInput, ScheduleResult }
 import { completionTimes, koreaDay, koreaMidnight, reviewAnchor, reviewTargetDay, singleUnit } from "./review-target";
 import { respectsStudyLimits } from "./study-limits";
 
-type Allocate = (input: ScheduleInput) => ScheduleResult;
+export type Allocate = (input: ScheduleInput) => ScheduleResult;
 type FitReview = (task: Task, occupied: ScheduleBlock[], after: number, before: number) => ScheduleBlock[];
 const iso = (at: number) => new Date(at).toISOString();
 const timeOrder = (a: ScheduleBlock, b: ScheduleBlock) => Date.parse(a.start) - Date.parse(b.start);
@@ -35,6 +35,20 @@ function rankedDays(windows: AvailabilityWindow[], floor: number, deadline: numb
   return [...days].sort((a, b) => target === undefined ? a - b : Math.abs(a - target) - Math.abs(b - target) || a - b);
 }
 
+export function reviewFitter(input: ScheduleInput, allocate: Allocate) {
+  const courseIds = new Map(input.tasks.map(t => [t.task_id, t.course_id]));
+  const validCalendar = (calendar: ScheduleBlock[]) => respectsStudyLimits(calendar, courseIds, input.preservedStudyBlocks);
+  // Place the review around fixed work, counting study and rests on both sides of each free window.
+  const fit: FitReview = (task, occupied, after, before) => {
+    const windows = freeWindows(input.windows, occupied, after, before);
+    if (!windows.length) return [];
+    const fixed = occupied.map(b => ({ start: b.start, end: b.end, course_id: courseIds.get(b.task_id)! }));
+    return allocate({ ...input, tasks: [task], windows, completedUnitIds: task.required_unit_ids,
+      preservedStudyBlocks: [...(input.preservedStudyBlocks ?? []), ...fixed] }).blocks;
+  };
+  return { fit, validCalendar };
+}
+
 export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, allocate: Allocate): ScheduleResult {
   const byId = new Map(input.tasks.map((t) => [t.task_id, t]));
   const courses = new Map(input.courses.map((c) => [c.course_id, c]));
@@ -59,16 +73,7 @@ export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, all
     groups.set(key, group);
   }
 
-  const courseIds = new Map(input.tasks.map(t => [t.task_id, t.course_id]));
-  const validCalendar = (calendar: ScheduleBlock[]) => respectsStudyLimits(calendar, courseIds, input.preservedStudyBlocks);
-  // Place the review around fixed work, counting study and rests on both sides of each free window.
-  const fit: FitReview = (task, occupied, after, before) => {
-    const windows = freeWindows(input.windows, occupied, after, before);
-    if (!windows.length) return [];
-    const fixed = occupied.map(b => ({ start: b.start, end: b.end, course_id: courseIds.get(b.task_id)! }));
-    return allocate({ ...input, tasks: [task], windows, completedUnitIds: task.required_unit_ids,
-      preservedStudyBlocks: [...(input.preservedStudyBlocks ?? []), ...fixed] }).blocks;
-  };
+  const { fit, validCalendar } = reviewFitter(input, allocate);
   let blocks = baseline.blocks;
   const unplaced = [...baseline.unplaced];
   for (const group of groups.values()) {

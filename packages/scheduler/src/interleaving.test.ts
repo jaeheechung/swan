@@ -23,7 +23,8 @@ const done = (id: string) => ({ ...reviews(id), remaining_percent: 0 });
 const order = (i: ScheduleInput) => [...new Set(schedule({ ...i, units }).blocks.map((b) => b.task_id))];
 it("그날 같은 대단원의 새 중단원부터 한 과업씩, 모두 나왔으면 가장 오래된 단원부터 복귀한다", () => {
   const tasks = ["A1", "A2", "B1", "B2", "C1", "C2"].map((id) => reviews(id));
-  expect(order(input(tasks))).toEqual(["A1", "B1", "C1", "A2", "B2", "C2"]);
+  // 2차 목표일(12/11) 근처 자리를 12/10 하나로 둔다. 뒤에 빈 날이 있으면 #230 마지막 차수 고르기가 2차를 여러 날로 나눈다.
+  expect(order(input(tasks, { windows: [window(1), window(10)] }))).toEqual(["A1", "B1", "C1", "A2", "B2", "C2"]);
 });
 it("마지막 자리에서 직전에 실제 완료한 과업에 따라 다음 후보가 바뀐다", () => {
   const tasks = [done("A1"), done("B1"), reviews("A2"), reviews("B2")];
