@@ -52,7 +52,7 @@ import {
 } from "@swan/db";
 import { listAvailableWindows, type ScheduleInput, type SchedulePlan, type ScheduleResult, schedule } from "@swan/scheduler";
 import type { GuardedAgent } from "./agent-guard";
-import { recentStudyHistory } from "./study-history";
+import { recentStudyHistory, STALE_SESSION_MINUTES } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import { addDays, classBusyForPlanning, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
@@ -237,7 +237,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
  * 띄우므로, 그 세 배 동안 아무 조작이 없으면 앱을 닫았거나 잊은 것으로 봄. 세션 자체는 끝내지 않음(실제 학습시간을
  * 추측해 기록하지 않음) — 사용자가 돌아와 종료하면 보통 재계획으로 이어짐.
  */
-export const STALE_SESSION_MINUTES = 180;
+export { STALE_SESSION_MINUTES };
 /**
  * 구현 가정: 앞으로의 배정 없이 RUNNING인 세션(배정 시간을 넘긴 추가시간·지난 배정·배정 없이 시작)은 지금부터 이 시간
  * 동안 공부 중으로 보고 가용시간에서 빼고 같은 과목 연속 학습 시간에도 넣음 (§11 "실행 중 과업 보호" — 진행 중인 시간에

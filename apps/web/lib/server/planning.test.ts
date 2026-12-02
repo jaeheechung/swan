@@ -90,6 +90,22 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
     initial = await buildInitialPlan(repo, agent, OWNER, undefined, at("00:00"));
   });
 
+  it("어제 켜 두고 닫지 않은 타이머(방치)는 직전 학습 이력에 들어가지 않고, 막 켠 타이머는 지금까지 공부한 것으로 본다 (#235)", async () => {
+    const task = (await repo.loadPlanData(OWNER)).tasks[0]!;
+    await repo.startSession(OWNER, { task_id: task.task_id, at: "2026-12-01T09:00:00Z" });
+    // 10시간 뒤: 마지막 이벤트가 180분 넘게 지남 → 이력에 없음
+    const past = async (now: string) => ((await loadReplanInput(repo, OWNER, new Date(now))).input.preservedStudyBlocks ?? []).filter((b) => b.end <= now);
+    expect(await past("2026-12-01T19:00:00.000Z")).toEqual([]);
+    // 60분 뒤: 아직 공부 중 → 09:00~10:00이 이력
+    expect(await past("2026-12-01T10:00:00.000Z")).toEqual([expect.objectContaining({ course_id: task.course_id, start: "2026-12-01T09:00:00.000Z", end: "2026-12-01T10:00:00.000Z" })]);
+    // 다음 날 돌아와 종료를 눌러도 10시간 공부한 것으로 남지 않음
+    const [open] = await repo.listActiveSessions(OWNER);
+    expect(open).toBeDefined();
+    const sessionId = (await repo.getActiveSession(OWNER, task.task_id))!.session_id;
+    await repo.applyTimerEvent(OWNER, sessionId, "END", "2026-12-01T19:00:00Z");
+    expect(await past("2026-12-01T19:05:00.000Z")).toEqual([]);
+  });
+
   it("다른 과목에 계획이 있어도, 학습범위가 있고 과업이 없는 과목만 골라 계획을 만든다 — 기존 과업은 그대로 (#214)", async () => {
     const fresh = await repo.createCourse(OWNER, { name: "미적분학2", exam_date: "2026-12-18", priority_level: "NORMAL" });
     await submitExternalSource(repo, agent, OWNER, { course_id: fresh.course_id, kind: "SYLLABUS", text: "1장 ..." });

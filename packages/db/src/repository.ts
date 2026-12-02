@@ -1351,7 +1351,7 @@ function buildRepository(db: Db, scope: Scope) {
     },
 
     /** 같은 과목 연속 학습 상한 계산용 이력. [from, until)에 겹치는 실측 구간과 타이머가 없는 지난 배정의 추정 구간. */
-    async listStudyHistory(ownerId: string, from: Date, until: Date) {
+    async listStudyHistory(ownerId: string, from: Date, until: Date, opts: { staleAfterMs?: number } = {}) {
       const [sessions, estimates] = await Promise.all([
         c.executionSession.findMany({
           where: { task: courseWhere(ownerId), started_at: { lt: until }, OR: [{ ended_at: null }, { ended_at: { gt: from } }] },
@@ -1369,7 +1369,9 @@ function buildRepository(db: Db, scope: Scope) {
       ]);
       const measured = sessions.flatMap((s) => {
         const events = s.events.map((e) => ({ type: e.type, at: iso(e.at) }));
-        return activeStudyIntervals(events, iso(until)).map((b) => ({ course_id: s.task.course_id, measured: true, ...b }));
+        // 이벤트 없이 staleAfterMs보다 길게 이어진 구간은 방치로 보고 뺌 (#235) — 아직 끝내지 않은 세션도, 다음 날 돌아와 종료를 눌러
+        // START~END가 10시간이 된 세션도 같은 규칙
+        return activeStudyIntervals(events, iso(until)).filter((b) => b.end - b.start <= (opts.staleAfterMs ?? Infinity)).map((b) => ({ course_id: s.task.course_id, measured: true, ...b }));
       });
       return [
         ...measured,
