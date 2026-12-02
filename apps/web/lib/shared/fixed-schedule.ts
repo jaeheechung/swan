@@ -4,7 +4,7 @@
  *
  * 구현 가정: 주는 월요일에 시작 (한국 날짜). 조회 범위와 화면 배치 모두 학습일 경계(오전 6시, #179)를 씀.
  */
-import { addDays, type ClassOccurrence, expandClasses, isDateKey, kstDate, type WeeklyClass } from "./class-schedule";
+import { addDays, type ClassOccurrence, classEndDates, type CourseLike, expandClasses, isDateKey, kstDate, type WeeklyClass } from "./class-schedule";
 
 export type FixedKind = "CLASS" | "CALENDAR";
 
@@ -64,6 +64,7 @@ export function studyDayRange(from: string, to: string): [number, number] {
  * [from, to] 학습일(둘 다 포함, 오전 6시 경계)과 겹치는 고정 일정을 시각 순으로.
  * 여러 학습일에 걸친 일정은 그대로 한 번만 넣고, 화면이 날마다 잘라 그림.
  * excludedClasses: 날짜별로 지운 수업 키(slot_id|날짜, #212)
+ * courses: SWAN 과목 — 이름이 이어지는 수업은 그 과목 시험일(당일 포함)부터 넣지 않음 (#231)
  */
 export function buildFixedEvents(input: {
   classes: WeeklyClass[];
@@ -71,6 +72,7 @@ export function buildFixedEvents(input: {
   from: string;
   to: string;
   excludedClasses?: ReadonlySet<string>;
+  courses?: readonly CourseLike[];
 }): FixedEvent[] {
   const [rangeStart, rangeEnd] = studyDayRange(input.from, input.to);
   const overlaps = (start: string, end: string) => Date.parse(start) < rangeEnd && Date.parse(end) > rangeStart;
@@ -87,7 +89,7 @@ export function buildFixedEvents(input: {
       ref: b.busy_id,
     }));
   // 수업은 달력 날짜로 펼치므로 마지막 학습일의 새벽(다음 날 0~6시)까지 하루 더 펼친 뒤 범위로 거름
-  const classes = expandClasses(input.classes, input.from, addDays(input.to, 1), input.excludedClasses)
+  const classes = expandClasses(input.classes, input.from, addDays(input.to, 1), input.excludedClasses, classEndDates(input.classes, input.courses ?? []))
     .filter((o) => overlaps(o.start, o.end))
     .map(fromClass);
   return [...classes, ...cal].sort((a, b) => a.start.localeCompare(b.start) || a.id.localeCompare(b.id));

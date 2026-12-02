@@ -167,9 +167,10 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listClassSlots(ownerId),
     r.listFixedExclusions(ownerId),
   ]);
-  // 에브리타임 수업(#209)은 매주 반복되는 고정 일정 — 어제 ~ 마지막 시험일로 펼쳐 busy로 넘김. 날짜별로 지운 수업(#212)은 뺌
+  // 에브리타임 수업(#209)은 매주 반복되는 고정 일정 — 어제 ~ 마지막 시험일로 펼쳐 busy로 넘김. 날짜별로 지운 수업(#212)과
+  // 시험이 끝난 과목의 수업(시험일 당일 포함, #231)은 뺌
   const excludedClasses = new Set(exclusions.filter((x) => x.kind === "CLASS").map((x) => x.ref_key));
-  const classBusy = classBusyForPlanning(classSlots, nowIso, plan.courses.map((c) => c.exam_date), excludedClasses).map(({ start, end }) => ({ start, end }));
+  const classBusy = classBusyForPlanning(classSlots, nowIso, plan.courses, excludedClasses).map(({ start, end }) => ({ start, end }));
   // 구현 가정(#212): 학생이 지운 고정 일정 구간은 "빈 공간" — 칠한 공부 시간 밖이어도 그 날짜의 가용시간으로 더함
   //   (수업·약속 시간은 깨어 있는 시간이므로). 지난 구간은 스케줄러가 now로 자름
   const windows = [...savedWindows, ...exclusions.map(({ start, end }) => ({ start, end }))];

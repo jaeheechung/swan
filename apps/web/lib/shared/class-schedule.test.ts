@@ -1,6 +1,6 @@
 /** 매주 수업(#209) → 날짜 구간 펼치기 (한국 시간) */
 import { describe, expect, it } from "vitest";
-import { classBusyForPlanning, exclusionKey, expandClasses, type WeeklyClass } from "./class-schedule";
+import { classBusyForPlanning, classEndDates, courseNameKey, exclusionKey, expandClasses, matchCourse, type WeeklyClass } from "./class-schedule";
 
 const MON_FIN: WeeklyClass = { slot_id: "c1", name: "금융공학", place: "302호", weekday: 1, start_minute: 660, end_minute: 735 };
 const WED_FIN: WeeklyClass = { ...MON_FIN, slot_id: "c2", weekday: 3 };
@@ -25,11 +25,56 @@ describe("expandClasses", () => {
 
 describe("classBusyForPlanning", () => {
   it("어제부터 마지막 시험일까지", () => {
-    const out = classBusyForPlanning([MON_FIN], "2026-12-01T03:00:00Z", ["2026-12-14", "2026-12-08"]);
+    const out = classBusyForPlanning([MON_FIN], "2026-12-01T03:00:00Z", [{ name: "선형대수", exam_date: "2026-12-14" }, { name: "통계학", exam_date: "2026-12-08" }]);
     expect(out.map((o) => o.date)).toEqual(["2026-11-30", "2026-12-07", "2026-12-14"]);
   });
   it("과목이 없으면 오늘부터 2주", () => {
     const out = classBusyForPlanning([MON_FIN], "2026-11-30T00:00:00Z", []);
     expect(out.map((o) => o.date)).toEqual(["2026-11-30", "2026-12-07", "2026-12-14"]);
+  });
+});
+
+describe("수업 ↔ 과목 이름 연결과 시험일부터 수업 지우기 (#231)", () => {
+  const courses = [
+    { name: "금융공학", exam_date: "2026-12-21" },
+    { name: "인공지능", exam_date: "2026-12-21" },
+    { name: "인지신경과학", exam_date: "2026-12-22" },
+    { name: "품질경영", exam_date: "2026-12-23" },
+  ];
+
+  it("이름 키: 머리말(특강:)·괄호 덧말·분반·공백·문장부호를 뺀다", () => {
+    expect(courseNameKey("특강: 인지신경과학")).toBe("인지신경과학");
+    expect(courseNameKey("[특강] 인지신경과학")).toBe("인지신경과학");
+    expect(courseNameKey("인공지능(영어강의) 01분반")).toBe("인공지능");
+    expect(courseNameKey(" Financial Engineering - 02 ")).toBe("financialengineering");
+  });
+
+  it("에브리타임 이름 \"금융공학개론\"·\"특강: 인지신경과학\"은 SWAN 과목과 이어지고, \"중급영작문\"은 이어지지 않는다", () => {
+    expect(matchCourse("금융공학개론", courses)?.name).toBe("금융공학");
+    expect(matchCourse("특강: 인지신경과학", courses)?.name).toBe("인지신경과학");
+    expect(matchCourse("인공지능", courses)?.name).toBe("인공지능");
+    expect(matchCourse("중급영작문", courses)).toBeNull();
+    // 한 글자 키는 포함 비교로 잇지 않음 (오연결 방지)
+    expect(matchCourse("법", [{ name: "법학개론", exam_date: "2026-12-20" }])).toBeNull();
+    // 여러 과목이 맞으면 더 많이 겹치는 과목
+    expect(matchCourse("인지신경과학", [{ name: "신경과학", exam_date: "2026-12-01" }, { name: "인지신경과학", exam_date: "2026-12-22" }])?.exam_date).toBe("2026-12-22");
+  });
+
+  const FIN: WeeklyClass = { slot_id: "fin", name: "금융공학개론", place: null, weekday: 1, start_minute: 600, end_minute: 675 }; // 월
+  const NEURO: WeeklyClass = { slot_id: "neuro", name: "특강: 인지신경과학", place: null, weekday: 2, start_minute: 600, end_minute: 675 }; // 화
+  const WRITING: WeeklyClass = { slot_id: "eng", name: "중급영작문", place: null, weekday: 1, start_minute: 780, end_minute: 855 }; // 월
+
+  it("금융공학 시험일 12/21(월) 당일부터 금융공학개론 수업이 빠지고, 시험 전날까지는 그대로다. 이어지지 않은 수업은 변화 없음", () => {
+    const end = classEndDates([FIN, NEURO, WRITING], courses);
+    expect(Object.fromEntries(end)).toEqual({ fin: "2026-12-21", neuro: "2026-12-22" });
+    const out = expandClasses([FIN, NEURO, WRITING], "2026-12-14", "2026-12-29", new Set(), end);
+    expect(out.filter((o) => o.slot_id === "fin").map((o) => o.date)).toEqual(["2026-12-14"]);
+    expect(out.filter((o) => o.slot_id === "neuro").map((o) => o.date)).toEqual(["2026-12-15"]); // 12/22(화) 시험 당일부터 빠짐
+    expect(out.filter((o) => o.slot_id === "eng").map((o) => o.date)).toEqual(["2026-12-14", "2026-12-21", "2026-12-28"]);
+  });
+
+  it("재계획 입력: 시험이 끝난 과목의 수업 시간은 바쁜 시간이 아니다", () => {
+    const out = classBusyForPlanning([FIN, WRITING], "2026-12-15T00:00:00Z", courses);
+    expect(out.map((o) => `${o.slot_id}@${o.date}`)).toEqual(["fin@2026-12-14", "eng@2026-12-14", "eng@2026-12-21"]); // 12/21 금융공학개론 없음
   });
 });
