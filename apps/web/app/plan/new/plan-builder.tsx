@@ -37,6 +37,9 @@ const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
   { kind: "RECALL_PROBLEM_LIST", title: "기출", hint: "연습문제 자료와 함께 넣어 주세요 (실라버스를 먼저 내세요)" },
 ];
 
+/** GET /api/plan (#214) */
+type PlanTargets = { ready: Course[]; needs_scope: Course[] };
+
 type CourseScope = { chapters: Chapter[]; units: StudyUnit[]; problemSets: ProblemSet[]; questions: QuestionItem[] };
 
 type SourceResult = {
@@ -141,6 +144,8 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   const [timetable, setTimetable] = useState<TimetableSource | null>(null);
   const [etUrl, setEtUrl] = useState("");
   const [schedule, setSchedule] = useState<ScheduleView | null>(null);
+  /** 지금 계획을 만들 수 있는 과목 / 학습범위가 없는 과목 (#214) */
+  const [targets, setTargets] = useState<PlanTargets>({ ready: [], needs_scope: [] });
   const [busy, setBusy] = useState(false);
   /** 1단계에서 고치는 중인 과목 (#225) */
   const [editing, setEditing] = useState<{ course_id: string; name: string; exam_date: string } | null>(null);
@@ -191,8 +196,11 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
 
   useEffect(() => {
     if (step !== 3) return;
-    api<{ schedule: ScheduleView }>("/api/schedule")
-      .then((r) => setSchedule(r.schedule))
+    Promise.all([api<{ schedule: ScheduleView }>("/api/schedule"), api<PlanTargets>("/api/plan")])
+      .then(([r, t]) => {
+        setTargets(t);
+        setSchedule(r.schedule);
+      })
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
   }, [step]);
 
@@ -360,9 +368,16 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
 
   const createPlan = () =>
     run(async () => {
-      await api("/api/plan", { method: "POST", body: {} });
-      const r = await api<{ schedule: ScheduleView }>("/api/schedule");
-      setSchedule(r.schedule);
+      // 학습범위가 있고 과업이 없는 과목만 (#214) — 범위 없는 과목이 섞여 있어도 나머지는 만들 수 있게
+      const made = targets.ready.map((c) => c.name);
+      try {
+        await api("/api/plan", { method: "POST", body: { course_ids: targets.ready.map((c) => c.course_id) } });
+        setSchedule((await api<{ schedule: ScheduleView }>("/api/schedule")).schedule);
+      } finally {
+        // 실패해도(다른 탭에서 먼저 만든 경우 등) 만들 수 있는 과목을 다시 읽어 같은 409가 반복되지 않게
+        await api<PlanTargets>("/api/plan").then(setTargets).catch(() => undefined);
+      }
+      return `${made.join(", ")} 계획을 만들었어요`;
     });
 
   const resetDemo = () => {
@@ -618,7 +633,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
         </div>
       )}
 
-      {step === 3 && <PlanResult schedule={schedule} courses={courses} busy={busy} ai={ai} onCreate={createPlan} />}
+      {step === 3 && <PlanResult schedule={schedule} targets={targets} courses={courses} busy={busy} ai={ai} onCreate={createPlan} />}
     </div>
   );
 }
@@ -737,21 +752,34 @@ function TimetableImport({
 }
 
 /* 계획 확인 (시안 03): 날마다 놓인 돌 */
-function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: ScheduleView | null; courses: Course[]; busy: boolean; ai: "gemini" | "mock"; onCreate: () => void }) {
+function PlanResult({ schedule, targets, courses, busy, ai, onCreate }: { schedule: ScheduleView | null; targets: PlanTargets; courses: Course[]; busy: boolean; ai: "gemini" | "mock"; onCreate: () => void }) {
   const courseColor = useCourseColor();
   if (!schedule) return <p className="muted">불러오는 중…</p>;
-  if (schedule.blocks.length === 0)
+  const needsScope = targets.needs_scope.length > 0 && (
+    <p className="small muted" style={{ marginTop: 10 }}>{targets.needs_scope.map((c) => c.name).join(", ")}: 학습 범위가 없어 빠져요. 2단계에서 실라버스를 올려 주세요.</p>
+  );
+  // 배정도 보류도 없고 만들 과목도 없음: 과목이 없거나, 학습 범위가 없거나, 시험이 모두 지났거나, 과업을 모두 마친 경우
+  if (schedule.blocks.length === 0 && schedule.holds.length === 0 && targets.ready.length === 0)
+    return (
+      <div className="empty">
+        <strong>지금 새로 만들 계획이 없어요</strong>
+        {needsScope || <p>{courses.length === 0 ? "1단계에서 과목을 먼저 추가해 주세요." : "시험일이 오늘이거나 지난 과목이거나, 과업을 모두 마친 상태예요. 새 과목을 추가하거나 시험일을 확인해 주세요."}</p>}
+      </div>
+    );
+  if (schedule.blocks.length === 0 && targets.ready.length > 0)
     return (
       <div className="empty">
         <strong>돌을 만들 준비가 됐어요</strong>
         <p>학습 범위가 있고 아직 계획이 없는 과목으로 블록을 만들고, 한 주 시간표의 빈 시간에 놓아요.</p>
         {ai === "mock" && <p className="small">지금은 서비스 AI 대신 규칙 기반 예시로 만들어요.</p>}
-        <button className="primary lg" disabled={busy || courses.length === 0} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
+        <button className="primary lg" disabled={busy} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
+        {needsScope}
       </div>
     );
   const byDay = groupStudyDays(schedule.blocks);
   // 시험일까지 보이도록 과목 시험일도 범위에 넣음
   const keys = [...byDay.keys(), ...courses.map((c) => c.exam_date)].sort();
+  if (!keys.length) return <p className="muted">아직 보여 줄 계획이 없어요.</p>;
   const span = Math.min(daysBetween(keys[0]!, keys.at(-1)!), 20);
   const days = Array.from({ length: span + 1 }, (_, i) => new Date(Date.parse(`${keys[0]}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10));
   const tasks = new Map(schedule.blocks.map((b) => [b.task_id, b.task]));
@@ -759,6 +787,17 @@ function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: Sched
   const minutes = schedule.blocks.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
   return (
     <section>
+      {(targets.ready.length > 0 || needsScope) && (
+        <div className="notice">
+          {targets.ready.length > 0 && (
+            <div className="row spread">
+              <span><strong>{targets.ready.map((c) => c.name).join(", ")}</strong>은 아직 계획이 없어요. 지금 있는 과목의 과업과 기록은 그대로 두고 더해요.</span>
+              <button className="primary" disabled={busy} onClick={onCreate}>이 과목 계획 만들기</button>
+            </div>
+          )}
+          {needsScope}
+        </div>
+      )}
       <div className="row spread" style={{ alignItems: "flex-start" }}>
         <div>
           <h1 className="hero-title">돌 {schedule.blocks.length}개를 준비했어요</h1>
