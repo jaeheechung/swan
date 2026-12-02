@@ -14,8 +14,19 @@ export function ScopeName({ name, kind, busy, onRename, onDelete, strong }: {
   const [draft, setDraft] = useState<string | null>(null);
   // Enter로 저장한 뒤 입력란이 사라지며 blur가 한 번 더 오는 경우 같은 요청을 두 번 보내지 않게
   const saving = useRef(false);
+  // Esc로 닫을 때 사라지는 입력란의 blur가 고친 글자로 저장하지 않게 (#245 리뷰)
+  const cancelled = useRef(false);
+  const open = () => {
+    if (busy) return;
+    cancelled.current = false;
+    setDraft(name);
+  };
+  const cancel = () => {
+    cancelled.current = true;
+    setDraft(null);
+  };
   const save = async () => {
-    if (draft === null || saving.current) return;
+    if (draft === null || saving.current || cancelled.current) return;
     const next = draft.trim();
     if (!next || next === name) return setDraft(null);
     saving.current = true;
@@ -27,7 +38,10 @@ export function ScopeName({ name, kind, busy, onRename, onDelete, strong }: {
   };
   const key = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") void save();
-    if (e.key === "Escape") setDraft(null);
+    if (e.key === "Escape") {
+      e.preventDefault();
+      cancel();
+    }
   };
   if (draft !== null) {
     return (
@@ -45,8 +59,8 @@ export function ScopeName({ name, kind, busy, onRename, onDelete, strong }: {
         role="button"
         title="더블클릭해서 이름 바꾸기"
         aria-label={`${kind} ${name} — 더블클릭하거나 Enter로 이름 바꾸기`}
-        onDoubleClick={() => !busy && setDraft(name)}
-        onKeyDown={(e) => (e.key === "Enter" || e.key === "F2") && !busy && setDraft(name)}
+        onDoubleClick={open}
+        onKeyDown={(e) => (e.key === "Enter" || e.key === "F2") && open()}
       >
         {name}
         <i className="scope-pencil" aria-hidden="true">✎</i>

@@ -278,9 +278,14 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   };
 
   /** 대단원·중단원 지우기 (#229). 대단원이면 그 안의 중단원도 함께. 계획이 있는 과목이면 409 안내 */
-  const deleteScope = (kind: "CHAPTER" | "UNIT", id: string, name: string, unitCount = 0) => {
-    const what = kind === "CHAPTER" ? `대단원 "${name}"과 그 안의 중단원 ${unitCount}개를` : `중단원 "${name}"을`;
-    if (!confirm(`${what} 학습범위에서 지울까요? 지우면 계획에 들어가지 않아요.`)) return;
+  const deleteScope = (kind: "CHAPTER" | "UNIT", id: string, name: string) => {
+    const shown = results[selected] ?? [];
+    const unitIds = new Set(kind === "CHAPTER" ? shown.flatMap((r) => r.units ?? []).filter((u) => u.chapter_id === id).map((u) => u.unit_id) : [id]);
+    // 지운 단원에만 연결된 문항은 함께 지워짐 — 되돌릴 수 없으니 확인 창에서 미리 알림 (#245 리뷰)
+    const goneQuestions = shown.flatMap((r) => r.questions ?? []).filter((q) => q.unit_ids.every((u) => unitIds.has(u))).length;
+    const what = kind === "CHAPTER" ? `대단원 "${name}"과 그 안의 중단원 ${unitIds.size}개를` : `중단원 "${name}"을`;
+    const also = goneQuestions ? ` 그 단원에만 연결된 문항 ${goneQuestions}개도 함께 지워져요.` : "";
+    if (!confirm(`${what} 학습범위에서 지울까요? 지우면 계획에 들어가지 않아요.${also}`)) return;
     const courseId = selected;
     void run(async () => {
       try {
@@ -486,7 +491,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                           name={ch.name}
                           busy={busy}
                           onRename={(name) => renameScope("CHAPTER", ch.chapter_id, name)}
-                          onDelete={() => deleteScope("CHAPTER", ch.chapter_id, ch.name, r.units?.filter((u) => u.chapter_id === ch.chapter_id).length)}
+                          onDelete={() => deleteScope("CHAPTER", ch.chapter_id, ch.name)}
                         />
                       </span>
                     </div>

@@ -857,6 +857,16 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect((err as ScopeNotDeletableError).code).toBe("COURSE_HAS_BLOCKS");
       expect(await repo.loadPlanData(OWNER)).toEqual(before);
     });
+
+    it("실행 기록이 있는 과목은 기록을 먼저 판정해 409(COURSE_HAS_RECORDS) — 아무것도 바뀌지 않음", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      await repo.submitProgress(OWNER, { request_id: "req-scope-0001", task_id: "t-recall", session_id: null, progress_percent: 30 });
+      const before = await repo.loadPlanData(OWNER);
+      const err = await repo.deleteScope(OWNER, course.course_id, { kind: "CHAPTER", id: "ch1" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ScopeNotDeletableError);
+      expect((err as ScopeNotDeletableError).code).toBe("COURSE_HAS_RECORDS");
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
   });
 
   describe("배정·보류 후보", () => {
