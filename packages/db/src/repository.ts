@@ -36,6 +36,7 @@ import {
   PlanValidationError,
   RepositoryError,
   RequestIdReusedError,
+  ExamSetLockedError,
   ReviewBlockError,
   SourceNotReplaceableError,
 } from "./errors";
@@ -84,6 +85,7 @@ import {
   CoreConflictRecord,
   type CoreConflictChoice,
   CourseUpdate,
+  type ExamSetRecord,
   type ExecutionSession,
   ExternalSourceKind,
   type HoldCandidate,
@@ -267,12 +269,13 @@ type ReplacedRows = Pick<PlanData, "chapters" | "units" | "problemSets" | "quest
  *  - 문제 목록: 그 과목의 문제 자료·문항 (단원은 연결 대상이라 남김)
  * 다른 과목 데이터·블록은 그대로 kept에 남습니다.
  */
-export function splitForReplacement(plan: PlanData, courseId: string, kind: ExternalSourceKind): { removed: ReplacedRows; kept: PlanData } {
+export function splitForReplacement(plan: PlanData, courseId: string, kind: ExternalSourceKind, examSetIds: ReadonlySet<string> = new Set()): { removed: ReplacedRows; kept: PlanData } {
   const syllabus = kind !== "RECALL_PROBLEM_LIST";
   const chapters = syllabus ? plan.chapters.filter((c) => c.course_id === courseId) : [];
   const chapterIds = new Set(chapters.map((c) => c.chapter_id));
   const units = plan.units.filter((u) => chapterIds.has(u.chapter_id));
-  const problemSets = plan.problemSets.filter((p) => p.course_id === courseId);
+  // #228: 문제 목록을 다시 내도 직접 입력한 기출(exam_set)은 지우지 않음. 실라버스를 다시 내면 옛 단원을 가리키므로 함께 지움
+  const problemSets = plan.problemSets.filter((p) => p.course_id === courseId && (syllabus || !examSetIds.has(p.problem_set_id)));
   const setIds = new Set(problemSets.map((p) => p.problem_set_id));
   const questions = plan.questions.filter((q) => setIds.has(q.problem_set_id));
   const unitIds = new Set(units.map((u) => u.unit_id));
@@ -642,7 +645,8 @@ function buildRepository(db: Db, scope: Scope) {
         const course = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
         if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
         const existing = await loadPlanDataWith(tx, ownerId);
-        const { removed, kept } = splitForReplacement(existing, courseId, inp.kind);
+        const examSetIds = new Set((await tx.examSet.findMany({ where: { problem_set: { course_id: courseId } }, select: { problem_set_id: true } })).map((e) => e.problem_set_id));
+        const { removed, kept } = splitForReplacement(existing, courseId, inp.kind, examSetIds);
         const zero = countRemoved({ chapters: [], units: [], problemSets: [], questions: [] });
 
         if (isEmptyReplacement(inp)) {
@@ -689,12 +693,68 @@ function buildRepository(db: Db, scope: Scope) {
         if (issues.length > 0) throw new PlanValidationError(issues);
 
         // 문제 자료를 먼저 지워 단원 링크가 0개인 문항이 남지 않게 함 (QuestionItem.unit_ids는 1개 이상)
-        if (removed.problemSets.length) await tx.problemSet.deleteMany({ where: { course_id: courseId } });
+        if (removed.problemSets.length) await tx.problemSet.deleteMany({ where: { problem_set_id: { in: removed.problemSets.map((p) => p.problem_set_id) } } });
         // 옛 단원의 분량 근거(unit_workload)는 단원과 함께 연쇄 삭제됨
         if (removed.chapters.length) await tx.chapter.deleteMany({ where: { course_id: courseId } });
         await insertPlanRows(tx, add);
         if (workloads.length) await tx.unitWorkload.createMany({ data: workloads });
         return { removed: countRemoved(removed), kept_existing: false, plan: await loadPlanDataWith(tx, ownerId) };
+      });
+    },
+
+    // ── #228 기출 직접 입력 (기출 지정 저장, #91) ──
+
+    /** 이 사용자의 기출로 지정한 문제 자료 (과목·이름·예상 시간) */
+    async listExamSets(ownerId: string): Promise<ExamSetRecord[]> {
+      const rows = await c.examSet.findMany({
+        where: { problem_set: { course: { owner_id: ownerId } } },
+        include: { problem_set: true },
+        orderBy: [{ created_at: "asc" }, { problem_set_id: "asc" }],
+      });
+      return rows.map((r) => ({ problem_set_id: r.problem_set_id, course_id: r.problem_set.course_id, label: r.problem_set.label, estimated_minutes: r.estimated_minutes }));
+    },
+
+    /**
+     * 직접 입력한 기출 하나를 저장: 문제 자료 1개 + 문항들(과목 전체 중단원에 연결) + 기출 지정(exam_set).
+     * 계획(블록)·실행 기록이 있는 과목이면 409 — 이미 만든 최초 계획에는 기출 과업이 생기지 않으므로(구현 가정).
+     * 소속(이 과목의 자료·이 과목의 단원)과 validatePlanData를 통과해야 씀.
+     */
+    async addExamSet(ownerId: string, courseId: string, input: { problemSet: ProblemSet; questions: QuestionItem[]; estimated_minutes: number }): Promise<ExamSetRecord> {
+      const minutes = z.number().int().min(10).max(600).multipleOf(10).parse(input.estimated_minutes);
+      return exclusive(ownerId, async (tx) => {
+        const course = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+        if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        const activity = await courseActivityWith(tx, courseId);
+        if (activity.sessions + activity.progress_records > 0) throw new ExamSetLockedError("COURSE_HAS_RECORDS", activity);
+        if (activity.tasks > 0) throw new ExamSetLockedError("COURSE_HAS_BLOCKS", activity);
+        const add = PlanAdditions.parse({ problemSets: [input.problemSet], questions: input.questions });
+        const existing = await loadPlanDataWith(tx, ownerId);
+        const chapterIds = new Set(existing.chapters.filter((ch) => ch.course_id === courseId).map((ch) => ch.chapter_id));
+        const courseUnits = new Set(existing.units.filter((u) => chapterIds.has(u.chapter_id)).map((u) => u.unit_id));
+        const issues: ValidationIssue[] = [];
+        if (add.problemSets[0]!.course_id !== courseId) issues.push({ code: "CROSS_COURSE_REF", id: add.problemSets[0]!.problem_set_id, message: "이 과목의 기출이 아닙니다" });
+        for (const q of add.questions) {
+          if (q.problem_set_id !== add.problemSets[0]!.problem_set_id) issues.push({ code: "MISSING_REF", id: q.question_id, message: "문항이 이 기출에 속하지 않습니다" });
+          for (const u of q.unit_ids) if (!courseUnits.has(u)) issues.push({ code: "CROSS_COURSE_REF", id: q.question_id, message: "문항이 이 과목의 단원이 아닌 단원을 가리킵니다" });
+        }
+        issues.push(...validatePlanData({ ...existing, problemSets: [...existing.problemSets, ...add.problemSets], questions: [...existing.questions, ...add.questions] }));
+        if (issues.length > 0) throw new PlanValidationError(issues);
+        await insertPlanRows(tx, add);
+        await tx.examSet.create({ data: { problem_set_id: add.problemSets[0]!.problem_set_id, estimated_minutes: minutes } });
+        return { problem_set_id: add.problemSets[0]!.problem_set_id, course_id: courseId, label: add.problemSets[0]!.label, estimated_minutes: minutes };
+      });
+    },
+
+    /** 기출 지우기 (문제 자료·문항 함께). 계획·실행 기록이 있는 과목이면 409, 없거나 남의 것이면 404 */
+    async deleteExamSet(ownerId: string, courseId: string, problemSetId: string): Promise<ExamSetRecord> {
+      return exclusive(ownerId, async (tx) => {
+        const row = await tx.examSet.findFirst({ where: { problem_set_id: problemSetId, problem_set: { course_id: courseId, course: { owner_id: ownerId } } }, include: { problem_set: true } });
+        if (!row) throw new NotFoundError(`기출(${problemSetId})을 찾을 수 없습니다`);
+        const activity = await courseActivityWith(tx, courseId);
+        if (activity.sessions + activity.progress_records > 0) throw new ExamSetLockedError("COURSE_HAS_RECORDS", activity);
+        if (activity.tasks > 0) throw new ExamSetLockedError("COURSE_HAS_BLOCKS", activity);
+        await tx.problemSet.delete({ where: { problem_set_id: problemSetId } });
+        return { problem_set_id: problemSetId, course_id: courseId, label: row.problem_set.label, estimated_minutes: row.estimated_minutes };
       });
     },
 

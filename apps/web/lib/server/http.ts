@@ -13,6 +13,7 @@ import {
   PlanValidationError,
   RequestIdReusedError,
   ReviewBlockError,
+  ExamSetLockedError,
   SourceNotReplaceableError,
 } from "@swan/db";
 import { z } from "zod";
@@ -52,7 +53,7 @@ export function toErrorResponse(e: unknown): Response {
   if (e instanceof InvalidProgressError) return fail(400, "INVALID_PROGRESS", e.message);
   if (e instanceof NotFoundError) return fail(404, "NOT_FOUND", e.message);
   // ConflictError보다 먼저: 잠금 대기 초과(CONFLICT, 다시 시도)와 영구 거부를 화면이 구분하도록 code를 따로 씀
-  if (e instanceof CourseNotDeletableError || e instanceof SourceNotReplaceableError) return fail(409, e.code, e.message);
+  if (e instanceof CourseNotDeletableError || e instanceof SourceNotReplaceableError || e instanceof ExamSetLockedError) return fail(409, e.code, e.message);
   // 같은 request_id에 다른 내용(하루 정리 #88 등) → 새 ID로 보내야 함
   if (e instanceof RequestIdReusedError) return fail(409, e.code, e.message);
   // 하루 정리(#88): 어느 배정 때문에 전체가 거부됐는지 issues로 알림

@@ -45,6 +45,10 @@ export interface InitialTaskOptions {
   intensity: StudyIntensity;
   /** 실라버스 해석이 돌려준 중단원별 분량 근거(#184). 있으면 단원별 예상시간을 비율로 계산한다 */
   unit_workloads?: UnitWorkload[];
+  /** #228: 학생이 기출로 지정(직접 입력)한 문제 자료. 이 자료만 기출문제풀이 과업이 된다 (#91 저장 위치는 DB exam_set) */
+  exam_set_ids?: string[];
+  /** #228: 문항별 풀이 예상시간(10분 단위, 60분 이하). 직접 입력한 기출의 예상 시간을 문항 조각으로 나눈 값 */
+  question_minutes?: { question_id: string; estimated_minutes: number }[];
 }
 
 /**
