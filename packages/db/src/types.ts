@@ -5,7 +5,7 @@
  * 배정·실행 세션·수행률 기록 등입니다. 팀 확정 전이므로 packages/contracts에 넣지 않습니다.
  * 저장소 계층은 DB 결과를 이 zod 스키마로 검증한 뒤 돌려줍니다.
  */
-import { Activity, Course, Id, PriorityLevel, RemainingPercent } from "@swan/contracts";
+import { Activity, Course, CourseInput, Id, PriorityLevel, RemainingPercent } from "@swan/contracts";
 import { z } from "zod";
 
 const IsoDateTime = z.iso.datetime({ offset: true });
@@ -35,19 +35,34 @@ export const SyllabusUploadRecord = z
 export type SyllabusUploadRecord = z.input<typeof SyllabusUploadRecord>;
 
 /**
+ * 시험 종료 시각 (#146, DB 전용 — 공통 Course 스키마는 바꾸지 않음).
+ * 구현 가정: 출처는 학생 본인 입력(과목 등록·수정 때 선택). 시간대가 있는 ISO 8601(예: 2026-12-14T15:15:00+09:00)만 받고,
+ * 저장은 timestamptz(같은 순간), 응답은 UTC ISO(Z). 한국 시각 날짜가 그 과목의 exam_date와 같고 그날 0시보다 늦어야 함
+ * (저장소가 최종 시험일과 함께 검사 — assertExamEndOnExamDate). null은 "모름/지움".
+ */
+export const ExamEndAt = IsoDateTime.nullable();
+export type ExamEndAt = z.infer<typeof ExamEndAt>;
+
+/** 과목 등록 입력 (F01, POST /api/courses): 공통 CourseInput + 선택 exam_end_at */
+export const CourseCreate = CourseInput.extend({ exam_end_at: ExamEndAt.optional() });
+export type CourseCreate = z.input<typeof CourseCreate>;
+
+/**
  * 과목 수정 입력 (F01, PATCH /api/courses/:courseId). 보낸 필드만 바꿈.
  * CourseInput.partial()은 쓰지 않음 — zod 4에서 priority_level 기본값(NORMAL)이 partial 뒤에도 채워져,
  * 이름만 바꿔도 HIGH 과목이 NORMAL로 초기화되고 중요도가 "바뀐" 것으로 보여 재계획까지 돔.
  * 이름·시험일 검증은 공통 Course 스키마 조각을 그대로 재사용 (#76 날짜 검증 수정이 자동 반영됨).
- * 구현 가정: 빈 객체·알 수 없는 키(course_id·owner_id 등)·null 값은 거부(400).
+ * 구현 가정: 빈 객체·알 수 없는 키(course_id·owner_id 등)·null 값은 거부(400). 단 exam_end_at의 null은 지우기(#146).
  */
 export const CourseUpdate = z
   .strictObject({
     name: Course.shape.name.optional(),
     exam_date: Course.shape.exam_date.optional(),
     priority_level: PriorityLevel.optional(),
+    /** #146: null을 보내면 시험 종료 시각을 지움 (다른 필드의 null은 여전히 거부) */
+    exam_end_at: ExamEndAt.optional(),
   })
-  .refine((o) => Object.values(o).some((v) => v !== undefined), "바꿀 항목(name·exam_date·priority_level)을 하나 이상 보내세요");
+  .refine((o) => Object.values(o).some((v) => v !== undefined), "바꿀 항목(name·exam_date·priority_level·exam_end_at)을 하나 이상 보내세요");
 export type CourseUpdate = z.infer<typeof CourseUpdate>;
 
 /**

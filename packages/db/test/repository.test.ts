@@ -526,6 +526,55 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     });
   });
 
+  describe("시험 종료 시각 (F01, #146 · DB 전용)", () => {
+    const END = "2026-12-10T15:15:00+09:00";
+    const END_UTC = "2026-12-10T06:15:00.000Z";
+
+    it("등록 때 저장 → 다시 조회 → 수정 → null로 지우기, 공통 Course 응답 모양은 그대로", async () => {
+      const c = await repo.createCourse(OWNER, { name: "인공지능", exam_date: "2026-12-10", exam_end_at: END });
+      expect(c).toEqual({ course_id: c.course_id, name: "인공지능", exam_date: "2026-12-10", priority_level: "NORMAL" });
+      // 종료 시각이 없는 과목(beforeEach의 금융공학)은 맵에 없음 — 예시 시각을 채우지 않음
+      expect(await repo.listExamEnds(OWNER)).toEqual({ [c.course_id]: END_UTC });
+
+      const r = await repo.updateCourse(OWNER, c.course_id, { exam_end_at: "2026-12-10T07:30:00Z" });
+      expect(r).toMatchObject({ before_exam_end_at: END_UTC, exam_end_at: "2026-12-10T07:30:00.000Z" });
+      expect(r.course).toEqual(c);
+      // 이름만 바꾸면 종료 시각은 그대로
+      expect((await repo.updateCourse(OWNER, c.course_id, { name: "AI" })).exam_end_at).toBe("2026-12-10T07:30:00.000Z");
+
+      const cleared = await repo.updateCourse(OWNER, c.course_id, { exam_end_at: null });
+      expect(cleared).toMatchObject({ before_exam_end_at: "2026-12-10T07:30:00.000Z", exam_end_at: null });
+      expect(await repo.listExamEnds(OWNER)).toEqual({});
+    });
+
+    it("시험일과 한국 시각 날짜가 다르거나 그날 0시 이하·시간대 없음이면 거부하고 저장하지 않는다", async () => {
+      for (const bad of ["2026-12-11T00:30:00+09:00", "2026-12-09T23:59:00+09:00", "2026-12-10T00:00:00+09:00", "2026-12-10T15:15:00"]) {
+        await expect(repo.createCourse(OWNER, { name: "x", exam_date: "2026-12-10", exam_end_at: bad })).rejects.toBeInstanceOf(z.ZodError);
+        await expect(repo.updateCourse(OWNER, course.course_id, { exam_end_at: bad })).rejects.toBeInstanceOf(z.ZodError);
+      }
+      // UTC로는 전날이어도 한국 시각으로 시험일이면 허용 (12/10 01:00 KST = 12/09 16:00Z)
+      await repo.updateCourse(OWNER, course.course_id, { exam_end_at: "2026-12-09T16:00:00Z" });
+      expect(await repo.listExamEnds(OWNER)).toEqual({ [course.course_id]: "2026-12-09T16:00:00.000Z" });
+      expect((await repo.listCourses(OWNER)).length).toBe(1);
+    });
+
+    it("시험일만 바꾸면 저장된 종료 시각과 어긋나 거부, 함께 보내거나 null로 지우면 통과", async () => {
+      await repo.updateCourse(OWNER, course.course_id, { exam_end_at: END });
+      await expect(repo.updateCourse(OWNER, course.course_id, { exam_date: "2026-12-11" })).rejects.toBeInstanceOf(z.ZodError);
+      expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
+      const moved = await repo.updateCourse(OWNER, course.course_id, { exam_date: "2026-12-11", exam_end_at: "2026-12-11T10:00:00+09:00" });
+      expect(moved).toMatchObject({ course: { exam_date: "2026-12-11" }, exam_end_at: "2026-12-11T01:00:00.000Z" });
+      const cleared = await repo.updateCourse(OWNER, course.course_id, { exam_date: "2026-12-12", exam_end_at: null });
+      expect(cleared).toMatchObject({ course: { exam_date: "2026-12-12" }, exam_end_at: null });
+    });
+
+    it("다른 사용자의 종료 시각은 보이지 않는다", async () => {
+      await repo.createCourse(OTHER, { name: "남의 과목", exam_date: "2026-12-10", exam_end_at: END });
+      expect(await repo.listExamEnds(OWNER)).toEqual({});
+      expect(Object.keys(await repo.listExamEnds(OTHER))).toHaveLength(1);
+    });
+  });
+
   describe("실라버스 파일 업로드 원본 (F02, #168)", () => {
     const pdf = { name: "강의계획서.pdf", mime_type: "application/pdf", size_bytes: 1234, sha256: "a".repeat(64) };
     const png = { name: "2쪽.png", mime_type: "image/png", size_bytes: 99, sha256: "b".repeat(64) };

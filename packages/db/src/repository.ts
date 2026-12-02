@@ -16,7 +16,6 @@ import { randomUUID } from "node:crypto";
 import {
   Chapter,
   Course,
-  CourseInput,
   type PlanData,
   ProblemSet,
   QuestionItem,
@@ -41,6 +40,7 @@ import {
 } from "./errors";
 import { Prisma } from "./generated/prisma/client";
 import {
+  assertExamEndOnExamDate,
   fromIsoDate,
   iso,
   taskInclude,
@@ -65,6 +65,8 @@ import {
   toStudyUnit,
   toTask,
   toTaskPlanMeta,
+  toExamEnd,
+  toIsoDate,
 } from "./mappers";
 import { AGENT_CALL_LOCK_NAMESPACE, type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
 import { activeStudyIntervals, computeActiveSeconds, nextStatus } from "./timer";
@@ -83,6 +85,7 @@ import {
   type ConflictPlan,
   CoreConflictRecord,
   type CoreConflictChoice,
+  CourseCreate,
   CourseUpdate,
   type ExecutionSession,
   ExternalSourceKind,
@@ -211,6 +214,9 @@ export interface ReplaceScheduleInput {
 export interface CourseUpdateResult {
   before: Course;
   course: Course;
+  /** 시험 종료 시각 수정 전·후 (#146, DB 전용, UTC ISO 또는 null) */
+  before_exam_end_at: string | null;
+  exam_end_at: string | null;
 }
 
 /** 과목의 실행 기록·블록 수 (조회) */
@@ -506,8 +512,11 @@ function buildRepository(db: Db, scope: Scope) {
     },
 
     // ── 2번 Course (F01) ──
-    async createCourse(ownerId: string, input: CourseInput): Promise<Course> {
-      const parsed = CourseInput.parse(input);
+    /** 과목 등록. exam_end_at(#146)은 선택 — 시험일과 날짜가 맞지 않으면 ZodError(400). 응답은 공통 Course 그대로 */
+    async createCourse(ownerId: string, input: CourseCreate): Promise<Course> {
+      const parsed = CourseCreate.parse(input);
+      const examEnd = parsed.exam_end_at ? new Date(parsed.exam_end_at) : null;
+      assertExamEndOnExamDate(parsed.exam_date, examEnd);
       const row = await c.course.create({
         data: {
           course_id: newId("course"),
@@ -515,9 +524,23 @@ function buildRepository(db: Db, scope: Scope) {
           name: parsed.name,
           exam_date: fromIsoDate(parsed.exam_date),
           priority_level: parsed.priority_level,
+          exam_end_at: examEnd,
         },
       });
       return toCourse(row);
+    },
+
+    /**
+     * 과목별 시험 종료 시각 (#146): course_id → UTC ISO. 값이 있는 과목만 담음.
+     * 구현 가정(누락값 정책): 종료 시각이 없는 과목은 빠짐 → 스케줄러는 그 과목의 시험일 공용 차단을 만들지 않음(예시 시각을 넣지 않음).
+     */
+    async listExamEnds(ownerId: string): Promise<Record<string, string>> {
+      const rows = await c.course.findMany({
+        where: { owner_id: ownerId, exam_end_at: { not: null } },
+        select: { course_id: true, exam_end_at: true },
+        orderBy: { created_at: "asc" },
+      });
+      return Object.fromEntries(rows.map((r) => [r.course_id, r.exam_end_at!.toISOString()]));
     },
 
     async listCourses(ownerId: string): Promise<Course[]> {
@@ -541,15 +564,25 @@ function buildRepository(db: Db, scope: Scope) {
       return exclusive(ownerId, async (tx) => {
         const row = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
         if (!row) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        const examDate = p.exam_date !== undefined ? fromIsoDate(p.exam_date) : row.exam_date;
+        const examEnd = p.exam_end_at !== undefined ? (p.exam_end_at === null ? null : new Date(p.exam_end_at)) : row.exam_end_at;
+        // 시험일만 바꿔도 저장된 종료 시각이 새 시험일과 맞는지 확인 (#146)
+        assertExamEndOnExamDate(toIsoDate(examDate), examEnd);
         const updated = await tx.course.update({
           where: { course_id: courseId },
           data: {
             ...(p.name !== undefined ? { name: p.name } : {}),
-            ...(p.exam_date !== undefined ? { exam_date: fromIsoDate(p.exam_date) } : {}),
+            ...(p.exam_date !== undefined ? { exam_date: examDate } : {}),
             ...(p.priority_level !== undefined ? { priority_level: p.priority_level } : {}),
+            ...(p.exam_end_at !== undefined ? { exam_end_at: examEnd } : {}),
           },
         });
-        return { before: toCourse(row), course: toCourse(updated) };
+        return {
+          before: toCourse(row),
+          course: toCourse(updated),
+          before_exam_end_at: toExamEnd(row.exam_end_at),
+          exam_end_at: toExamEnd(updated.exam_end_at),
+        };
       });
     },
 
@@ -703,6 +736,11 @@ function buildRepository(db: Db, scope: Scope) {
 
     async courseHasTasks(ownerId: string, courseId: string): Promise<boolean> {
       return (await c.task.count({ where: { course_id: courseId, ...courseWhere(ownerId) } })) > 0;
+    },
+
+    /** 이 사용자의 과목 중 하나라도 블록(Task)이 있는지 — 시험 종료 시각(#146)처럼 모든 과목의 배정에 영향을 주는 변경용 */
+    async hasAnyTasks(ownerId: string): Promise<boolean> {
+      return (await c.task.count({ where: courseWhere(ownerId) })) > 0;
     },
 
     /**
