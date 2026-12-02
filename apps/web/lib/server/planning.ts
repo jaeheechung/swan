@@ -1030,6 +1030,11 @@ export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: str
   const events = eventsToBusy(await listPrimaryEvents(accessToken, timeMin, timeMax, fetchImpl));
 
   return repo.runExclusive(ownerId, async (r) => {
+    // Google을 읽는 동안(잠금 밖) 연결을 해제했거나 다른 계정으로 다시 연결했으면 옛 일정을 저장하지 않음 (#241)
+    const current = await r.getGoogleCalendarConnection(ownerId);
+    if (!current || current.connected_at !== conn.connected_at) {
+      throw new GoogleCalendarError("NOT_CONNECTED", "동기화하는 동안 Google 캘린더 연결이 바뀌었어요. 연결 상태를 확인한 뒤 다시 동기화해 주세요");
+    }
     // 주차 상세에서 지운 캘린더 일정(#212)은 다시 동기화해도 넣지 않음. 잠금 안에서 읽어, 동기화 중에 확정한 지우기도 반영.
     // 키는 이벤트 키 + 시작 시각 — Google에서 시간을 옮긴 일정은 새 일정으로 보고 다시 막음
     const dismissed = new Set((await r.listFixedExclusions(ownerId)).filter((x) => x.kind === "CALENDAR").map((x) => x.ref_key));

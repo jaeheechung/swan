@@ -12,6 +12,7 @@
  *   — 나머지 기능은 그대로 동작. 리디렉션 URI는 GOOGLE_REDIRECT_URI, 개발에서만 없으면 요청 출처 + /api/calendar/google/callback
  *   (운영(NODE_ENV=production)에서는 프록시 뒤 출처가 어긋날 수 있어 필수). Google 콘솔에 같은 값 등록 필요.
  */
+import { createHash } from "node:crypto";
 import type { CalendarBusyInput } from "@swan/db";
 import { parseTokenKey } from "./token-crypto";
 
@@ -157,6 +158,13 @@ export interface GoogleEvent {
 }
 
 /** 일정 → 바쁜 구간. 빼는 것: 취소·종일·투명(바쁨 아님)·내가 거절한 일정, 시각이 뒤집힌 일정 */
+/** 저장 한도(title 500자, 저장소 CalendarBusyInput)에 맞춤 — 일정 하나 때문에 동기화 전체가 400이 되지 않게 (#240) */
+const TITLE_MAX = 500;
+/** 키는 저장 한도(500자)보다 짧게: 고정 일정 지우기 요청(#212)이 `cal:<키>`를 300자까지 받음 */
+const KEY_MAX = 250;
+/** 한도를 넘는 이벤트 ID는 해시로 (같은 일정이면 다시 동기화해도 같은 키 → 지운 일정 기록 #212가 유지됨) */
+const eventKey = (id: string) => (id.length + "google:".length <= KEY_MAX ? `google:${id}` : `google:sha256:${createHash("sha256").update(id).digest("hex")}`);
+
 export function eventsToBusy(events: GoogleEvent[]): CalendarBusyInput[] {
   const out: CalendarBusyInput[] = [];
   for (const e of events) {
@@ -168,7 +176,7 @@ export function eventsToBusy(events: GoogleEvent[]): CalendarBusyInput[] {
     const s = new Date(start);
     const en = new Date(end);
     if (!(s < en)) continue;
-    out.push({ start: s.toISOString(), end: en.toISOString(), title: e.summary?.trim() || "(제목 없음)", event_key: e.id ? `google:${e.id}` : null });
+    out.push({ start: s.toISOString(), end: en.toISOString(), title: e.summary?.trim().slice(0, TITLE_MAX) || "(제목 없음)", event_key: e.id ? eventKey(e.id) : null });
   }
   return out.sort((a, b) => a.start.localeCompare(b.start)).slice(0, GOOGLE_EVENTS_MAX);
 }
