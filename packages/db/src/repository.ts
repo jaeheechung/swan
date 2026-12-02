@@ -43,6 +43,7 @@ import {
 import { Prisma } from "./generated/prisma/client";
 import {
   assertExamEndOnExamDate,
+  assertExamStart,
   fromIsoDate,
   iso,
   taskInclude,
@@ -222,6 +223,7 @@ export interface CourseUpdateResult {
   /** 시험 종료 시각 수정 전·후 (#146, DB 전용, UTC ISO 또는 null) */
   before_exam_end_at: string | null;
   exam_end_at: string | null;
+  exam_start_at: string | null;
 }
 
 /** 과목의 실행 기록·블록 수 (조회) */
@@ -522,7 +524,9 @@ function buildRepository(db: Db, scope: Scope) {
     async createCourse(ownerId: string, input: CourseCreate): Promise<Course> {
       const parsed = CourseCreate.parse(input);
       const examEnd = parsed.exam_end_at ? new Date(parsed.exam_end_at) : null;
+      const examStart = parsed.exam_start_at ? new Date(parsed.exam_start_at) : null;
       assertExamEndOnExamDate(parsed.exam_date, examEnd);
+      assertExamStart(parsed.exam_date, examStart, examEnd);
       const row = await c.course.create({
         data: {
           course_id: newId("course"),
@@ -531,6 +535,7 @@ function buildRepository(db: Db, scope: Scope) {
           exam_date: fromIsoDate(parsed.exam_date),
           priority_level: parsed.priority_level,
           exam_end_at: examEnd,
+          exam_start_at: examStart,
         },
       });
       return toCourse(row);
@@ -547,6 +552,12 @@ function buildRepository(db: Db, scope: Scope) {
         orderBy: { created_at: "asc" },
       });
       return Object.fromEntries(rows.map((r) => [r.course_id, r.exam_end_at!.toISOString()]));
+    },
+
+    /** 과목별 시험 시작 시각 (#146, 화면 표시용): course_id → UTC ISO. 값이 있는 과목만 */
+    async listExamStarts(ownerId: string): Promise<Record<string, string>> {
+      const rows = await c.course.findMany({ where: { owner_id: ownerId, exam_start_at: { not: null } }, select: { course_id: true, exam_start_at: true }, orderBy: { created_at: "asc" } });
+      return Object.fromEntries(rows.map((r) => [r.course_id, r.exam_start_at!.toISOString()]));
     },
 
     async listCourses(ownerId: string): Promise<Course[]> {
@@ -574,6 +585,9 @@ function buildRepository(db: Db, scope: Scope) {
         const examEnd = p.exam_end_at !== undefined ? (p.exam_end_at === null ? null : new Date(p.exam_end_at)) : row.exam_end_at;
         // 시험일만 바꿔도 저장된 종료 시각이 새 시험일과 맞는지 확인 (#146)
         assertExamEndOnExamDate(toIsoDate(examDate), examEnd);
+        // 종료 시각을 지우면 시작 시각도 함께 지움 (시작만 남으면 뜻이 없음)
+        const examStart = p.exam_start_at !== undefined ? (p.exam_start_at === null ? null : new Date(p.exam_start_at)) : examEnd === null ? null : row.exam_start_at;
+        assertExamStart(toIsoDate(examDate), examStart, examEnd);
         const updated = await tx.course.update({
           where: { course_id: courseId },
           data: {
@@ -581,6 +595,7 @@ function buildRepository(db: Db, scope: Scope) {
             ...(p.exam_date !== undefined ? { exam_date: examDate } : {}),
             ...(p.priority_level !== undefined ? { priority_level: p.priority_level } : {}),
             ...(p.exam_end_at !== undefined ? { exam_end_at: examEnd } : {}),
+            exam_start_at: examStart,
           },
         });
         return {
@@ -588,6 +603,7 @@ function buildRepository(db: Db, scope: Scope) {
           course: toCourse(updated),
           before_exam_end_at: toExamEnd(row.exam_end_at),
           exam_end_at: toExamEnd(updated.exam_end_at),
+          exam_start_at: toExamEnd(updated.exam_start_at),
         };
       });
     },
