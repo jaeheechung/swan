@@ -649,3 +649,21 @@ model FixedEventExclusion {
   @@index([user_id, start_at])
   @@map("fixed_event_exclusion")
 }
+
+/// #239 처리하지 못한 서버 오류(5xx) 기록 — 참가자가 알려 준 오류 번호(ref)로 찾음. 배포 서비스 로그는 보관 기간이 짧아 DB에 남김.
+/// 오류 메시지·요청 본문은 사용자 입력이 섞일 수 있어 저장하지 않음 (자세한 내용은 같은 ref로 남긴 서버 로그)
+model ServerError {
+  ref     String   @id
+  at      DateTime @default(now()) @db.Timestamptz(3)
+  method  String
+  /// 경로만 (쿼리 제외)
+  route   String
+  status  Int
+  /// 오류 종류 (예: PrismaClientKnownRequestError:P2028)
+  kind    String
+  /// 탈퇴·삭제 뒤에도 기록은 남도록 FK 없음. 사용자를 지울 때 null로 바꿈 (admin.ts)
+  user_id String?
+
+  @@index([at])
+  @@map("server_error")
+}

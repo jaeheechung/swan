@@ -592,3 +592,9 @@ button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0
 .login-form label { display: flex; flex-direction: column; gap: 6px; }
 .login-form input { width: 100%; }
 .account { display: flex; align-items: baseline; gap: 10px; white-space: nowrap; }
+
+/* 폰: 과목 이름이 좁은 칸에서 끊기지 않게 중요도를 아래 줄로 */
+@media (max-width: 600px) {
+  .course-list > li { grid-template-columns: 48px minmax(0, 1fr); }
+  .course-list > li .prio { grid-column: 2; }
+}

@@ -70,7 +70,7 @@ DATABASE_URL='<스테이징 풀링 주소>' DIRECT_URL='<스테이징 직접 연
      - 루트의 `packageManager`(pnpm)와 `pnpm-workspace.yaml`을 보고 저장소 루트에서 `pnpm install`을 실행합니다. 이때 `packages/db`의 `postinstall`이 Prisma Client를 생성합니다.
    - "Include files outside of the Root Directory"가 켜져 있어야 합니다 (기본값: 켜짐). `packages/*`를 함께 빌드합니다.
    - Settings → General → **Node.js Version: 22.x**
-3. **Environment Variables** (아래 7절 표) 입력 → Deploy
+3. **Environment Variables** (아래 8절 표) 입력 → Deploy
 4. Settings → Functions에서 Region이 `icn1`(Seoul)인지 확인
 5. **Settings → Deployment Protection → Vercel Authentication 켜기 (권장).**
    팀이 점검하는 동안 켜 두고, 참가자에게 열 때 끕니다. 켜 두면 참가자도 Vercel 계정이 있어야 들어올 수 있습니다.
@@ -98,7 +98,20 @@ curl https://<배포 주소>/api/courses     # 401 UNAUTHENTICATED (200이면 �
 Supabase에서 **Enforce SSL**을 켰다면 암호화되지 않은 연결은 거부되므로, 위 확인이 통과하면 앱과 마이그레이션 모두 TLS로 연결된 것입니다.
 `self-signed certificate` 류의 오류가 나면 `DATABASE_URL`의 TLS 옵션(3-A의 4번)을 다시 확인하세요.
 
-## 7. 환경변수 목록
+## 7. 사용자 테스트 기간 운영 (#237, #239)
+명령은 `DATABASE_URL='<운영 DB 풀링 주소>' pnpm --filter @swan/web beta <명령>` 형식이고, 실행하면 어느 DB인지 먼저 보여 줍니다.
+
+| 언제 | 명령 |
+| --- | --- |
+| 하루 한 번 (학습 기록 백업) | `export backup-날짜.json` — 가명. 메모·붙여넣은 원문은 `--with-text`를 줄 때만. **복원용 전체 백업은 아니므로** DB 서비스의 백업도 따로 확인 |
+| 참가자가 "오류 번호 XXXXXXXX"를 알려 줌 | `errors` — 경로·시각·종류. 자세한 내용은 Vercel 로그에서 같은 번호로 검색 |
+| 비밀번호를 잊음 | `reset-password 아이디` — 임시 비밀번호가 한 번 보임. 본인인지 먼저 확인 |
+| LLM 사용량 확인 | `usage` |
+| 참가자가 삭제를 요청 | `delete-user 아이디 --yes 아이디` — 되돌릴 수 없음 |
+
+`GET /api/health`는 DB에 닿으면 200과 마지막 마이그레이션 이름(`last_migration`)을, 3초 안에 못 닿거나 실패한 마이그레이션이 있으면 503을 돌려줍니다. 배포 뒤 `last_migration`이 `packages/db/prisma/migrations`의 마지막 폴더 이름과 같은지 비교하세요. 내보낸 파일은 저장소에 커밋하지 마세요.
+
+## 8. 환경변수 목록
 
 | 이름 | 어디에 | 값 | 필수 |
 | --- | --- | --- | --- |
