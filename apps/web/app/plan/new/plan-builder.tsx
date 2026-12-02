@@ -8,6 +8,7 @@ import type { Chapter, Course, PriorityLevel, ProblemSet, QuestionItem, StudyUni
 import Link from "next/link";
 import { type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText } from "@/lib/client/api";
+import { shiftedExamEnd } from "@/lib/shared/exam-end";
 import {
   daysBetween,
   formatDayKey,
@@ -139,12 +140,15 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   const [busy, setBusy] = useState(false);
   /** 1단계에서 고치는 중인 과목 (#225) */
   const [editing, setEditing] = useState<{ course_id: string; name: string; exam_date: string } | null>(null);
+  /** 과목별 시험 종료 시각 (#146·#224가 GET /api/courses에 함께 주는 값 — 없으면 빈 맵) */
+  const [examEnds, setExamEnds] = useState<Record<string, string>>({});
   const [message, setMessage] = useState<{ type: "ok" | "error"; text: string } | null>(null);
 
   useEffect(() => {
-    api<{ courses: Course[] }>("/api/courses")
+    api<{ courses: Course[]; exam_end_at?: Record<string, string> }>("/api/courses")
       .then((r) => {
         setCourses(r.courses);
+        setExamEnds(r.exam_end_at ?? {});
         if (r.courses[0]) setSelected((s) => s || r.courses[0]!.course_id);
       })
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
@@ -209,15 +213,21 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   const saveCourse = (c: Course) =>
     run(async () => {
       if (!editing) return;
-      const body: { name?: string; exam_date?: string } = {};
+      const body: { name?: string; exam_date?: string; exam_end_at?: string } = {};
       if (editing.name.trim() !== c.name) body.name = editing.name.trim();
-      if (editing.exam_date !== c.exam_date) body.exam_date = editing.exam_date;
+      if (editing.exam_date !== c.exam_date) {
+        body.exam_date = editing.exam_date;
+        // 시험 종료 시각이 저장된 과목(#224)은 시험일만 바꾸면 날짜가 어긋나 400 — 같은 시각을 새 시험일로 옮겨 함께 보냄
+        const end = shiftedExamEnd(examEnds[c.course_id], editing.exam_date);
+        if (end) body.exam_end_at = end;
+      }
       if (!Object.keys(body).length) {
         setEditing(null);
         return;
       }
-      const r = await api<{ course: Course; replanned: boolean }>(`/api/courses/${c.course_id}`, { method: "PATCH", body });
+      const r = await api<{ course: Course; replanned: boolean; exam_end_at?: string | null }>(`/api/courses/${c.course_id}`, { method: "PATCH", body });
       setCourses((cs) => cs.map((x) => (x.course_id === c.course_id ? r.course : x)));
+      if (r.exam_end_at !== undefined) setExamEnds(({ [c.course_id]: _, ...rest }) => (r.exam_end_at ? { ...rest, [c.course_id]: r.exam_end_at } : rest));
       setEditing(null);
       return `과목을 "${r.course.name}" · ${r.course.exam_date.slice(5).replace("-", "월 ")}일 시험으로 고쳤어요${r.replanned ? ". 바뀐 시험일로 계획도 다시 짰어요" : ""}`;
     });
@@ -226,8 +236,10 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   const removeCourse = (c: Course) => {
     if (!confirm(`"${c.name}" 과목을 지울까요? 올린 학습 범위(실라버스·문제 리스트 해석 결과)도 함께 지워져요.`)) return;
     void run(async () => {
+      let replanned = false;
       try {
-        await api(`/api/courses/${c.course_id}`, { method: "DELETE" });
+        // #224 이후: 종료 시각이 있던 과목을 지우면 다른 과목이 재계획될 수 있음 — 안내에 표시
+        replanned = (await api<{ replanned?: boolean }>(`/api/courses/${c.course_id}`, { method: "DELETE" })).replanned === true;
       } catch (e) {
         if (e instanceof ApiError && (e.code === "COURSE_HAS_BLOCKS" || e.code === "COURSE_HAS_RECORDS")) {
           throw new Error(e.code === "COURSE_HAS_RECORDS"
@@ -241,8 +253,9 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
       setResults(({ [c.course_id]: _, ...others }) => others);
       setSelected((s) => (s === c.course_id ? rest[0]?.course_id ?? "" : s));
       if (editing?.course_id === c.course_id) setEditing(null);
+      setExamEnds(({ [c.course_id]: _, ...others }) => others);
       refreshColors();
-      return `과목 "${c.name}"을 지웠어요`;
+      return `과목 "${c.name}"을 지웠어요${replanned ? ". 비워 둔 시험 시간을 다시 쓰도록 계획도 다시 짰어요" : ""}`;
     });
   };
 
