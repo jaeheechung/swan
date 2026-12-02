@@ -23,7 +23,7 @@ export const maxDuration = 300;
 // 구현 가정: 붙여넣기 텍스트 상한은 에이전트와 같은 값(5만 자) — 고칠 수 없는 입력은 상한 확인(429)·원문 저장보다 먼저 400 (#234)
 const Body = z.object({
   kind: ExternalSourceKind,
-  text: z.string().trim().min(1, "붙여넣은 텍스트가 비어 있습니다").max(SYLLABUS_INPUT_LIMITS.maxTextChars, `텍스트는 ${SYLLABUS_INPUT_LIMITS.maxTextChars}자 이하로 나눠 넣어 주세요`),
+  text: z.string().trim().min(1, "붙여넣은 텍스트가 비어 있습니다").max(SYLLABUS_INPUT_LIMITS.maxTextChars, `텍스트는 ${SYLLABUS_INPUT_LIMITS.maxTextChars}자 이하여야 합니다. 시험범위에 필요한 부분만 남겨 주세요`),
 });
 
 // 업로드 제한은 에이전트와 같은 값(SYLLABUS_INPUT_LIMITS, 구현 가정 #166): 최대 5개·합계 4MB, 텍스트 5만 자, 시험범위 200자
@@ -81,7 +81,10 @@ async function readBody(req: Request, max: number): Promise<Uint8Array<ArrayBuff
 /** multipart 본문을 읽어 검증. 문자열 필드는 첫 값만, 빈 문자열은 없는 것으로 봄 */
 async function readUpload(req: Request) {
   if (Number(req.headers.get("content-length") ?? 0) > MAX_UPLOAD_BODY_BYTES) throw tooLarge();
-  const body = await readBody(req, MAX_UPLOAD_BODY_BYTES);
+  // 크기 초과는 그대로, 업로드 중 연결이 끊긴 것 같은 읽기 실패는 400으로
+  const body = await readBody(req, MAX_UPLOAD_BODY_BYTES).catch((e: unknown) => {
+    throw e instanceof z.ZodError ? e : new BadRequestError("요청 본문을 끝까지 받지 못했습니다. 다시 올려 주세요");
+  });
   let form: FormData;
   try {
     form = await new Response(body, { headers: { "content-type": req.headers.get("content-type") ?? "" } }).formData();
