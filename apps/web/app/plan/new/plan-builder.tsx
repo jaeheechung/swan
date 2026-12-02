@@ -252,15 +252,17 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
   const saveCourse = (c: Course) =>
     run(async () => {
       if (!editing) return;
-      const problem = examTimeProblem(editing.times);
-      if (problem) throw new Error(problem);
       const before = examTimes[c.course_id] ?? NO_TIMES;
+      const timesChanged = editing.times.start !== before.start || editing.times.end !== before.end;
+      // 바뀌었을 때만 확인 — 종료 시각만 저장된 과목(#224 API)도 이름은 고칠 수 있게
+      const problem = timesChanged ? examTimeProblem(editing.times) : null;
+      if (problem) throw new Error(problem);
       const dateChanged = editing.exam_date !== c.exam_date;
       const body: { name?: string; exam_date?: string; exam_start_at?: string | null; exam_end_at?: string | null } = {};
       if (editing.name.trim() !== c.name) body.name = editing.name.trim();
       if (dateChanged) body.exam_date = editing.exam_date;
       // 시각이 바뀌었거나, 시험일이 바뀌어 저장된 시각도 새 날짜로 옮겨야 할 때만 보냄 (시험일만 보내면 날짜가 어긋나 400)
-      if (editing.times.start !== before.start || editing.times.end !== before.end || (dateChanged && before.end)) Object.assign(body, examTimeBody(editing.exam_date, editing.times));
+      if (timesChanged || (dateChanged && before.end)) Object.assign(body, examTimeBody(editing.exam_date, editing.times));
       if (!Object.keys(body).length) {
         setEditing(null);
         return;
@@ -653,16 +655,15 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
 
 /** 시험 시작–끝 시각 (#146, 선택). 둘 다 비우거나 둘 다 적음 */
 function ExamTimeInputs({ value, onChange }: { value: ExamTimes; onChange: (t: ExamTimes) => void }) {
-  const some = !!value.start || !!value.end;
   return (
     <span className="exam-times" title="시험 시각 (선택)">
       <label>
         <span className="label">시험 시작</span>
-        <input type="time" aria-label="시험 시작 시각 (선택)" required={some} value={value.start} onChange={(e) => onChange({ ...value, start: e.target.value })} />
+        <input type="time" aria-label="시험 시작 시각 (선택)" value={value.start} onChange={(e) => onChange({ ...value, start: e.target.value })} />
       </label>
       <label>
         <span className="label">끝</span>
-        <input type="time" aria-label="시험 끝나는 시각 (선택)" required={some} value={value.end} onChange={(e) => onChange({ ...value, end: e.target.value })} />
+        <input type="time" aria-label="시험 끝나는 시각 (선택)" required={!!value.start} value={value.end} onChange={(e) => onChange({ ...value, end: e.target.value })} />
       </label>
     </span>
   );
