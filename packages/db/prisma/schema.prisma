@@ -43,7 +43,7 @@ enum ScopeKind {
 
 // ───────────────────────── 구현 가정: 사용자 ─────────────────────────
 
-// 로그인 계정(#87, user_credential)마다 한 행. 로컬 개발은 로그인 없는 데모 사용자 한 명도 씀
+// 로그인 계정(#261, google_account)마다 한 행. 로컬 개발은 로그인 없는 데모 사용자 한 명도 씀
 model AppUser {
   user_id        String                   @id
   display_name   String
@@ -61,28 +61,24 @@ model AppUser {
   core_conflict  CoreConflict?
   core_choices   CoreConflictChoice[]
   agent_calls    AgentCall[]
-  credential     UserCredential?
+  google_account GoogleAccount?
   login_sessions LoginSession[]
 
   @@map("app_user")
 }
 
-/// #87 ID·비밀번호 로그인 (베타). 구현 가정: 이메일을 받지 않음 — 비밀번호 재설정은 운영 스크립트로 함.
-/// 로그인이 없는 데모 사용자에는 이 행이 없음
-model UserCredential {
-  user_id       String    @id
-  /// 소문자로 저장 (대소문자를 구분하지 않음)
-  login_id      String    @unique
-  /// scrypt 해시 (apps/web/lib/server/password.ts). 평문은 저장하지 않음
-  password_hash String
-  /// 연속 실패 횟수와 잠금 해제 시각 (비밀번호 대입 방지)
-  failed_count  Int       @default(0)
-  locked_until  DateTime? @db.Timestamptz(3)
-  created_at    DateTime  @default(now()) @db.Timestamptz(3)
+/// #261 Google 로그인 계정. 비밀번호는 받지 않음. 사람은 google_sub(Google 계정 고유 번호)로만 알아봄 — 이메일은 바뀔 수 있어 연락·운영용.
+/// 로그인이 없는 데모 사용자에는 이 행이 없음. 캘린더 연동(google_calendar_connection)과는 별개의 동의
+model GoogleAccount {
+  user_id    String   @id
+  google_sub String   @unique
+  email      String
+  created_at DateTime @default(now()) @db.Timestamptz(3)
 
   user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 
-  @@map("user_credential")
+  @@index([email])
+  @@map("google_account")
 }
 
 /// #87 로그인 세션 (학습 실행 세션 ExecutionSession과 다름). 쿠키의 토큰은 저장하지 않고 SHA-256만 저장
@@ -109,6 +105,8 @@ model Course {
   /// 구현 가정(#146): DB 전용 시험 종료 시각 (공통 Course에는 없음). 학생이 과목 등록·수정 때 선택 입력,
   /// 한국 시각 날짜가 exam_date와 같아야 함. null이면 종료 시각 미확인 → 스케줄러에 넘기지 않음
   exam_end_at    DateTime?     @db.Timestamptz(3)
+  /// 시험 시작 시각 (#146, DB 전용 · 화면 표시용). 종료 시각이 있을 때만 있음. 배정을 비우는 기준은 종료 시각
+  exam_start_at  DateTime?     @db.Timestamptz(3)
 
   /// 구현 가정: DB 전용 소유자 열 (공통 스키마에는 없음)
   owner_id   String
@@ -648,4 +646,22 @@ model FixedEventExclusion {
   @@unique([user_id, kind, ref_key])
   @@index([user_id, start_at])
   @@map("fixed_event_exclusion")
+}
+
+/// #239 처리하지 못한 서버 오류(5xx) 기록 — 참가자가 알려 준 오류 번호(ref)로 찾음. 배포 서비스 로그는 보관 기간이 짧아 DB에 남김.
+/// 오류 메시지·요청 본문은 사용자 입력이 섞일 수 있어 저장하지 않음 (자세한 내용은 같은 ref로 남긴 서버 로그)
+model ServerError {
+  ref     String   @id
+  at      DateTime @default(now()) @db.Timestamptz(3)
+  method  String
+  /// 경로만 (쿼리 제외)
+  route   String
+  status  Int
+  /// 오류 종류 (예: PrismaClientKnownRequestError:P2028)
+  kind    String
+  /// 탈퇴·삭제 뒤에도 기록은 남도록 FK 없음. 사용자를 지울 때 null로 바꿈 (admin.ts)
+  user_id String?
+
+  @@index([at])
+  @@map("server_error")
 }

@@ -380,6 +380,8 @@ export interface CourseChangeResult {
   course: Course;
   /** 시험 종료 시각 (#146, DB 전용 · UTC ISO 또는 null). 삭제 응답에는 없음 */
   exam_end_at?: string | null;
+  /** 시험 시작 시각 (#146, 표시용). 삭제 응답에는 없음 */
+  exam_start_at?: string | null;
   replanned: boolean;
   schedule: ScheduleView;
 }
@@ -403,13 +405,13 @@ export async function updateCourseAndReplan(
 ): Promise<CourseChangeResult> {
   assertExamDateInRange(patch.exam_date, now);
   return repo.runExclusive(ownerId, async (r) => {
-    const { before, course, before_exam_end_at, exam_end_at } = await r.updateCourse(ownerId, courseId, patch);
+    const { before, course, before_exam_end_at, exam_end_at, exam_start_at } = await r.updateCourse(ownerId, courseId, patch);
     const affectsCourse = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
     const affectsExamDay = before_exam_end_at !== exam_end_at;
     const replanned =
       (affectsExamDay && (await r.hasAnyTasks(ownerId))) || (affectsCourse && (await r.courseHasTasks(ownerId, courseId)));
     const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
-    return { course, exam_end_at, replanned, schedule };
+    return { course, exam_end_at, exam_start_at, replanned, schedule };
   });
 }
 
@@ -418,6 +420,7 @@ export interface CourseCreateResult {
   course: Course;
   /** 시험 종료 시각 (#146, DB 전용 · 저장된 값의 UTC ISO 또는 null) */
   exam_end_at: string | null;
+  exam_start_at: string | null;
   replanned: boolean;
   schedule: ScheduleView | null;
 }
@@ -434,11 +437,12 @@ export async function createCourseAndReplan(repo: Repository, ownerId: string, i
   assertExamDateInRange(input.exam_date, now);
   // 저장된 값(같은 순간의 UTC ISO)으로 응답 — 입력 문자열을 그대로 돌려주지 않음
   const exam_end_at = input.exam_end_at ? new Date(input.exam_end_at).toISOString() : null;
-  if (exam_end_at === null) return { course: await repo.createCourse(ownerId, input), exam_end_at, replanned: false, schedule: null };
+  const exam_start_at = input.exam_start_at ? new Date(input.exam_start_at).toISOString() : null;
+  if (exam_end_at === null) return { course: await repo.createCourse(ownerId, input), exam_end_at, exam_start_at, replanned: false, schedule: null };
   return repo.runExclusive(ownerId, async (r) => {
     const course = await r.createCourse(ownerId, input);
     const replanned = await r.hasAnyTasks(ownerId);
-    return { course, exam_end_at, replanned, schedule: replanned ? await replanLocked(r, ownerId, now) : null };
+    return { course, exam_end_at, exam_start_at, replanned, schedule: replanned ? await replanLocked(r, ownerId, now) : null };
   });
 }
 

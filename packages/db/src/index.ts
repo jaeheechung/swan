@@ -5,6 +5,7 @@
  */
 export { createPrismaClient, getPrisma, type Db } from "./client";
 export * from "./accounts";
+export * from "./admin";
 export * from "./repository";
 export * from "./timer";
 export * from "./types";

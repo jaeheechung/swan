@@ -30,7 +30,7 @@ import type { ScheduleView } from "@/lib/server/views";
 import { Stone, stoneBox } from "../stone";
 import CoreConflictPanel from "./core-conflict";
 import DayEnd from "./day-end";
-import { useCourseColor } from "../course-colors";
+import { useCourseColor, useCourseColors } from "../course-colors";
 import { CalendarSyncButton } from "../calendar-sync";
 import ReplanButton from "../replan-button";
 
@@ -237,6 +237,7 @@ function TodayLine({ view, onFinish }: { view: ScheduleView; onFinish: () => voi
 
 /* ───────────── 전체 기간: 날마다 쌓은 돌 (시안 06) ───────────── */
 function PeriodView({ view, courses }: { view: ScheduleView; courses: Course[] }) {
+  const { examTime } = useCourseColors();
   const courseColor = useCourseColor();
   const todayKey = studyDayKey(view.now);
   const nowMs = new Date(view.now).getTime();
@@ -269,7 +270,7 @@ function PeriodView({ view, courses }: { view: ScheduleView; courses: Course[] }
             return (
               <button key={d} className={`col${d === selected ? " sel" : ""}${d === todayKey ? " today" : ""}`} onClick={() => setSelected(d)}>
                 {exams.map((c) => (
-                  <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험</span></span>
+                  <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험{examTime(c.course_id) && <span className="num"> {examTime(c.course_id)}</span>}</span></span>
                 ))}
                 <span className={`col-stones${past ? " stacked" : ""}`}>
                   {blocks.map(({ block: b }) => (

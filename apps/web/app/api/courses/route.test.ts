@@ -62,6 +62,23 @@ describe.skipIf(!testDbUrl)("과목 API 시험 종료 시각 (#146)", () => {
     expect(await repo.listExamEnds(OWNER)).toEqual({});
   });
 
+  it("시험 시작–종료 시각을 저장·조회·수정하고, 종료를 지우면 시작도 지워진다. 시작만 있거나 순서가 틀리면 400 (#146)", async () => {
+    const at = (hm: string, day = "14") => `2026-12-${day}T${hm}:00+09:00`;
+    const ok = await create({ ...AI, exam_start_at: at("13:45"), exam_end_at: at("15:15") });
+    expect(ok.status).toBe(201);
+    const id = ok.body.course.course_id;
+    const list = async () => (await (await GET(new Request("http://localhost"), undefined as never)).json()) as { exam_start_at: Record<string, string>; exam_end_at: Record<string, string> };
+    expect((await list()).exam_start_at[id]).toBe("2026-12-14T04:45:00.000Z");
+    // 시험일과 시각을 함께 옮김
+    const moved = await PATCH(json("PATCH", { exam_date: "2026-12-16", exam_start_at: at("13:45", "16"), exam_end_at: at("15:15", "16") }), ctx(id));
+    expect(await moved.json()).toMatchObject({ exam_start_at: "2026-12-16T04:45:00.000Z", exam_end_at: "2026-12-16T06:15:00.000Z" });
+    expect((await PATCH(json("PATCH", { exam_start_at: at("15:15", "16") }), ctx(id))).status).toBe(400);
+    expect(await (await PATCH(json("PATCH", { exam_end_at: null }), ctx(id))).json()).toMatchObject({ exam_start_at: null, exam_end_at: null });
+    for (const t of [{ exam_start_at: at("13:45") }, { exam_start_at: at("15:15"), exam_end_at: at("13:45") }, { exam_start_at: at("23:00", "13"), exam_end_at: at("15:15") }]) {
+      expect((await create({ ...AI, ...t })).status, JSON.stringify(t)).toBe(400);
+    }
+  });
+
   it("먼 미래 시험일(오타)은 등록·수정 모두 400이고 저장하지 않는다 (#233)", async () => {
     const before = ((await (await GET(new Request("http://localhost"), undefined as never)).json()) as { courses: unknown[] }).courses;
     for (const exam_date of ["2999-12-14", "9999-12-31"]) {

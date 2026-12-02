@@ -70,13 +70,13 @@ DATABASE_URL='<스테이징 풀링 주소>' DIRECT_URL='<스테이징 직접 연
      - 루트의 `packageManager`(pnpm)와 `pnpm-workspace.yaml`을 보고 저장소 루트에서 `pnpm install`을 실행합니다. 이때 `packages/db`의 `postinstall`이 Prisma Client를 생성합니다.
    - "Include files outside of the Root Directory"가 켜져 있어야 합니다 (기본값: 켜짐). `packages/*`를 함께 빌드합니다.
    - Settings → General → **Node.js Version: 22.x**
-3. **Environment Variables** (아래 7절 표) 입력 → Deploy
+3. **Environment Variables** (아래 8절 표) 입력 → Deploy
 4. Settings → Functions에서 Region이 `icn1`(Seoul)인지 확인
 5. **Settings → Deployment Protection → Vercel Authentication 켜기 (권장).**
    팀이 점검하는 동안 켜 두고, 참가자에게 열 때 끕니다. 켜 두면 참가자도 Vercel 계정이 있어야 들어올 수 있습니다.
    운영 빌드에서는 로그인(#87)이 언제나 필수이고 `POST /api/demo/reset`은 404입니다.
 6. **Supabase라면 Data API를 끄세요** (Project Settings → Data API, 화면 이름은 바뀔 수 있음). 앱은 DB에 직접 연결하므로 쓰지 않습니다.
-   켜 두면 Prisma가 만든 테이블에는 행 수준 보안(RLS)이 없어, 공개용 키(anon key)만 알아도 비밀번호 해시·학습 기록을 읽을 수 있습니다.
+   켜 두면 Prisma가 만든 테이블에는 행 수준 보안(RLS)이 없어, 공개용 키(anon key)만 알아도 이메일·학습 기록을 읽을 수 있습니다.
 
 **Preview 배포 주의:** PR마다 생기는 Preview 배포가 스테이징 DB를 같이 쓰면, 아직 머지되지 않은 코드가 스테이징 데이터를 바꿉니다. 환경변수는 **Production에만** 넣는 것을 권장합니다 (Preview에서는 DB 기능이 동작하지 않음).
 
@@ -94,11 +94,23 @@ DATABASE_URL='<스테이징 풀링 주소>' DIRECT_URL='<스테이징 직접 연
 curl https://<배포 주소>/api/health      # {"ok":true,...}
 curl https://<배포 주소>/api/courses     # 401 UNAUTHENTICATED (200이면 안 됨). 500이면 DATABASE_URL 확인
 ```
-그다음 브라우저에서 가입 코드로 가입하고 S01 → 계획 생성 → S04 타이머 → 수행률 기록까지 한 번 진행합니다.
+그다음 브라우저에서 초대 링크로 Google 로그인하고 S01 → 계획 생성 → S04 타이머 → 수행률 기록까지 한 번 진행합니다.
 Supabase에서 **Enforce SSL**을 켰다면 암호화되지 않은 연결은 거부되므로, 위 확인이 통과하면 앱과 마이그레이션 모두 TLS로 연결된 것입니다.
 `self-signed certificate` 류의 오류가 나면 `DATABASE_URL`의 TLS 옵션(3-A의 4번)을 다시 확인하세요.
 
-## 7. 환경변수 목록
+## 7. 사용자 테스트 기간 운영 (#237, #239)
+명령은 `DATABASE_URL='<운영 DB 풀링 주소>' pnpm --filter @swan/web beta <명령>` 형식이고, 실행하면 어느 DB인지 먼저 보여 줍니다.
+
+| 언제 | 명령 |
+| --- | --- |
+| 하루 한 번 (학습 기록 백업) | `export backup-날짜.json` — 가명. 메모·붙여넣은 원문은 `--with-text`를 줄 때만. **복원용 전체 백업은 아니므로** DB 서비스의 백업도 따로 확인 |
+| 참가자가 "오류 번호 XXXXXXXX"를 알려 줌 | `errors` — 경로·시각·종류. 자세한 내용은 Vercel 로그에서 같은 번호로 검색 |
+| LLM 사용량 확인 | `usage` |
+| 참가자가 삭제를 요청 | `delete-user 이메일 --yes 이메일` — 되돌릴 수 없음 |
+
+`GET /api/health`는 DB에 닿으면 200과 마지막 마이그레이션 이름(`last_migration`)을, 3초 안에 못 닿거나 실패한 마이그레이션이 있으면 503을 돌려줍니다. 배포 뒤 `last_migration`이 `packages/db/prisma/migrations`의 마지막 폴더 이름과 같은지 비교하세요. 내보낸 파일은 저장소에 커밋하지 마세요.
+
+## 8. 환경변수 목록
 
 | 이름 | 어디에 | 값 | 필수 |
 | --- | --- | --- | --- |
@@ -107,8 +119,32 @@ Supabase에서 **Enforce SSL**을 켰다면 암호화되지 않은 연결은 거
 | `STAGING_DIRECT_URL` | GitHub Secrets (Repository secret) | 스테이징 **직접** 연결 주소 (Supabase Session pooler + `?sslmode=require` / Neon 풀링 끈 주소) | 마이그레이션 자동화 시 필수 |
 | `DATABASE_URL_UNPOOLED` | Vercel (Neon 연동이 자동 생성) | Neon 직접 연결 주소. 앱 실행에는 쓰지 않음 | — |
 | `LLM_PROVIDER`, `GEMINI_API_KEY` | Vercel (Production) | `gemini`와 키. 비우면 자료 해석이 **고정 예시(mock)** 로 나와 테스트가 안 됨 | 사용자 테스트 시 필수 |
-| `SWAN_SIGNUP_CODE` | Vercel (Production) | 참가자에게 나눠 줄 가입 코드. 8자 이상, 추측하기 어렵게. 비우거나 짧으면 **가입이 닫힘**. 모집이 끝나면 지워서 가입을 닫을 수 있음 (이미 가입한 사람은 그대로 로그인) | 가입을 받으려면 필수 |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Vercel (Production) | Google 로그인(#261)과 캘린더 연동이 함께 씀. 만드는 순서는 9절. `GOOGLE_REDIRECT_URI` = `https://<배포 주소>/api/calendar/google/callback` (로그인 콜백은 여기서 출처만 가져와 씀) | **필수** (없으면 아무도 로그인 못 함) |
+| `GOOGLE_TOKEN_KEY` | Vercel (Production) | 캘린더 토큰 암호화 키. `openssl rand -base64 32`로 만들고 바꾸지 말 것 | 캘린더 연동 시 필수 |
+| `SWAN_SIGNUP_CODE` | Vercel (Production) | 참가자 가입 코드. 8자 이상 영문·숫자. 비우거나 짧으면 **새 가입이 닫힘** (이미 가입한 사람은 로그인됨). 초대 링크: `https://<배포 주소>/login?code=<가입 코드>` | 가입을 받으려면 필수 |
+| `SWAN_SIGNUP_LIMIT` | Vercel (Production) | 가입 인원 상한 (예: `50`). 차면 새 가입이 자동으로 닫힘. 숫자가 아니면 닫힘. 공개 게시판에 올릴 때 꼭 정하기 | 권장 |
 | `AGENT_CALL_LIMIT_PER_HOUR` | Vercel (Production) | 로그인 사용자 **한 명당** 시간당 자료 해석 횟수 (기본 30). 서비스 전체 상한은 없으므로 참가자 수 × 이 값으로 Gemini 한도를 가늠 | 선택 |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_TOKEN_KEY`, `GOOGLE_REDIRECT_URI` | Vercel | Google 캘린더 연동을 켤 때만 (로그인에는 쓰지 않음). 비우면 연동 버튼이 꺼짐 | 선택 |
 
 로컬 개발용 `.env`(`DATABASE_URL`, `DIRECT_URL`, `TEST_DATABASE_URL`)는 `docs/02-dev-environment.md` 참고.
+
+## 9. Google 로그인·캘린더 설정 (#261, #210)
+Google Cloud 콘솔(https://console.cloud.google.com)에서 **프로젝트 소유자가 한 번** 합니다. 메뉴 이름은 바뀔 수 있습니다.
+배포 주소가 정해진 뒤에 하세요.
+
+1. 새 프로젝트를 만들고(예: `swan-beta`), **APIs & Services → Library**에서 **Google Calendar API**를 켭니다.
+2. **Google Auth Platform**(OAuth 동의 화면)을 시작합니다: 앱 이름 `SWAN`, 지원 이메일, Audience는 **External**.
+3. **Data Access**에서 범위를 더합니다: `openid`, `.../auth/userinfo.email`, `.../auth/calendar.readonly`.
+4. **Clients → Create client → Web application**. **Authorized redirect URIs**에 두 개를 글자 그대로 넣습니다.
+   - `https://<배포 주소>/api/auth/google/callback` (로그인)
+   - `https://<배포 주소>/api/calendar/google/callback` (캘린더)
+   - 로컬에서도 확인하려면 `http://localhost:3000/api/auth/google/callback`, `http://localhost:3000/api/calendar/google/callback`도
+5. 나온 클라이언트 ID·비밀값을 Vercel 환경변수에 넣고 다시 배포합니다. 채팅이나 이슈에 붙여 넣지 마세요.
+6. **Audience → Publish app**으로 **In production**으로 바꿉니다.
+   - Testing 상태로 두면 캘린더를 연결할 사람을 한 명씩 등록해야 하고, 캘린더 연결이 **7일마다** 끊깁니다.
+   - 심사(verification)는 신청하지 않아도 됩니다. 로그인은 이메일 범위만 써서 제한이 없습니다.
+   - 캘린더는 심사 전이라 "확인되지 않은 앱" 경고가 뜨고, **프로젝트를 통틀어 100명**까지만 연결할 수 있습니다(초기화되지 않음).
+
+### 링크를 돌리기 전에 확인
+- 카카오톡·에브리타임 같은 **앱 안 브라우저에서는 Google이 로그인을 막습니다.** 로그인 화면이 이를 알아보고 외부 브라우저로 안내하지만, 앱마다 동작이 달라 실제 폰으로 확인해야 합니다: 카카오톡(Android·iPhone), 에브리타임(Android·iPhone).
+- 학교 Google 계정은 학교 관리자가 외부 앱을 막았을 수 있습니다. 막히면 개인 Gmail을 쓰도록 안내하세요.
+- 게시판에 올릴 때는 `SWAN_SIGNUP_LIMIT`을 먼저 정하세요. 가입 코드가 든 링크는 본 사람 누구나 쓸 수 있습니다.

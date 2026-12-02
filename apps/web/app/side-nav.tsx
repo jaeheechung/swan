@@ -18,11 +18,11 @@ export default function SideNav() {
   const pathname = usePathname();
   const [now, setNow] = useState<Date | null>(null);
   const { courses, color: courseColor } = useCourseColors();
-  /** 로그인한 아이디 (#87). 로컬 개발에서 로그인하지 않았으면 null = 데모 사용자 */
+  /** 로그인한 이메일 (#87). 로컬 개발에서 로그인하지 않았으면 null = 데모 사용자 */
   const [user, setUser] = useState<string | null>(null);
   useEffect(() => {
     if (pathname === "/login") return;
-    api<{ user: { login_id: string } | null }>("/api/auth/me").then((r) => setUser(r.user?.login_id ?? null)).catch(() => undefined);
+    api<{ user: { email: string } | null }>("/api/auth/me").then((r) => setUser(r.user?.email ?? null)).catch(() => undefined);
   }, [pathname]);
   const logout = async () => {
     await api("/api/auth/logout", { method: "POST" }).catch(() => undefined);
@@ -73,7 +73,7 @@ export default function SideNav() {
       </nav>
       {user && (
         <span className="account small">
-          <span className="muted">{user}</span>
+          <span className="muted account-id" title={user}>{user}</span>
           <button type="button" className="ghost small" onClick={() => void logout()}>로그아웃</button>
         </span>
       )}

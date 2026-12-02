@@ -43,7 +43,7 @@ export interface ExclusiveOptions {
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 export const DEFAULT_TX_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_WAIT_MS = 5_000;
-// TODO(백엔드 파트): 트랜잭션 시간 초과·연결 대기 초과(Prisma P2028)는 아직 500으로 둠 (비정상 상황). 필요하면 503 등으로 매핑
+// 트랜잭션 시간 초과·연결 대기 초과(Prisma P2028)는 API에서 503 BUSY로 바꿈 (apps/web/lib/server/error-log.ts isDbBusy, #239)
 
 /**
  * 지금 비동기 흐름이 잠금 안인지 표시. 잠금 안에서 바깥 저장소를 실수로 쓰면

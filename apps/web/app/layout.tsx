@@ -6,6 +6,8 @@ import "./globals.css";
 export const metadata = {
   title: "SWAN — Study With AI Navigator",
   description: "시험기간 학습 계획 → 수행 → 기록 → 재계획",
+  // 카카오톡·게시판에 링크를 붙였을 때 보이는 미리보기
+  openGraph: { title: "SWAN — 시험기간 공부 계획", description: "강의계획서를 올리면 시험일까지 공부할 것을 나눠 시간표에 놓아 줘요.", siteName: "SWAN", locale: "ko_KR", type: "website" },
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
