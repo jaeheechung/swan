@@ -57,6 +57,7 @@ import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, study
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import { addDays, classBusyForPlanning, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
 import { calendarExclusionKey, parseFixedEventId } from "@/lib/shared/fixed-schedule";
+import { assertExamDateInRange } from "@/lib/shared/exam-range";
 import { EverytimeError, type EverytimeTimetable, fetchEverytimeTimetable, parseEverytimeUrl } from "./everytime";
 import {
   eventsToBusy,
@@ -400,6 +401,7 @@ export async function updateCourseAndReplan(
   patch: CourseUpdate,
   now: Date = new Date(),
 ): Promise<CourseChangeResult> {
+  assertExamDateInRange(patch.exam_date, now);
   return repo.runExclusive(ownerId, async (r) => {
     const { before, course, before_exam_end_at, exam_end_at } = await r.updateCourse(ownerId, courseId, patch);
     const affectsCourse = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
@@ -429,6 +431,7 @@ export interface CourseCreateResult {
  *  - 블록이 하나도 없으면(최초 계획 전) 재계획하지 않음 — 최초 계획이 종료 시각을 읽음
  */
 export async function createCourseAndReplan(repo: Repository, ownerId: string, input: CourseCreate, now: Date = new Date()): Promise<CourseCreateResult> {
+  assertExamDateInRange(input.exam_date, now);
   // 저장된 값(같은 순간의 UTC ISO)으로 응답 — 입력 문자열을 그대로 돌려주지 않음
   const exam_end_at = input.exam_end_at ? new Date(input.exam_end_at).toISOString() : null;
   if (exam_end_at === null) return { course: await repo.createCourse(ownerId, input), exam_end_at, replanned: false, schedule: null };
