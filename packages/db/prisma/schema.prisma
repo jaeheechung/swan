@@ -300,7 +300,7 @@ model ExternalSource {
 }
 
 /// 구현 가정(#168): 실라버스 업로드 파일의 메타데이터. 파일 내용은 Gemini에 보내 해석만 하고 저장하지 않음
-/// (최대 20MB·개인정보 — 다시 읽는 곳이 없음). sha256으로 같은 파일 재제출 여부만 확인할 수 있음
+/// (최대 4MB·개인정보 — 다시 읽는 곳이 없음). sha256으로 같은 파일 재제출 여부만 확인할 수 있음
 model ExternalSourceFile {
   source_id  String
   position   Int

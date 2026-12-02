@@ -668,7 +668,7 @@ describe("실제 실라버스 파일·텍스트 직접 해석 (#166)", () => {
     ["파일 6개", { files: Array.from({ length: 6 }, (_, i) => png(`p${i}.png`)) }, "최대 5개"],
     ["지원하지 않는 형식", { files: [{ name: "a.docx", mime_type: "application/msword", data: new Uint8Array([1]) }] }, "PDF·PNG·JPEG·WebP"],
     ["빈 파일", { files: [{ ...pdf(), data: new Uint8Array() }] }, "빈 파일"],
-    ["합계 20MB 초과", { files: [pdf("a.pdf", 11 * 1024 * 1024), pdf("b.pdf", 10 * 1024 * 1024)] }, "20MB"],
+    ["합계 4MB 초과", { files: [pdf("a.pdf", 3 * 1024 * 1024), pdf("b.pdf", 2 * 1024 * 1024)] }, "4MB"],
     ["시험범위 200자 초과", { files: [pdf()], exam_scope: "가".repeat(201) }, "200자"],
   ])("%s → 모델을 부르기 전에 입력 오류", async (_name, input, message) => {
     const { agent, calls } = agentWith(read("USER_INPUT"));

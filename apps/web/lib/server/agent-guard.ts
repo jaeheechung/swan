@@ -76,7 +76,7 @@ export interface AgentGuardOptions {
   log?: (line: string) => void;
 }
 
-type Recorder = Pick<Repository, "reserveAgentCall" | "finishAgentCall" | "countAgentCalls">;
+type Recorder = Pick<Repository, "reserveAgentCall" | "finishAgentCall" | "countAgentCalls" | "oldestAgentCallAt">;
 
 /** guardAgent가 돌려주는 에이전트: 원문 저장 같은 앞 작업 전에 상한만 미리 확인할 수 있음 */
 export interface GuardedAgent extends SwanAgent {
@@ -144,9 +144,12 @@ export function guardAgent(agent: SwanAgent, repo: Recorder, userId: string, opt
   guarded.assertAvailable = async (step) => {
     if (!llmSteps.has(step) || perHour <= 0) return;
     const started = now();
-    const used = await repo.countAgentCalls(userId, new Date(started.getTime() - HOUR_MS));
-    // 정확한 대기 시간은 예약 때 계산하므로 여기서는 보수적으로 1시간
-    if (used >= perHour) throw new AgentRateLimitError(HOUR_MS / 1000);
+    const since = new Date(started.getTime() - HOUR_MS);
+    const used = await repo.countAgentCalls(userId, since);
+    if (used < perHour) return;
+    // 예약(reserveAgentCall)과 같은 계산: 창 안의 가장 오래된 호출이 1시간을 벗어나면 한 건 자리가 남 (#234)
+    const oldest = await repo.oldestAgentCallAt(userId, since);
+    throw new AgentRateLimitError(retryAfter(new Date((oldest ?? started).getTime() + HOUR_MS)));
   };
   return guarded;
 }
