@@ -26,6 +26,8 @@ import {
   assertSourceReplaceable,
   type AvailabilityWindow,
   type CalendarBusyInterval,
+  type ClassSlot,
+  type TimetableSource,
   ConflictError,
   type ConflictPlan,
   type CourseUpdate,
@@ -51,6 +53,22 @@ import type { GuardedAgent } from "./agent-guard";
 import { recentStudyHistory } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
+import { addDays, classBusyForPlanning, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
+import { calendarExclusionKey, parseFixedEventId } from "@/lib/shared/fixed-schedule";
+import { EverytimeError, type EverytimeTimetable, fetchEverytimeTimetable, parseEverytimeUrl } from "./everytime";
+import {
+  eventsToBusy,
+  exchangeCode,
+  type GoogleCalendarStatus,
+  GoogleCalendarError,
+  type GoogleConfig,
+  googleConfig,
+  listPrimaryEvents,
+  refreshAccessToken,
+  revokeToken,
+  requireConfig,
+} from "./google-calendar";
+import { decryptToken, encryptToken } from "./token-crypto";
 import {
   buildOverview,
   buildScheduleView,
@@ -129,12 +147,12 @@ export interface ReplanInput {
  * - completedUnitIds: 첫 학습이 여러 블록(A1·A2)이면 모두 끝나야 완료
  * - estimatedMinutes: 처음 예상시간 × 잔여율 × 과목·활동별 실측 속도(F08 #185, studySpeedFactors — 기록이 없으면 1)
  * - 실행 중 배정과 캘린더 바쁜 시간(#93, listCalendarBusy)은 busy로, 날짜별 수동 불가 구간(#145)은 manualUnavailable로
- *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1).
+ *   넘겨 가용시간에서 뺌(스케줄러, 설계 정리 D1). 에브리타임 수업(#209)도 날짜로 펼쳐 busy로 넘김.
  *   실행 중 Task는 inProgressTasks로 선행조건에 남김
  */
 export async function loadReplanInput(r: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ReplanInput> {
   const nowIso = now.toISOString();
-  const [plan, meta, windows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples] = await Promise.all([
+  const [plan, meta, savedWindows, weekly, locked, activeSessions, completions, calendarBusy, manualUnavailable, history, speedSamples, classSlots, exclusions] = await Promise.all([
     r.loadPlanData(ownerId),
     r.listTaskMeta(ownerId),
     r.listAvailability(ownerId),
@@ -146,7 +164,15 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     r.listManualUnavailable(ownerId),
     recentStudyHistory(r, ownerId, now),
     r.listStudySpeedSamples(ownerId),
+    r.listClassSlots(ownerId),
+    r.listFixedExclusions(ownerId),
   ]);
+  // 에브리타임 수업(#209)은 매주 반복되는 고정 일정 — 어제 ~ 마지막 시험일로 펼쳐 busy로 넘김. 날짜별로 지운 수업(#212)은 뺌
+  const excludedClasses = new Set(exclusions.filter((x) => x.kind === "CLASS").map((x) => x.ref_key));
+  const classBusy = classBusyForPlanning(classSlots, nowIso, plan.courses.map((c) => c.exam_date), excludedClasses).map(({ start, end }) => ({ start, end }));
+  // 구현 가정(#212): 학생이 지운 고정 일정 구간은 "빈 공간" — 칠한 공부 시간 밖이어도 그 날짜의 가용시간으로 더함
+  //   (수업·약속 시간은 깨어 있는 시간이므로). 지난 구간은 스케줄러가 now로 자름
+  const windows = [...savedWindows, ...exclusions.map(({ start, end }) => ({ start, end }))];
   const weeklyWindows = weekly.map(toSchedulerWeekly);
 
   // 배정이 이미 끝났어도(추가시간) 세션이 실행 중이면 보호 (#70). 오래 방치된 세션은 보호하지 않음
@@ -176,7 +202,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     windows,
     weeklyWindows,
     // 실행 중 배정·배정 밖에서 공부 중인 시간(#70)과 캘린더 일정(#93)이 겹치는 부분은 공부 가능 구간이 아님
-    busy: [...locked, ...running.studying, ...calendarBusy],
+    busy: [...locked, ...running.studying, ...calendarBusy, ...classBusy],
     // 학생이 직접 입력한 날짜별 불가 구간(#145)도 공부 가능 구간에서 뺌 — 캘린더 연동 여부와 무관
     manualUnavailable,
     preservedStudyBlocks: [
@@ -268,7 +294,7 @@ async function applyCoreChoice(r: LockedRepository, ownerId: string, result: Sch
 
 /** 조회만 하므로 잠금 없음 (잠금 안에서 r로 불러도 됨) */
 export async function getScheduleView(repo: Repository | LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  const [plan, meta, windows, weekly, blocks, holds, marks, conflict] = await Promise.all([
+  const [plan, meta, savedWindows, weekly, blocks, holds, marks, conflict, exclusions] = await Promise.all([
     repo.loadPlanData(ownerId),
     repo.listTaskMeta(ownerId),
     repo.listAvailability(ownerId),
@@ -277,7 +303,10 @@ export async function getScheduleView(repo: Repository | LockedRepository, owner
     repo.listHoldCandidates(ownerId),
     repo.listReviewMarks(ownerId),
     repo.getCoreConflict(ownerId),
+    repo.listFixedExclusions(ownerId),
   ]);
+  // 재계획(loadReplanInput)과 같이 지운 고정 일정 구간(#212)도 공부 가능 구간으로 보여 줌
+  const windows = [...savedWindows, ...exclusions.map(({ start, end }) => ({ start, end }))];
   const nowIso = now.toISOString();
   const availability = listAvailableWindows({ windows, weeklyWindows: weekly.map(toSchedulerWeekly), courses: plan.courses }, nowIso);
   return buildScheduleView({ now: nowIso, plan, meta, availability, blocks, holds, marks, conflict });
@@ -718,9 +747,218 @@ export async function saveCalendarBusyAndReplan(
   now: Date = new Date(),
 ): Promise<{ busy: CalendarBusyInterval[]; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
-    const busy = await r.replaceCalendarBusy(ownerId, intervals);
+    const busy = await r.replaceCalendarBusy(ownerId, intervals, { now: now.toISOString() });
     return { busy, schedule: await replanLocked(r, ownerId, now) };
   });
+}
+
+// ───────────────────────── 에브리타임 수업 시간표 (#209) ─────────────────────────
+
+export interface TimetableResult {
+  source: TimetableSource | null;
+  slots: ClassSlot[];
+  schedule: ScheduleView;
+}
+
+/**
+ * 에브리타임 공개 시간표 URL → 수업 시간 교체 저장 → 재계획 (§4.5 트리거 "캘린더 일정 변경").
+ * 에브리타임 요청은 잠금 밖(느린 외부 호출이 다른 쓰기를 막지 않게), 저장과 재계획은 한 잠금 트랜잭션(#84).
+ * 학생이 칠한 공부 가능 시간은 그대로 — 수업은 재계획 때 busy로 빠짐(loadReplanInput).
+ * 구현 가정: 시간이 있는 수업이 하나도 없으면 지금 저장된 수업을 지우지 않고 400(NOT_FOUND)으로 알림.
+ */
+export async function importEverytimeAndReplan(
+  repo: Repository,
+  ownerId: string,
+  url: string,
+  now: Date = new Date(),
+  fetchTimetable: (identifier: string) => Promise<EverytimeTimetable> = fetchEverytimeTimetable,
+): Promise<TimetableResult> {
+  const identifier = parseEverytimeUrl(url);
+  const table = await fetchTimetable(identifier);
+  if (table.slots.length === 0) {
+    throw new EverytimeError("NOT_FOUND", "시간표에 요일·시간이 있는 수업이 없어요. 에브리타임에서 시간표를 확인해 주세요");
+  }
+  return repo.runExclusive(ownerId, async (r) => {
+    const saved = await r.replaceClassSlots(ownerId, table.slots, {
+      provider: "EVERYTIME",
+      url: `https://everytime.kr/@${identifier}`,
+      label: table.label,
+      imported_at: now.toISOString(),
+    });
+    return { ...saved, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+/** 시간표 연결 해제: 수업을 모두 지우고 재계획 (한 잠금 트랜잭션) */
+export async function clearTimetableAndReplan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<TimetableResult> {
+  return repo.runExclusive(ownerId, async (r) => {
+    const saved = await r.replaceClassSlots(ownerId, [], null);
+    return { ...saved, schedule: await replanLocked(r, ownerId, now) };
+  });
+}
+
+// ───────────────────────── Google 캘린더 연동 (#210) ─────────────────────────
+
+export interface GoogleDeps {
+  config?: GoogleConfig | null;
+  fetchImpl?: typeof fetch;
+}
+
+/** 연결 상태 (토큰 없이). configured: 서버에 OAuth 클라이언트가 설정됐는가 */
+export async function getGoogleCalendarStatus(repo: Repository | LockedRepository, ownerId: string, deps: GoogleDeps = {}): Promise<GoogleCalendarStatus> {
+  const config = deps.config === undefined ? googleConfig() : deps.config;
+  const [conn, busy] = await Promise.all([repo.getGoogleCalendarConnection(ownerId), repo.listCalendarBusy(ownerId)]);
+  return {
+    configured: config !== null,
+    connected: conn !== null,
+    email: conn?.email ?? null,
+    connected_at: conn?.connected_at ?? null,
+    last_synced_at: conn?.last_synced_at ?? null,
+    event_count: busy.filter((b) => b.event_key?.startsWith("google:")).length,
+  };
+}
+
+/**
+ * 동기화 범위: 어제(한국 날짜) 0시 ~ 마지막 시험일과 오늘+4주 중 늦은 날의 다음 날 0시.
+ * 구현 가정: 나중에 더 늦은 시험이 추가돼도 다시 동기화 전까지 4주 안의 일정은 막도록 최소 4주를 읽음
+ */
+export function calendarSyncRange(examDates: string[], now: Date): { timeMin: string; timeMax: string } {
+  const today = kstDate(now.toISOString());
+  const minEnd = addDays(today, 28);
+  const lastExam = examDates.length ? [...examDates].sort().at(-1)! : minEnd;
+  const last = lastExam > minEnd ? lastExam : minEnd;
+  return { timeMin: kstMinuteToIso(addDays(today, -1), 0), timeMax: kstMinuteToIso(addDays(last, 1), 0) };
+}
+
+export interface CalendarSyncResult {
+  status: GoogleCalendarStatus;
+  busy: CalendarBusyInterval[];
+  schedule: ScheduleView;
+}
+
+/**
+ * 캘린더 다시 동기화 → 재계획 (#210, §4.5 "캘린더 일정 변경"). 홈의 '캘린더 다시 동기화' 버튼과 연결 직후에 부름.
+ * 토큰 갱신·일정 읽기는 잠금 밖(느린 외부 호출), 바쁜 시간 교체 + 재계획은 한 잠금 트랜잭션(#84, saveCalendarBusyAndReplan과 같음).
+ * 연결이 없으면 409 NOT_CONNECTED, 권한이 취소·만료됐으면 401 AUTH_FAILED(저장된 일정은 그대로).
+ */
+export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: string, now: Date = new Date(), deps: GoogleDeps = {}): Promise<CalendarSyncResult> {
+  const config = deps.config ?? requireConfig();
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const conn = await repo.getGoogleCalendarConnection(ownerId);
+  if (!conn) throw new GoogleCalendarError("NOT_CONNECTED", "Google 캘린더가 연결되어 있지 않아요. 먼저 연결해 주세요");
+
+  // 토큰은 암호화해 저장(token-crypto.ts). 풀 수 없으면(키가 바뀜) 다시 연결하도록 안내
+  const refreshToken = decryptToken(conn.refresh_token, config.tokenKey);
+  if (!refreshToken) throw new GoogleCalendarError("AUTH_FAILED", "저장된 Google 연결 정보를 읽지 못했어요. 다시 연결해 주세요");
+  let accessToken = conn.access_token ? decryptToken(conn.access_token, config.tokenKey) : null;
+  if (!accessToken || !conn.access_expires_at || Date.parse(conn.access_expires_at) <= now.getTime()) {
+    const t = await refreshAccessToken(config, refreshToken, now, fetchImpl);
+    accessToken = t.access_token;
+    await repo.updateGoogleCalendarConnection(ownerId, {
+      access_token: encryptToken(t.access_token, config.tokenKey),
+      access_expires_at: t.access_expires_at,
+      // Google이 새 refresh_token을 주면(rotation) 바꿔 저장
+      ...(t.refresh_token ? { refresh_token: encryptToken(t.refresh_token, config.tokenKey) } : {}),
+    });
+  }
+  const courses = (await repo.loadPlanData(ownerId)).courses;
+  const { timeMin, timeMax } = calendarSyncRange(courses.map((c) => c.exam_date), now);
+  const events = eventsToBusy(await listPrimaryEvents(accessToken, timeMin, timeMax, fetchImpl));
+
+  return repo.runExclusive(ownerId, async (r) => {
+    // 주차 상세에서 지운 캘린더 일정(#212)은 다시 동기화해도 넣지 않음. 잠금 안에서 읽어, 동기화 중에 확정한 지우기도 반영.
+    // 키는 이벤트 키 + 시작 시각 — Google에서 시간을 옮긴 일정은 새 일정으로 보고 다시 막음
+    const dismissed = new Set((await r.listFixedExclusions(ownerId)).filter((x) => x.kind === "CALENDAR").map((x) => x.ref_key));
+    const intervals = events.filter((b) => !b.event_key || !dismissed.has(calendarExclusionKey(b.event_key, b.start)));
+    const busy = await r.replaceCalendarBusy(ownerId, intervals, { now: now.toISOString() });
+    await r.updateGoogleCalendarConnection(ownerId, { last_synced_at: now.toISOString() });
+    const schedule = await replanLocked(r, ownerId, now);
+    return { status: await getGoogleCalendarStatus(r, ownerId, { config }), busy, schedule };
+  });
+}
+
+/** 연결 결과: 연결(토큰 저장)은 됐는데 첫 동기화만 실패할 수 있음 — 그때 synced=false와 오류 코드 */
+export type GoogleConnectResult = (CalendarSyncResult & { synced: true }) | { synced: false; syncError: GoogleCalendarError; status: GoogleCalendarStatus };
+
+/**
+ * OAuth 콜백: code → 토큰 저장(암호화) → 바로 동기화·재계획.
+ * 토큰 교환이 실패하면 던짐(연결 안 됨). 저장 뒤 첫 동기화가 실패하면 연결은 남기고 synced=false로 알림
+ * (콜백이 "연결하지 못했어요" 대신 "연결됐지만 일정을 못 읽었어요"로 안내 — 다시 동기화로 회복).
+ */
+export async function connectGoogleCalendar(
+  repo: Repository,
+  ownerId: string,
+  code: string,
+  redirectUri: string,
+  now: Date = new Date(),
+  deps: GoogleDeps = {},
+): Promise<GoogleConnectResult> {
+  const config = deps.config ?? requireConfig();
+  const t = await exchangeCode(config, code, redirectUri, now, deps.fetchImpl ?? fetch);
+  await repo.saveGoogleCalendarConnection(ownerId, {
+    email: t.email,
+    access_token: encryptToken(t.access_token, config.tokenKey),
+    access_expires_at: t.access_expires_at,
+    refresh_token: t.refresh_token ? encryptToken(t.refresh_token, config.tokenKey) : null,
+    connected_at: now.toISOString(),
+  });
+  try {
+    return { ...(await syncGoogleCalendarAndReplan(repo, ownerId, now, { ...deps, config })), synced: true };
+  } catch (e) {
+    if (!(e instanceof GoogleCalendarError)) throw e;
+    return { synced: false, syncError: e, status: await getGoogleCalendarStatus(repo, ownerId, { config }) };
+  }
+}
+
+/**
+ * 연결 해제: 연결과 Google에서 읽은 일정을 지우고 재계획 (직접 넘긴 바쁜 시간도 함께 비움 — 캘린더 출처는 하나).
+ * Google 쪽 권한도 취소(revoke)함 — 잠금 밖, 실패해도 해제는 계속
+ */
+export async function disconnectGoogleCalendarAndReplan(repo: Repository, ownerId: string, now: Date = new Date(), deps: GoogleDeps = {}): Promise<{ schedule: ScheduleView; revoked: boolean }> {
+  const config = deps.config === undefined ? googleConfig() : deps.config;
+  const conn = await repo.getGoogleCalendarConnection(ownerId);
+  const token = conn && config ? decryptToken(conn.refresh_token, config.tokenKey) : null;
+  const revoked = token ? await revokeToken(token, deps.fetchImpl ?? fetch) : false;
+  return repo.runExclusive(ownerId, async (r) => {
+    await r.deleteGoogleCalendarConnection(ownerId);
+    await r.replaceCalendarBusy(ownerId, []);
+    return { schedule: await replanLocked(r, ownerId, now), revoked };
+  });
+}
+
+// ───────────────────────── 고정 일정 지우기 (#212) ─────────────────────────
+
+/**
+ * 주차 상세의 '지우기 → 선택 → 확정': 고른 고정 일정(수업은 그날 한 번, 캘린더 일정은 그 일정)을 지움.
+ * ids는 GET /api/fixed-schedule의 FixedEvent.id (class:<slot_id>:<날짜> · cal:<busy_id>). 형식이 틀리면 400, 없는 일정은 404.
+ * 지운 구간은 다음 재계획에서 빈 시간(가용시간)이 됨 — 재계획은 학생이 '리플래닝' 버튼으로 실행(#213), 여기서는 저장만.
+ */
+export async function removeFixedEvents(repo: Repository, ownerId: string, ids: string[], now: Date = new Date()): Promise<{ removed: number }> {
+  const classes: { slot_id: string; date: string; start: string; end: string }[] = [];
+  const calendarKeys: string[] = [];
+  const slots = new Map((await repo.listClassSlots(ownerId)).map((s) => [s.slot_id, s]));
+  for (const id of new Set(ids)) {
+    const p = parseFixedEventId(id);
+    if (!p) throw new BadFixedEventIdError(id);
+    if (p.kind === "CALENDAR") {
+      calendarKeys.push(p.key);
+      continue;
+    }
+    const slot = slots.get(p.slot_id);
+    if (!slot) throw new NotFoundError(`수업(${p.slot_id})을 찾을 수 없습니다`);
+    const [occ] = expandClasses([slot], p.date, p.date);
+    if (!occ) throw new NotFoundError(`${p.date}에는 ${slot.name} 수업이 없습니다`);
+    classes.push({ slot_id: slot.slot_id, date: p.date, start: occ.start, end: occ.end });
+  }
+  return repo.removeFixedEvents(ownerId, { classes, calendarKeys }, { now: now.toISOString() });
+}
+
+/** 고정 일정 키 형식이 틀림 → 400 */
+export class BadFixedEventIdError extends Error {
+  readonly code = "BAD_FIXED_EVENT_ID";
+  constructor(id: string) {
+    super(`고정 일정 키(${id})의 형식이 올바르지 않습니다`);
+  }
 }
 
 // ───────────────────────── 날짜별 수동 불가 구간 (#145) ─────────────────────────
