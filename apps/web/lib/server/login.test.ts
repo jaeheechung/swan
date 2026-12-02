@@ -143,6 +143,24 @@ describe.skipIf(!testDbUrl)("가입·로그인·세션 (테스트 DB)", () => {
     expect(await store.sessionUser(tokenHash(b.token), now)).not.toBeNull();
   });
 
+  it("콜백 성공: 세션 쿠키를 주고 시도 쿠키를 지운 뒤 가려던 화면으로", async () => {
+    for (const [k, v] of Object.entries({ ...PROD, DATABASE_URL: testDbUrl!, GOOGLE_CLIENT_ID: "cid", GOOGLE_CLIENT_SECRET: "secret", GOOGLE_REDIRECT_URI: "https://swan.example/api/calendar/google/callback" })) vi.stubEnv(k, v);
+    const { url, cookie } = startLogin(CONFIG, "http://x", { next: "/weeks", code: CODE }, PROD);
+    const q = new URL(url).searchParams;
+    vi.stubGlobal("fetch", async () => Response.json({ id_token: jwt(claims(q.get("nonce")!, { sub: "t-cb", exp: Date.now() / 1000 + 600 })) }));
+    try {
+      const res = await callback(new Request(`https://swan.example/api/auth/google/callback?code=c&state=${q.get("state")}`, { headers: { cookie: cookie.split(";")[0]! } }));
+      expect([res.status, res.headers.get("location")]).toEqual([303, "https://swan.example/weeks"]);
+      const set = res.headers.getSetCookie();
+      expect(set.find((c) => c.startsWith(ATTEMPT_COOKIE))).toContain("Max-Age=0");
+      const token = set.find((c) => c.startsWith("swan_session="))!.slice("swan_session=".length).split(";")[0]!;
+      expect(await store.sessionUser(tokenHash(token), new Date())).toMatchObject({ email: "me@example.com" });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("사용자 A의 과목은 사용자 B에게 보이지도 수정되지도 않는다 (#87)", async () => {
     const repo = createRepository(db);
     const [a, b] = [await enter(store, g("ua"), CODE, now, PROD), await enter(store, g("ub"), CODE, now, PROD)];

@@ -18,7 +18,7 @@ export const LOGIN_ERROR_TEXT: Record<LoginErrorCode, string> = {
   LOGIN_CANCELLED: "로그인을 취소했어요",
   GOOGLE_FAILED: "Google 로그인을 마치지 못했어요. 잠시 뒤 다시 시도해 주세요",
   SIGNUP_REQUIRED: "처음 오셨네요. 아래에 가입 코드를 적고 다시 눌러 주세요",
-  SIGNUP_CODE: "가입 코드가 맞지 않아요. 받은 코드를 확인해 주세요",
+  SIGNUP_CODE: "가입 코드가 맞지 않아요. 이미 가입했으면 칸을 비우고 다시 눌러 주세요",
   SIGNUP_CLOSED: "지금은 새 가입을 받지 않아요",
   SIGNUP_FULL: "정한 인원이 모두 차서 새 가입을 받지 않아요",
 };

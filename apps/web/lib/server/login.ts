@@ -13,7 +13,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { AccountStore, GoogleIdentity, LoginUser } from "@swan/db";
 import { z } from "zod";
-import { type LoginErrorCode, safeNext, SESSION_COOKIE } from "@/lib/shared/auth-rules";
+import { LOGIN_ERROR_TEXT, type LoginErrorCode, safeNext, SESSION_COOKIE } from "@/lib/shared/auth-rules";
 import { GOOGLE_AUTH_URL, GOOGLE_TOKEN_URL } from "./google-calendar";
 
 type Env = Record<string, string | undefined>;
@@ -77,7 +77,7 @@ export function checkSignupCode(given: string, env: Env = process.env): void {
   if (mode === "closed") throw new AuthError("SIGNUP_CLOSED", 403, "지금은 새 가입을 받지 않아요");
   if (!given) throw new AuthError("SIGNUP_REQUIRED", 403, "처음이면 가입 코드가 필요해요");
   // 길이가 달라도 같은 시간이 걸리게 해시끼리 비교
-  if (!timingSafeEqual(sha256(given), sha256(env["SWAN_SIGNUP_CODE"]!.trim()))) throw new AuthError("SIGNUP_CODE", 403, "가입 코드가 맞지 않아요. 받은 코드를 확인해 주세요");
+  if (!timingSafeEqual(sha256(given), sha256(env["SWAN_SIGNUP_CODE"]!.trim()))) throw new AuthError("SIGNUP_CODE", 403, LOGIN_ERROR_TEXT.SIGNUP_CODE);
 }
 
 // ───────────── 시작 ─────────────
