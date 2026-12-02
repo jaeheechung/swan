@@ -18,7 +18,7 @@ export const INITIAL_TASK_POLICY = Object.freeze({
   maxMinutes: 60,
   // 구현 가정(#90): 최초 과업의 예상시간은 10분 단위. 재계획 때 잔여분 올림은 스케줄러 담당.
   minuteStep: 10,
-  // 구현 가정(#227 선택지 C — 팀 결정 대기, #132·#184): 중단원 학습 기준 시간은 과목 중요도로 정한다(낮음 30 · 보통 40 · 높음 50분).
+  // 구현 가정(결정 #227 선택지 C, #132·#184): 중단원 학습 기준 시간은 과목 중요도로 정한다(낮음 30 · 보통 40 · 높음 50분).
   // 분량 근거가 있으면 학습 = 기준 × (단원 주 수 ÷ 과목 평균 주 수), 20~180분. 없으면 기준 그대로.
   // 복습 = 학습의 1/2, 20~60분. 예전(#184)에는 중요도와 관계없이 기준 60분이었다.
   learnMinutesByPriority: Object.freeze({ LOW: 30, NORMAL: 40, HIGH: 50 } as const),
@@ -209,7 +209,9 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
       const weeksOf = new Map(prefs.unit_workloads.map((w) => [w.unit_id, w.weeks]));
       const setMap = new Map(ctx.problemSets.map((p) => [p.problem_set_id, p]));
       const examSetIds = new Set(prefs.exam_set_ids);
-      const questionText = (qs: QuestionItem[]) => qs.map((q) => `${q.label}번`).join(", ");
+      // 문항 번호("3"·"5(a)"·"3장 2")에만 "번"을 붙인다. 직접 입력한 기출 조각("전체"·"1/2", #228)은 번호가 아니라 지침에서 뺀다
+      const isQuestionNumber = (label: string) => /^\d+(\([a-z0-9]+\)|[a-z])?$|\s\d+$/i.test(label);
+      const questionText = (qs: QuestionItem[]) => qs.filter((q) => isQuestionNumber(q.label)).map((q) => `${q.label}번`).join(", ");
       const reviewCountOf = (unitId: string) => unitPrefs.get(unitId)?.review_count ?? INTENSITY_REVIEW_COUNT[request.intensity];
 
       const add = (courseId: string, kind: PolicyKind, tier: Task["tier"],
@@ -297,7 +299,7 @@ export function createInitialTaskPreviewer(options: InitialTaskPreviewOptions = 
           const chunks = packQuestions(qs, questionMinutes);
           chunks.forEach((chunk, index) => {
             const t = add(course.course_id, "EXAM", "CORE", chunk.map((q) => ({ kind: "QUESTION", id: q.question_id })),
-              allUnitIds, `${set.label} 풀이${chunks.length > 1 ? ` ${index + 1}/${chunks.length}` : ""}: ${questionText(chunk)}`,
+              allUnitIds, `${set.label} 풀이${chunks.length > 1 ? ` ${index + 1}/${chunks.length}` : ""}${questionText(chunk) ? `: ${questionText(chunk)}` : ""}`,
               chunk.reduce((sum, q) => sum + questionMinutes(q), 0),
               "시험범위 전체의 첫 학습을 마친 뒤 기출문제를 풉니다.");
             groups.push({ task_id: t.task_id, kind: "EXAM", problem_set_id: set.problem_set_id });

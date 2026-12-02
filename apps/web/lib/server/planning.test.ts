@@ -8,6 +8,7 @@ import {
   ConflictError,
   CourseNotDeletableError,
   createPrismaClient,
+  ExamSetLockedError,
   createRepository,
   NotFoundError,
   PlanValidationError,
@@ -18,6 +19,12 @@ import {
 } from "@swan/db";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  addCourseExam,
+  examAsProblemSet,
+  examOptions,
+  listCourseExams,
+  removeCourseExam,
+  splitExamMinutes,
   buildInitialPlan,
   chooseCoreConflictOption,
   CoreConflictStaleError,
@@ -80,6 +87,67 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       { start: "2026-12-02T09:00:00Z", end: "2026-12-02T15:00:00Z" },
     ]);
     initial = await buildInitialPlan(repo, agent, OWNER, undefined, at("00:00"));
+  });
+
+  describe("기출 이름 직접 입력 (F03, #228)", () => {
+    const ruleAgent = withValidation(createRuleBasedAgent());
+    const scoped = async () => {
+      const c = await repo.createCourse(OWNER, { name: "인공지능", exam_date: "2026-12-18", priority_level: "NORMAL" });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: "Ch.1 탐색 ..." });
+      return c;
+    };
+
+    it("기출 이름(90분)만 적으면 과목 전체 중단원에 연결된 문항 조각 2개로 저장되고, 최초 계획에 기출문제풀이 과업 50+40분이 생긴다", async () => {
+      const c = await scoped();
+      const exam = await addCourseExam(repo, OWNER, c.course_id, { name: " 2025 기말고사 ", minutes: 90 });
+      expect(exam).toMatchObject({ course_id: c.course_id, label: "2025 기말고사", estimated_minutes: 90 });
+      expect(await listCourseExams(repo, OWNER, c.course_id)).toEqual([exam]);
+      const plan = await repo.loadPlanData(OWNER);
+      const chapterIds = new Set(plan.chapters.filter((ch) => ch.course_id === c.course_id).map((ch) => ch.chapter_id));
+      const unitIds = plan.units.filter((u) => chapterIds.has(u.chapter_id)).map((u) => u.unit_id);
+      const qs = plan.questions.filter((q) => q.problem_set_id === exam.problem_set_id);
+      expect(qs.map((q) => q.label).sort()).toEqual(["1/2", "2/2"]);
+      for (const q of qs) expect([...q.unit_ids].sort()).toEqual([...unitIds].sort());
+
+      await buildInitialPlan(repo, ruleAgent, OWNER, [c.course_id], at("00:00"));
+      const after = await repo.loadPlanData(OWNER);
+      const meta = new Map((await repo.listTaskMeta(OWNER)).map((m) => [m.task_id, m]));
+      const recall = after.tasks.filter((t) => t.course_id === c.course_id && t.activity === "RECALL");
+      expect(recall.map((t) => meta.get(t.task_id)!.estimated_minutes)).toEqual([50, 40]);
+      // 기출 조각 이름("1/2")에는 "번"을 붙이지 않음 — "2025 기말고사 풀이 1/2: 1/2번"이 아니라 "2025 기말고사 풀이 1/2"
+      expect(meta.get(recall[0]!.task_id)!.instruction_text).toBe("2025 기말고사 풀이 1/2");
+      const view = await getScheduleView(repo, OWNER, at("00:00"));
+      const block = view.blocks.find((b) => b.task_id === recall[0]!.task_id);
+      if (block) expect(block.task.scope_labels).toEqual(["2025 기말고사 1/2"]);
+      // 기출은 그 과목의 모든 중단원 학습 뒤 (#108)
+      for (const t of recall) expect([...t.required_unit_ids].sort()).toEqual([...unitIds].sort());
+    });
+
+    it("학습범위가 없으면 409, 계획이 이미 있는 과목이면 409(COURSE_HAS_BLOCKS)이고 아무것도 저장하지 않는다", async () => {
+      const empty = await repo.createCourse(OWNER, { name: "확률론", exam_date: "2026-12-18" });
+      await expect(addCourseExam(repo, OWNER, empty.course_id, { name: "기출" })).rejects.toBeInstanceOf(ConflictError);
+      const err = await addCourseExam(repo, OWNER, course.course_id, { name: "기출" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ExamSetLockedError);
+      expect((err as ExamSetLockedError).code).toBe("COURSE_HAS_BLOCKS");
+      expect(await repo.listExamSets(OWNER)).toEqual([]);
+    });
+
+    it("기출을 지우면 문항도 사라지고, 문제 목록(외부 AI)을 다시 내도 직접 넣은 기출은 남는다. 실라버스를 다시 내면 함께 지워진다", async () => {
+      const c = await scoped();
+      const keep = await addCourseExam(repo, OWNER, c.course_id, { name: "2024 기말" });
+      const gone = await addCourseExam(repo, OWNER, c.course_id, { name: "2023 기말", minutes: 30 });
+      await removeCourseExam(repo, OWNER, c.course_id, gone.problem_set_id);
+      await expect(removeCourseExam(repo, OWNER, c.course_id, gone.problem_set_id)).rejects.toBeInstanceOf(NotFoundError);
+      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "RECALL_PROBLEM_LIST", text: "연습문제 1-2번" });
+      await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "RECALL_PROBLEM_LIST", text: "연습문제 3-4번" });
+      expect((await listCourseExams(repo, OWNER, c.course_id)).map((e) => e.label)).toEqual([keep.label]);
+      const plan = await repo.loadPlanData(OWNER);
+      expect(plan.problemSets.filter((p) => p.course_id === c.course_id).length).toBeGreaterThan(1);
+      const again = await submitExternalSource(repo, agent, OWNER, { course_id: c.course_id, kind: "SYLLABUS", text: "Ch.2 다시 ..." });
+      expect(await listCourseExams(repo, OWNER, c.course_id)).toEqual([]);
+      // 기출 탭에서 다시 넣으라고 따로 알림
+      expect(again.warnings).toContainEqual(expect.stringContaining("직접 넣은 기출(2024 기말)도 옛 단원에 연결돼 있어 함께 지웠습니다"));
+    });
   });
 
   /** 잠금 안 저장소의 replaceSchedule을 처음 한 번만 실패시키는 저장소 (재계획 실패 주입) */
@@ -2041,5 +2109,43 @@ describe("실행 중 세션 보호 판정 (#70)", () => {
     expect(r.studying).toEqual([
       { task_id: "overtime", start: now.toISOString(), end: new Date(now.getTime() + RUNNING_SESSION_BUSY_MINUTES * 60_000).toISOString() },
     ]);
+  });
+});
+
+describe("기출 직접 입력 형식 (#228, DB 없음)", () => {
+  it("예상 시간 나누기: 60분 이하는 그대로, 넘으면 10분 단위로 고르게 (90 → 50+40, 180 → 60·60·60)", () => {
+    expect(splitExamMinutes(30)).toEqual([30]);
+    expect(splitExamMinutes(60)).toEqual([60]);
+    expect(splitExamMinutes(90)).toEqual([50, 40]);
+    expect(splitExamMinutes(130)).toEqual([50, 40, 40]);
+    expect(splitExamMinutes(180)).toEqual([60, 60, 60]);
+  });
+
+  it("기출 한 회분 = 문제 자료 1개 + 과목 전체 중단원에 연결된 문항 (공통 계약 그대로)", () => {
+    let n = 0;
+    const r = examAsProblemSet("c1", "2025 기말", 60, ["u1", "u2"], (p) => `${p}${++n}`);
+    expect(r.problemSet).toEqual({ problem_set_id: "ps1", course_id: "c1", label: "2025 기말", question_range_raw: "전체 · 60분" });
+    expect(r.questions).toEqual([{ question_id: "q2", problem_set_id: "ps1", label: "전체", unit_ids: ["u1", "u2"] }]);
+  });
+
+  it("최초 계획 옵션: 대상 과목의 기출만, 조각 순서대로 시간을 붙이고 형식이 다르면 기본 문항 시간", () => {
+    const ctx = {
+      problemSets: [{ problem_set_id: "ps1", course_id: "c1", label: "A", question_range_raw: "전체 · 90분" }, { problem_set_id: "ps2", course_id: "c1", label: "B", question_range_raw: "x" }],
+      questions: [
+        { question_id: "qb", problem_set_id: "ps1", label: "2/2", unit_ids: ["u1"] },
+        { question_id: "qa", problem_set_id: "ps1", label: "1/2", unit_ids: ["u1"] },
+        { question_id: "qc", problem_set_id: "ps2", label: "1", unit_ids: ["u1"] },
+      ],
+    };
+    const exams = [
+      { problem_set_id: "ps1", course_id: "c1", label: "A", estimated_minutes: 90 },
+      { problem_set_id: "ps2", course_id: "c1", label: "B", estimated_minutes: 120 },
+      { problem_set_id: "ps9", course_id: "c9", label: "다른 과목", estimated_minutes: 60 },
+    ];
+    expect(examOptions(ctx, exams)).toEqual({
+      exam_set_ids: ["ps1", "ps2"],
+      question_minutes: [{ question_id: "qa", estimated_minutes: 50 }, { question_id: "qb", estimated_minutes: 40 }],
+    });
+    expect(examOptions(ctx, [])).toEqual({});
   });
 });

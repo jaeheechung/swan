@@ -372,3 +372,14 @@ export const FixedEventExclusion = z.object({
   end: IsoDateTime,
 });
 export type FixedEventExclusion = z.infer<typeof FixedEventExclusion>;
+
+/**
+ * #228 기출로 지정한 문제 자료 (DB 전용 exam_set + 문제 자료 이름). 공통 계약이 아니다.
+ * estimated_minutes: 학생이 적은(또는 기본) 풀이 예상 시간, 10분 단위
+ */
+export interface ExamSetRecord {
+  problem_set_id: string;
+  course_id: string;
+  label: string;
+  estimated_minutes: number;
+}

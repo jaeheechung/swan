@@ -27,13 +27,14 @@ import type { ScheduleView } from "@/lib/server/views";
 import { Stone } from "../../stone";
 import SyllabusUpload, { isScopeWarning, type SyllabusLimits } from "./syllabus-upload";
 import { ScopeName } from "./scope-name";
+import ExamNames from "./exam-names";
 import { useCourseColor, useCourseColors } from "../../course-colors";
 import { CalendarPanel } from "../../calendar-sync";
 
 const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
   { kind: "SYLLABUS", title: "실라버스", hint: "실라버스 파일과 함께 다른 AI에 넣어 주세요" },
   { kind: "PSEUDO_SYLLABUS", title: "짭라버스", hint: "실라버스가 없으면 교안·학습 자료와 함께 넣어 주세요" },
-  { kind: "RECALL_PROBLEM_LIST", title: "문제 리스트", hint: "연습문제 자료와 함께 넣어 주세요 (실라버스를 먼저 내세요)" },
+  { kind: "RECALL_PROBLEM_LIST", title: "기출", hint: "연습문제 자료와 함께 넣어 주세요 (실라버스를 먼저 내세요)" },
 ];
 
 type CourseScope = { chapters: Chapter[]; units: StudyUnit[]; problemSets: ProblemSet[]; questions: QuestionItem[] };
@@ -382,6 +383,23 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
     });
   };
 
+  /** 외부 AI 프롬프트 복사 → 결과 붙여넣기 → 해석 (짭라버스, 그리고 #228 뒤로는 문제 목록의 고급 옵션) */
+  const pastePanel = (
+    <>
+      <p className="step-line">① 이 프롬프트를 복사해, {KINDS.find((k) => k.kind === kind)!.hint}</p>
+      <div className="prompt-box">
+        <pre>{prompts[kind]}</pre>
+        <button className="sm copy" onClick={() => void navigator.clipboard?.writeText(prompts[kind]).then(() => setMessage({ type: "ok", text: "프롬프트를 복사했어요" }))}>복사</button>
+      </div>
+      <p className="step-line">② 받은 결과를 그대로 붙여 넣어 주세요</p>
+      <textarea className="paste-box" value={texts[kind] ?? ""} onChange={(e) => setTexts({ ...texts, [kind]: e.target.value })} placeholder="외부 AI 결과 텍스트" />
+      <div className="row" style={{ marginTop: 12, gap: 14 }}>
+        <button className="primary" disabled={busy || !selected || !(texts[kind] ?? "").trim()} onClick={submitSource}>해석하기</button>
+        <span className="label">서비스 AI가 읽고, 저장 전에 형식을 확인해요</span>
+      </div>
+    </>
+  );
+
   return (
     <div className="page">
       <div className="steps">
@@ -506,7 +524,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
       {step === 2 && (
         <div className="two-col">
           <section>
-            <span className="label">{kind === "SYLLABUS" ? "강의계획서 올리기" : "외부 AI에게 맡기기"}</span>
+            <span className="label">{kind === "SYLLABUS" ? "강의계획서 올리기" : kind === "RECALL_PROBLEM_LIST" ? "기출 자료" : "외부 AI에게 맡기기"}</span>
             <div className="course-tabs">
               {courses.map((c) => (
                 <button key={c.course_id} className={`course-tab${c.course_id === selected ? " on" : ""}`} onClick={() => setSelected(c.course_id)}>
@@ -537,17 +555,18 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
               />
             ) : (
               <>
-                <p className="step-line">① 이 프롬프트를 복사해, {KINDS.find((k) => k.kind === kind)!.hint}</p>
-                <div className="prompt-box">
-                  <pre>{prompts[kind]}</pre>
-                  <button className="sm copy" onClick={() => void navigator.clipboard?.writeText(prompts[kind]).then(() => setMessage({ type: "ok", text: "프롬프트를 복사했어요" }))}>복사</button>
-                </div>
-                <p className="step-line">② 받은 결과를 그대로 붙여 넣어 주세요</p>
-                <textarea className="paste-box" value={texts[kind] ?? ""} onChange={(e) => setTexts({ ...texts, [kind]: e.target.value })} placeholder="외부 AI 결과 텍스트" />
-                <div className="row" style={{ marginTop: 12, gap: 14 }}>
-                  <button className="primary" disabled={busy || !selected || !(texts[kind] ?? "").trim()} onClick={submitSource}>해석하기</button>
-                  <span className="label">서비스 AI가 읽고, 저장 전에 형식을 확인해요</span>
-                </div>
+                {kind === "RECALL_PROBLEM_LIST" ? (
+                  <>
+                    <ExamNames key={selected} courseId={selected} onMessage={setMessage} />
+                    {/* #228: 문항별 단원 연결(외부 AI 결과 붙여넣기)은 고급 옵션으로 남김 — 연결한 문항은 단원 연습문제로 1차 복습 지침에 들어감 */}
+                    <details className="legacy-paste">
+                      <summary>외부 AI 문제 목록 붙여넣기 (문항마다 단원 연결 · 단원 연습문제용)</summary>
+                      {pastePanel}
+                    </details>
+                  </>
+                ) : (
+                  pastePanel
+                )}
               </>
             )}
           </section>
@@ -586,7 +605,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                 {r.problemSets?.map((ps) => (
                   <div key={ps.problem_set_id} className="chapter">
                     <strong>{ps.label}</strong> <span className="muted small">{ps.question_range_raw}</span>
-                    <div className="units">{r.questions?.filter((q) => q.problem_set_id === ps.problem_set_id).map((q) => <span key={q.question_id} className="unit">{q.label}번</span>)}</div>
+                    <div className="units">{r.questions?.filter((q) => q.problem_set_id === ps.problem_set_id).map((q) => <span key={q.question_id} className="unit">{q.label}{/^\d+(\([a-z0-9]+\)|[a-z])?$|\s\d+$/i.test(q.label) ? "번" : ""}</span>)}</div>
                   </div>
                 ))}
                 {r.warnings.map((w) => <p key={w} className="warn-text small"><i className="storm-dot" />{w}</p>)}

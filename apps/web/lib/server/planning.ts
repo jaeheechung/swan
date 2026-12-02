@@ -12,7 +12,7 @@
  *   구현 가정: 같은 사용자의 동시 요청은 병합하지 않고 직렬화 (§11 "중복 호출 병합" 미정) — 재계획은 코드라
  *   결정적이어서 순서대로 다시 해도 결과가 같음.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   DEFAULT_STUDY_INTENSITY,
   type ParseSyllabusResult,
@@ -33,6 +33,7 @@ import {
   type CourseCreate,
   type CourseUpdate,
   type ExternalSourceKind,
+  type ExamSetRecord,
   type LockedRepository,
   type ManualUnavailable,
   NotFoundError,
@@ -492,9 +493,82 @@ export async function deleteCourseScope(repo: Repository, ownerId: string, cours
   return { ...courseScopeOf(r.plan, courseId), removed: r.removed };
 }
 
+// ───────────────────────── F03 기출 이름 직접 입력 (#228) ─────────────────────────
+
+/** 구현 가정(#228): 예상 시간을 적지 않으면 기출 한 회분 60분, 적을 수 있는 범위 10~180분(10분 단위) */
+export const EXAM_DEFAULT_MINUTES = 60;
+export const EXAM_MAX_MINUTES = 180;
+const EXAM_PART_MAX = 60;
+
+/** 60분 넘는 기출은 10분 단위로 고르게 나눔 (최초 과업 정책의 학습 분할과 같은 방식 — 예: 90분 → 50+40) */
+export function splitExamMinutes(total: number): number[] {
+  const n = Math.ceil(total / EXAM_PART_MAX);
+  const slots = total / 10;
+  return Array.from({ length: n }, (_, i) => (Math.floor(slots / n) + (i < slots % n ? 1 : 0)) * 10);
+}
+
+/**
+ * 기출 이름 → 공통 계약 형식(ProblemSet + QuestionItem). 계약을 바꾸지 않으려고 기출 한 회분을
+ * "과목 전체 중단원에 연결된 문항"으로 표현한다(이슈 #228 고려할 점). 60분 넘으면 문항 조각 "1/2"·"2/2"로 나눔.
+ */
+export function examAsProblemSet(courseId: string, name: string, minutes: number, unitIds: string[], newId: (prefix: string) => string = (p) => `${p}_${randomUUID()}`) {
+  const parts = splitExamMinutes(minutes);
+  const problemSet: ProblemSet = { problem_set_id: newId("ps"), course_id: courseId, label: name, question_range_raw: `전체 · ${minutes}분` };
+  const questions: QuestionItem[] = parts.map((_, i) => ({
+    question_id: newId("q"),
+    problem_set_id: problemSet.problem_set_id,
+    label: parts.length > 1 ? `${i + 1}/${parts.length}` : "전체",
+    unit_ids: unitIds,
+  }));
+  return { problemSet, questions, parts };
+}
+
+/** 최초 계획에 넘길 기출 지정·문항 시간: 대상 과목의 기출만, 문항은 조각 순서대로 저장한 시간을 나눠 붙임 */
+export function examOptions(ctx: { problemSets: ProblemSet[]; questions: QuestionItem[] }, exams: ExamSetRecord[]): { exam_set_ids?: string[]; question_minutes?: { question_id: string; estimated_minutes: number }[] } {
+  const inCtx = exams.filter((e) => ctx.problemSets.some((p) => p.problem_set_id === e.problem_set_id));
+  if (!inCtx.length) return {};
+  const question_minutes = inCtx.flatMap((e) => {
+    const qs = ctx.questions.filter((q) => q.problem_set_id === e.problem_set_id);
+    const parts = splitExamMinutes(e.estimated_minutes);
+    // 조각 수가 맞지 않으면(직접 만든 형식이 아님) 정책 기본 문항 시간을 씀
+    if (qs.length !== parts.length) return [];
+    const order = (label: string) => (label === "전체" ? 1 : Number(label.split("/")[0]));
+    return [...qs].sort((a, b) => order(a.label) - order(b.label)).map((q, i) => ({ question_id: q.question_id, estimated_minutes: parts[i]! }));
+  });
+  return { exam_set_ids: inCtx.map((e) => e.problem_set_id), ...(question_minutes.length ? { question_minutes } : {}) };
+}
+
+/** 과목의 직접 입력한 기출 목록. 남의 과목이면 404 */
+export async function listCourseExams(repo: Repository, ownerId: string, courseId: string): Promise<ExamSetRecord[]> {
+  await repo.getCourse(ownerId, courseId);
+  return (await repo.listExamSets(ownerId)).filter((e) => e.course_id === courseId);
+}
+
+/**
+ * 기출 이름(+예상 시간)만 적어 저장 (#228). LLM을 쓰지 않음. 학습범위(중단원)가 먼저 있어야 함(409).
+ * 계획이 이미 있는 과목이면 409 (최초 계획에서만 기출 과업이 생김 — 구현 가정).
+ */
+export async function addCourseExam(repo: Repository, ownerId: string, courseId: string, input: { name: string; minutes?: number }): Promise<ExamSetRecord> {
+  await repo.getCourse(ownerId, courseId);
+  const plan = await repo.loadPlanData(ownerId);
+  const chapterIds = new Set(plan.chapters.filter((ch) => ch.course_id === courseId).map((ch) => ch.chapter_id));
+  const unitIds = plan.units.filter((u) => chapterIds.has(u.chapter_id)).sort((a, b) => a.display_order - b.display_order).map((u) => u.unit_id);
+  if (!unitIds.length) throw new ConflictError("학습범위가 없습니다. 실라버스(또는 짭라버스)를 먼저 올려 주세요");
+  const minutes = input.minutes ?? EXAM_DEFAULT_MINUTES;
+  const { problemSet, questions } = examAsProblemSet(courseId, input.name.trim(), minutes, unitIds);
+  return repo.addExamSet(ownerId, courseId, { problemSet, questions, estimated_minutes: minutes });
+}
+
+export async function removeCourseExam(repo: Repository, ownerId: string, courseId: string, problemSetId: string): Promise<ExamSetRecord> {
+  return repo.deleteExamSet(ownerId, courseId, problemSetId);
+}
+
 // ───────────────────────── F02·F03 외부 AI 텍스트 ─────────────────────────
 
 export const PROBLEM_LIST_REMOVED_WARNING = "이전 문제 목록은 옛 단원에 연결돼 있어 함께 지웠습니다. 문제 목록을 다시 제출하세요";
+/** #228: 실라버스를 다시 내면 직접 넣은 기출도 옛 단원을 가리켜 함께 지워짐 — 기출 탭에서 다시 넣으라고 알림 */
+export const examsRemovedWarning = (labels: string[]) =>
+  `직접 넣은 기출(${labels.join(", ")})도 옛 단원에 연결돼 있어 함께 지웠습니다. '기출' 탭에서 기출 이름을 다시 넣어 주세요`;
 export const EMPTY_RESULT_KEPT_WARNING = "해석 결과가 비어 있어 기존 자료를 그대로 두었습니다";
 
 export interface SourceSubmitResult {
@@ -603,7 +677,8 @@ export async function submitSyllabusUpload(
 async function prepareSourceReplacement(repo: Repository, ownerId: string, courseId: string, kind: ExternalSourceKind) {
   const course = await repo.getCourse(ownerId, courseId);
   const plan = await repo.loadPlanData(ownerId);
-  const { removed, kept } = splitForReplacement(plan, course.course_id, kind);
+  const examIds = new Set((await repo.listExamSets(ownerId)).filter((e) => e.course_id === course.course_id).map((e) => e.problem_set_id));
+  const { removed, kept } = splitForReplacement(plan, course.course_id, kind, examIds);
   if (hasReplacementTargets(removed)) assertSourceReplaceable(await repo.courseActivity(ownerId, course.course_id));
   return { course, ctx: contextOf(kept), removed };
 }
@@ -628,6 +703,7 @@ async function saveSyllabusResult(
   out: ParseSyllabusResult,
 ): Promise<SourceSubmitResult> {
   // 실라버스 직접 해석(readSyllabus)의 단원별 주 수(#191)도 함께 교체 저장 — 최초 계획에서 단원별 예상시간 근거로 씀
+  const examsBefore = (await repo.listExamSets(ownerId)).filter((e) => e.course_id === course.course_id);
   const res = await repo.replaceCourseSource(ownerId, course.course_id, {
     kind,
     chapters: out.chapters,
@@ -641,7 +717,8 @@ async function saveSyllabusResult(
     units: out.units,
     warnings: [
       ...out.warnings,
-      ...(res.removed.problem_sets > 0 ? [PROBLEM_LIST_REMOVED_WARNING] : []),
+      ...(res.removed.problem_sets > examsBefore.length ? [PROBLEM_LIST_REMOVED_WARNING] : []),
+      ...(examsBefore.length && res.removed.problem_sets > 0 ? [examsRemovedWarning(examsBefore.map((e) => e.label))] : []),
       ...(res.kept_existing ? [EMPTY_RESULT_KEPT_WARNING] : []),
     ],
     removed: res.removed,
@@ -691,9 +768,12 @@ export async function buildInitialPlan(
 
   const unitIds = new Set(ctx.units.map((u) => u.unit_id));
   const unit_workloads = (await repo.listUnitWorkloads(ownerId)).filter((w) => unitIds.has(w.unit_id));
+  // #228: 직접 입력한 기출만 기출문제풀이 과업이 됨 (문항 조각별 시간은 저장한 예상 시간을 나눈 값)
+  const exams = examOptions(ctx, await repo.listExamSets(ownerId));
   const out = await agent.buildInitialTasks(ctx, {
     intensity: options.intensity ?? DEFAULT_STUDY_INTENSITY,
     ...(unit_workloads.length ? { unit_workloads } : {}),
+    ...exams,
   });
 
   return repo.runExclusive(ownerId, async (r) => {

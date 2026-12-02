@@ -131,10 +131,24 @@ model ProblemSet {
 
   course     Course         @relation(fields: [course_id], references: [course_id], onDelete: Cascade)
   questions  QuestionItem[]
+  exam_set   ExamSet?
   created_at DateTime       @default(now()) @db.Timestamptz(3)
 
   @@index([course_id])
   @@map("problem_set")
+}
+
+/// #228 기출로 지정한 문제 자료 (#91 저장 위치). DB 전용 — 공통 계약 4번 ProblemSet은 그대로 두고 따로 둔다.
+/// 학생이 기출 이름만 직접 적으면 ProblemSet 1개 + 과목 전체 중단원에 연결된 문항(60분 이하 조각)으로 저장하고 여기에 표시한다.
+model ExamSet {
+  problem_set_id    String   @id
+  /// 학생이 적은(또는 기본) 풀이 예상 시간(분, 10분 단위). 최초 계획에서 문항별 시간으로 나눠 넘김
+  estimated_minutes Int
+
+  problem_set ProblemSet @relation(fields: [problem_set_id], references: [problem_set_id], onDelete: Cascade)
+  created_at  DateTime   @default(now()) @db.Timestamptz(3)
+
+  @@map("exam_set")
 }
 
 model QuestionItem {

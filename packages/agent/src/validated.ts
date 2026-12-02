@@ -236,8 +236,16 @@ export function withValidation(inner: SwanAgent): SwanAgent {
       if (!parsed.success) throw new AgentInputError(`학습 강도는 ${StudyIntensity.options.join(", ")} 중 하나여야 합니다`);
       const workloads = z.array(UnitWorkload).optional().safeParse(options?.unit_workloads);
       if (!workloads.success) throw new AgentInputError("단원 분량 근거 형식이 올바르지 않습니다");
+      // #228 기출 지정·문항 시간: 형식만 여기서 보고, 참조·10분 단위·60분 상한은 정책(validatePreferences)이 확인
+      const exams = z.object({
+        exam_set_ids: z.array(z.string().min(1)).optional(),
+        question_minutes: z.array(z.object({ question_id: z.string().min(1), estimated_minutes: z.number().int().positive() })).optional(),
+      }).safeParse({ exam_set_ids: options?.exam_set_ids, question_minutes: options?.question_minutes });
+      if (!exams.success) throw new AgentInputError("기출 지정 형식이 올바르지 않습니다");
       return checkTasks("buildInitialTasks", ctx, [], await inner.buildInitialTasks(ctx, {
         intensity: parsed.data, ...(workloads.data?.length ? { unit_workloads: workloads.data } : {}),
+        ...(exams.data.exam_set_ids?.length ? { exam_set_ids: exams.data.exam_set_ids } : {}),
+        ...(exams.data.question_minutes?.length ? { question_minutes: exams.data.question_minutes } : {}),
       }));
     },
   };

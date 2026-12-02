@@ -75,6 +75,22 @@ export class ScopeNotDeletableError extends ConflictError {
     );
   }
 }
+/**
+ * 기출 직접 입력·지우기 거부 (F03, #228) → API는 409, code를 그대로 응답 코드로 씀.
+ * 구현 가정: 최초 계획이 이미 있는 과목은 기출을 더하거나 지우지 않음 — 기출문제풀이 과업은 최초 계획에서만 생기므로.
+ */
+export class ExamSetLockedError extends ConflictError {
+  constructor(
+    public readonly code: "COURSE_HAS_RECORDS" | "COURSE_HAS_BLOCKS",
+    public readonly counts: CourseActivityCounts,
+  ) {
+    super(
+      code === "COURSE_HAS_RECORDS"
+        ? "실행 기록(타이머 세션·수행률)이 있는 과목은 기출을 바꿀 수 없습니다"
+        : "계획(블록)이 이미 있는 과목은 기출을 바꿀 수 없습니다",
+    );
+  }
+}
 /** 같은 request_id로 다른 내용이 옴 (409 REQUEST_ID_REUSED, 하루 정리 #88) — 새 요청 ID로 보내야 함 */
 export class RequestIdReusedError extends ConflictError {
   readonly code = "REQUEST_ID_REUSED" as const;

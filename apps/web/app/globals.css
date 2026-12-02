@@ -575,3 +575,12 @@ button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0
 .scope-x:hover:not(:disabled) { background: none; color: var(--storm-ink); }
 .scope-name.editing input { font: inherit; padding: 2px 6px; min-width: 8ch; width: auto; }
 @media (hover: none) { .scope-pencil { opacity: 1; } .scope-x { opacity: 1; } }
+/* 기출 이름 직접 입력 (#228) */
+.exam-names { margin-top: 12px; }
+.exam-list { list-style: none; margin: 12px 0; padding: 0; }
+.exam-list > li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1.5px dotted var(--hair); }
+.exam-list > li strong { flex: 1 1 auto; min-width: 0; }
+.exam-x { border: none; background: none; padding: 0 4px; line-height: 1; font-size: 1.1rem; color: var(--faint); cursor: pointer; }
+.exam-x:hover:not(:disabled) { background: none; color: var(--storm-ink); }
+.legacy-paste { margin-top: 24px; }
+.legacy-paste > summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; margin-bottom: 12px; }
