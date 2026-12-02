@@ -157,7 +157,6 @@ export interface GoogleEvent {
   attendees?: { self?: boolean; responseStatus?: string }[];
 }
 
-/** 일정 → 바쁜 구간. 빼는 것: 취소·종일·투명(바쁨 아님)·내가 거절한 일정, 시각이 뒤집힌 일정 */
 /** 저장 한도(title 500자, 저장소 CalendarBusyInput)에 맞춤 — 일정 하나 때문에 동기화 전체가 400이 되지 않게 (#240) */
 const TITLE_MAX = 500;
 /** 키는 저장 한도(500자)보다 짧게: 고정 일정 지우기 요청(#212)이 `cal:<키>`를 300자까지 받음 */
@@ -165,6 +164,7 @@ const KEY_MAX = 250;
 /** 한도를 넘는 이벤트 ID는 해시로 (같은 일정이면 다시 동기화해도 같은 키 → 지운 일정 기록 #212가 유지됨) */
 const eventKey = (id: string) => (id.length + "google:".length <= KEY_MAX ? `google:${id}` : `google:sha256:${createHash("sha256").update(id).digest("hex")}`);
 
+/** 일정 → 바쁜 구간. 빼는 것: 취소·종일·투명(바쁨 아님)·내가 거절한 일정, 시각이 뒤집힌 일정 */
 export function eventsToBusy(events: GoogleEvent[]): CalendarBusyInput[] {
   const out: CalendarBusyInput[] = [];
   for (const e of events) {

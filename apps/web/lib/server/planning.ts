@@ -1023,7 +1023,7 @@ export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: str
       access_expires_at: t.access_expires_at,
       // Google이 새 refresh_token을 주면(rotation) 바꿔 저장
       ...(t.refresh_token ? { refresh_token: encryptToken(t.refresh_token, config.tokenKey) } : {}),
-    });
+    }, conn.connected_at);
   }
   const courses = (await repo.loadPlanData(ownerId)).courses;
   const { timeMin, timeMax } = calendarSyncRange(courses.map((c) => c.exam_date), now);
