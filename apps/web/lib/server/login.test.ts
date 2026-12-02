@@ -1,36 +1,98 @@
-/** 가입·로그인 (#87): 비밀번호 해시, 가입 코드, 실패 잠금, 세션 (테스트 DB) */
-import { createAccountStore, createPrismaClient, createRepository, LoginIdTakenError, NotFoundError } from "@swan/db";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { AuthError, login, LOGIN_RULES, sessionCookie, signup, SignupBody, signupMode, tokenHash } from "./login";
-import { hashPassword, verifyPassword } from "./password";
+/** Google 로그인 (#261): 설정·시도 쿠키·id_token 확인, 가입 코드와 인원 상한, 세션 (일부는 테스트 DB) */
+import { createHash } from "node:crypto";
+import { createAccountStore, createPrismaClient, createRepository, NotFoundError } from "@swan/db";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { GET as callback } from "@/app/api/auth/google/callback/route";
+import { ATTEMPT_COOKIE, AuthError, checkSignupCode, enter, exchangeLoginCode, loginConfig, parseIdToken, readAttempt, sessionCookie, signupLimit, signupMode, startLogin, tokenHash } from "./login";
 
-describe("비밀번호·쿠키·가입 상태 (DB 없음)", () => {
-  it("같은 비밀번호도 해시가 다르고, 맞는 비밀번호만 통과한다", async () => {
-    const [a, b] = await Promise.all([hashPassword("비밀번호 1234"), hashPassword("비밀번호 1234")]);
-    expect(a).not.toBe(b);
-    expect(a).not.toContain("1234");
-    expect(await verifyPassword("비밀번호 1234", a)).toBe(true);
-    expect(await verifyPassword("비밀번호 1235", a)).toBe(false);
-    expect(await verifyPassword("x", "알 수 없는 형식")).toBe(false);
+const PROD = { NODE_ENV: "production", SWAN_SIGNUP_CODE: "beta-2026-code" };
+const CONFIG = { clientId: "cid", clientSecret: "secret", origin: "https://swan.example" };
+const now = new Date("2026-12-03T00:00:00Z");
+const codeOf = (p: Promise<unknown>) => p.then(() => "OK", (e: unknown) => (e as AuthError).code);
+const jwt = (payload: object) => `h.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.s`;
+const claims = (nonce: string, over: object = {}) => ({ iss: "https://accounts.google.com", aud: "cid", exp: now.getTime() / 1000 + 60, nonce, sub: "sub-1", email: "Me@Example.com", email_verified: true, ...over });
+
+describe("Google 로그인 (DB 없음)", () => {
+  it("설정: 운영은 GOOGLE_REDIRECT_URI의 출처를 쓰고 없으면 꺼짐. 캘린더 암호화 키가 없어도 로그인은 됨", () => {
+    const id = { GOOGLE_CLIENT_ID: "a", GOOGLE_CLIENT_SECRET: "b" };
+    expect(loginConfig({})).toBeNull();
+    expect(loginConfig({ ...id, NODE_ENV: "production" })).toBeNull();
+    expect(loginConfig({ ...id, NODE_ENV: "production", GOOGLE_REDIRECT_URI: "https://swan.example/api/calendar/google/callback" })?.origin).toBe("https://swan.example");
+    expect(loginConfig({ ...id, NODE_ENV: "development" })?.origin).toBeNull();
   });
 
-  it("쿠키는 HttpOnly·SameSite=Lax, 운영에서는 Secure", () => {
-    const c = sessionCookie("t", new Date("2027-01-01T00:00:00Z"), { NODE_ENV: "production" });
+  it("시작: 이메일 범위만 요청하고(심사·경고 없음), 시도 쿠키와 PKCE·state·nonce가 주소와 맞는다", () => {
+    const { url, cookie } = startLogin(CONFIG, "http://x", { next: "/weeks", code: "beta-2026-code" }, PROD);
+    const q = new URL(url).searchParams;
+    const a = readAttempt(cookie.slice(`${ATTEMPT_COOKIE}=`.length).split(";")[0])!;
+    expect(q.get("scope")).toBe("openid email");
+    expect(q.get("redirect_uri")).toBe("https://swan.example/api/auth/google/callback");
+    expect([q.get("state"), q.get("nonce"), q.get("code_challenge")]).toEqual([a.state, a.nonce, createHash("sha256").update(a.verifier).digest("base64url")]);
+    expect(a).toMatchObject({ next: "/weeks", code: "beta-2026-code" });
+    for (const x of ["HttpOnly", "SameSite=Lax", "Secure", "Path=/api/auth/google"]) expect(cookie).toContain(x);
+    // 다른 사이트로 돌려보내지 않고, 틀린 코드는 Google에 가기 전에 알림
+    expect(readAttempt(startLogin(CONFIG, "http://x", { next: "https://evil.example" }, PROD).cookie.split("=")[1]!.split(";")[0])!.next).toBe("/");
+    expect(() => startLogin(CONFIG, "http://x", { code: "wrong" }, PROD)).toThrow(AuthError);
+    for (const bad of [null, "", "%%%", Buffer.from("{}").toString("base64url")]) expect(readAttempt(bad)).toBeNull();
+  });
+
+  it("id_token: 우리 앱·이번 시도·유효 기간·확인된 이메일이 아니면 거부한다", () => {
+    const parse = (over: object) => parseIdToken(jwt(claims("n", over)), "cid", "n", now);
+    expect(parse({})).toEqual({ sub: "sub-1", email: "me@example.com" });
+    for (const over of [{ aud: "other" }, { nonce: "old" }, { exp: now.getTime() / 1000 }, { iss: "https://evil.example" }, { email_verified: false }, { sub: "" }]) expect(() => parse(over), JSON.stringify(over)).toThrow(AuthError);
+    for (const t of [undefined, "", "a.b.c"]) expect(() => parseIdToken(t, "cid", "n", now)).toThrow(AuthError);
+  });
+
+  it("code 교환: PKCE verifier를 보내고, 실패하면 GOOGLE_FAILED (비밀값·code는 로그에 없음)", async () => {
+    const a = { state: "s".repeat(20), nonce: "n".repeat(20), verifier: "v".repeat(43), next: "/", code: "" };
+    const ok = vi.fn(async (_u: unknown, init?: RequestInit) => (void init, Response.json({ id_token: jwt(claims(a.nonce)) })));
+    expect(await exchangeLoginCode(CONFIG, "http://x", "code-1", a, now, ok as unknown as typeof fetch)).toMatchObject({ sub: "sub-1" });
+    expect(String(ok.mock.calls[0]![1]!.body)).toContain(`code_verifier=${a.verifier}`);
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const bad = (async () => Response.json({ error: "invalid_client" }, { status: 401 })) as unknown as typeof fetch;
+    expect(await codeOf(exchangeLoginCode(CONFIG, "http://x", "code-1", a, now, bad))).toBe("GOOGLE_FAILED");
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/code-1|secret/);
+    log.mockRestore();
+  });
+
+  it("가입 코드·상한 설정: 운영에서 코드가 없거나 짧으면 닫고, 상한을 잘못 적으면 닫는다", () => {
+    expect(signupMode({ NODE_ENV: "production" })).toBe("closed");
+    expect(signupMode({ NODE_ENV: "production", SWAN_SIGNUP_CODE: "short" })).toBe("closed");
+    expect(signupMode(PROD)).toBe("code");
+    expect(signupMode({ NODE_ENV: "development" })).toBe("open");
+    expect(() => checkSignupCode("", PROD)).toThrow(expect.objectContaining({ code: "SIGNUP_REQUIRED" }));
+    expect([signupLimit({}), signupLimit({ SWAN_SIGNUP_LIMIT: "50" }), signupLimit({ SWAN_SIGNUP_LIMIT: "50명" })]).toEqual([null, 50, 0]);
+  });
+
+  it("세션 쿠키는 HttpOnly·SameSite=Lax, 운영에서는 Secure", () => {
+    const c = sessionCookie("t", new Date("2027-01-01T00:00:00Z"), PROD);
     for (const x of ["swan_session=t", "HttpOnly", "SameSite=Lax", "Secure", "Path=/"]) expect(c).toContain(x);
     expect(sessionCookie(null, null, {})).toContain("Max-Age=0");
   });
 
-  it("운영에서 가입 코드가 없거나 짧으면 가입을 닫는다", () => {
-    expect(signupMode({ NODE_ENV: "production" })).toBe("closed");
-    expect(signupMode({ NODE_ENV: "production", SWAN_SIGNUP_CODE: "short" })).toBe("closed");
-    expect(signupMode({ NODE_ENV: "production", SWAN_SIGNUP_CODE: "long-enough" })).toBe("code");
-    expect(signupMode({ NODE_ENV: "development" })).toBe("open");
-  });
-
-  it("아이디는 소문자로 맞추고 형식을 확인한다", () => {
-    expect(SignupBody.parse({ login_id: " Ramgi_01 ", password: "12345678" }).login_id).toBe("ramgi_01");
-    for (const login_id of ["abc", "한글아이디", "a b c d", "x".repeat(21)]) expect(SignupBody.safeParse({ login_id, password: "12345678" }).success, login_id).toBe(false);
-    expect(SignupBody.safeParse({ login_id: "ramgi", password: "1234567" }).success).toBe(false);
+  describe("콜백: 실패하면 로그인 화면으로 알리고 세션을 만들지 않는다", () => {
+    beforeEach(() => {
+      vi.stubEnv("GOOGLE_CLIENT_ID", "cid");
+      vi.stubEnv("GOOGLE_CLIENT_SECRET", "secret");
+      vi.stubEnv("GOOGLE_REDIRECT_URI", "https://swan.example/api/calendar/google/callback");
+    });
+    afterEach(() => vi.unstubAllEnvs());
+    const go = async (query: string, cookie?: string) => {
+      const res = await callback(new Request(`https://swan.example/api/auth/google/callback?${query}`, cookie ? { headers: { cookie } } : undefined));
+      expect(res.headers.get("set-cookie")).not.toContain("swan_session=");
+      return new URL(res.headers.get("location")!);
+    };
+    it.each(["", "state=x&code=y"])("시도 쿠키가 없음 (%s) → LOGIN_EXPIRED", async (q) => {
+      const u = await go(q);
+      expect([u.origin, u.pathname, u.searchParams.get("error")]).toEqual(["https://swan.example", "/login", "LOGIN_EXPIRED"]);
+    });
+    it("state가 다름 → LOGIN_EXPIRED, 사용자가 취소 → LOGIN_CANCELLED (가려던 화면은 유지)", async () => {
+      const { url, cookie } = startLogin(CONFIG, "http://x", { next: "/weeks" }, PROD);
+      const jar = cookie.split(";")[0]!;
+      expect((await go("state=다름&code=y", jar)).searchParams.get("error")).toBe("LOGIN_EXPIRED");
+      const u = await go(`state=${new URL(url).searchParams.get("state")}&error=access_denied`, jar);
+      expect([u.searchParams.get("error"), u.searchParams.get("next")]).toEqual(["LOGIN_CANCELLED", "/weeks"]);
+    });
   });
 });
 
@@ -39,72 +101,51 @@ const testDbUrl = process.env["TEST_DATABASE_URL"];
 describe.skipIf(!testDbUrl)("가입·로그인·세션 (테스트 DB)", () => {
   const db = createPrismaClient(testDbUrl);
   const store = createAccountStore(db);
-  const now = new Date("2026-12-02T00:00:00Z");
-  const later = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
-  const env = { NODE_ENV: "production", SWAN_SIGNUP_CODE: "beta-2026-code" };
-  const body = (login_id: string, code?: string) => ({ login_id, password: "correct-horse", code });
-  const codeOf = (p: Promise<unknown>) => p.then(() => "OK", (e: unknown) => (e as AuthError).code);
+  const g = (n: string, email = `${n}@example.com`) => ({ sub: `t-${n}`, email });
+  const CODE = "beta-2026-code";
 
   afterAll(() => db.$disconnect());
   beforeEach(async () => {
-    await db.appUser.deleteMany({ where: { credential: { login_id: { startsWith: "t87_" } } } });
+    await db.appUser.deleteMany({ where: { google_account: { isNot: null } } });
   });
 
-  it("가입 코드가 맞아야 가입되고, 가입하면 바로 로그인된 세션이 생긴다. DB에는 토큰·비밀번호 원문이 없다", async () => {
-    expect(await codeOf(signup(store, body("t87_a"), now, env))).toBe("SIGNUP_CODE");
-    expect(await codeOf(signup(store, body("t87_a", "wrong"), now, env))).toBe("SIGNUP_CODE");
-    expect(await codeOf(signup(store, body("t87_a", "x"), now, { NODE_ENV: "production" }))).toBe("SIGNUP_CLOSED");
-    const r = await signup(store, body("t87_a", "beta-2026-code"), now, env);
-    expect(await store.sessionUser(tokenHash(r.token), now)).toEqual({ user_id: r.user.user_id, login_id: "t87_a" });
-    const rows = JSON.stringify([await db.userCredential.findMany(), await db.loginSession.findMany()]);
-    expect(rows).not.toContain(r.token);
-    expect(rows).not.toContain("correct-horse");
+  it("처음이면 가입 코드가 필요하고, 다음부터는 코드 없이·이메일이 바뀌어도 같은 사람으로 들어온다", async () => {
+    expect(await codeOf(enter(store, g("a"), "", now, PROD))).toBe("SIGNUP_REQUIRED");
+    expect(await codeOf(enter(store, g("a"), "wrong", now, PROD))).toBe("SIGNUP_CODE");
+    const first = await enter(store, g("a"), CODE, now, PROD);
+    const again = await enter(store, g("a", "new@example.com"), "", now, { NODE_ENV: "production" }); // 가입이 닫힌 뒤에도
+    expect(again.user).toEqual({ user_id: first.user.user_id, email: "new@example.com" });
+    expect(await store.sessionUser(tokenHash(first.token), now)).toEqual(again.user);
+    // 이메일이 같아도 계정 번호가 다르면 다른 사람
+    expect((await enter(store, g("other", "new@example.com"), CODE, now, PROD)).user.user_id).not.toBe(first.user.user_id);
+    expect(JSON.stringify(await db.loginSession.findMany())).not.toContain(first.token);
   });
 
-  it("같은 아이디는 동시에 가입해도 하나만 된다", async () => {
-    const all = await Promise.allSettled([1, 2, 3].map(() => signup(store, body("t87_dup", "beta-2026-code"), now, env)));
-    expect(all.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    for (const r of all) if (r.status === "rejected") expect(r.reason).toBeInstanceOf(LoginIdTakenError);
-    expect(await db.userCredential.count({ where: { login_id: "t87_dup" } })).toBe(1);
+  it("인원 상한 3명: 10명이 동시에 와도 3명만 가입되고, 가입한 사람은 계속 로그인된다", async () => {
+    const env = { ...PROD, SWAN_SIGNUP_LIMIT: "3" };
+    const codes = await Promise.all(Array.from({ length: 10 }, (_, i) => codeOf(enter(store, g(`u${i}`), CODE, now, env))));
+    expect(codes.filter((c) => c === "OK")).toHaveLength(3);
+    expect(codes.filter((c) => c === "SIGNUP_FULL")).toHaveLength(7);
+    expect(await codeOf(enter(store, g(`u${codes.indexOf("OK")}`), "", now, env))).toBe("OK");
   });
 
-  it("없는 아이디와 틀린 비밀번호는 같은 응답. 10번 틀리면 맞는 비밀번호도 10분 동안 막히고, 지나면 풀린다", async () => {
-    await signup(store, body("t87_lock", "beta-2026-code"), now, env);
-    const wrong = { login_id: "t87_lock", password: "nope" };
-    const right = { login_id: "t87_lock", password: "correct-horse" };
-    expect(await codeOf(login(store, { login_id: "t87_none", password: "nope" }, now))).toBe("INVALID_LOGIN");
-    for (let i = 0; i < LOGIN_RULES.maxFailures; i++) expect(await codeOf(login(store, wrong, now))).toBe("INVALID_LOGIN");
-    const locked = await login(store, right, later(1)).catch((e: unknown) => e as AuthError);
-    expect(locked).toMatchObject({ code: "LOGIN_LOCKED", status: 429, retryAfterSeconds: 9 * 60 });
-    expect(await codeOf(login(store, right, later(11)))).toBe("OK");
-    // 성공하면 실패 횟수가 지워짐
-    expect((await db.userCredential.findUnique({ where: { login_id: "t87_lock" } }))!.failed_count).toBe(0);
+  it("같은 계정으로 동시에 두 번 가입해도 한 사람", async () => {
+    const r = await Promise.all([1, 2, 3].map(() => enter(store, g("dup"), CODE, now, PROD)));
+    expect(new Set(r.map((x) => x.user.user_id)).size).toBe(1);
+    expect(await store.count()).toBe(1);
   });
 
-  it("틀린 비밀번호를 동시에 40번 보내도 확인받는 시도는 10번뿐이고 나머지는 잠김 (#258 리뷰)", async () => {
-    await signup(store, body("t87_par", "beta-2026-code"), now, env);
-    const codes = await Promise.all(Array.from({ length: 40 }, () => codeOf(login(store, { login_id: "t87_par", password: "nope" }, now))));
-    expect(codes.filter((c) => c === "INVALID_LOGIN")).toHaveLength(LOGIN_RULES.maxFailures);
-    expect(codes.filter((c) => c === "LOGIN_LOCKED")).toHaveLength(30);
-  });
-
-  it("세션은 30일 뒤·로그아웃·비밀번호 재설정 뒤에 쓸 수 없다", async () => {
-    const a = await signup(store, body("t87_s", "beta-2026-code"), now, env);
-    expect(await store.sessionUser(tokenHash(a.token), later(30 * 24 * 60))).toBeNull();
-    const b = await login(store, { login_id: "t87_s", password: "correct-horse" }, now);
+  it("세션은 30일 뒤·로그아웃 뒤에 쓸 수 없고, 다른 기기 세션은 그대로다", async () => {
+    const [a, b] = [await enter(store, g("s"), CODE, now, PROD), await enter(store, g("s"), "", now, PROD)];
+    expect(await store.sessionUser(tokenHash(a.token), new Date(now.getTime() + 30 * 86_400_000))).toBeNull();
     await store.endSession(tokenHash(a.token));
     expect(await store.sessionUser(tokenHash(a.token), now)).toBeNull();
-    expect(await store.sessionUser(tokenHash(b.token), now)).not.toBeNull(); // 다른 기기는 그대로
-    await store.setPassword("t87_s", await hashPassword("new-password"));
-    expect(await store.sessionUser(tokenHash(b.token), now)).toBeNull();
-    expect(await codeOf(login(store, { login_id: "t87_s", password: "correct-horse" }, now))).toBe("INVALID_LOGIN");
-    expect(await codeOf(login(store, { login_id: "t87_s", password: "new-password" }, now))).toBe("OK");
-    await expect(store.setPassword("t87_none", "x")).rejects.toThrow(NotFoundError);
+    expect(await store.sessionUser(tokenHash(b.token), now)).not.toBeNull();
   });
 
-  it("사용자 A의 과목은 사용자 B에게 보이지도 수정되지도 않는다 (#87 완료 기준)", async () => {
+  it("사용자 A의 과목은 사용자 B에게 보이지도 수정되지도 않는다 (#87)", async () => {
     const repo = createRepository(db);
-    const [a, b] = [await signup(store, body("t87_ua", "beta-2026-code"), now, env), await signup(store, body("t87_ub", "beta-2026-code"), now, env)];
+    const [a, b] = [await enter(store, g("ua"), CODE, now, PROD), await enter(store, g("ub"), CODE, now, PROD)];
     const course = await repo.createCourse(a.user.user_id, { name: "금융공학", exam_date: "2026-12-21" });
     expect(await repo.listCourses(b.user.user_id)).toEqual([]);
     await expect(repo.updateCourse(b.user.user_id, course.course_id, { name: "x" })).rejects.toThrow(NotFoundError);

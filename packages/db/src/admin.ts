@@ -19,10 +19,11 @@ export interface ServerErrorInput {
 export const pseudonym = (userId: string) => `P-${createHash("sha256").update(userId).digest("hex").slice(0, 10)}`;
 
 export function createAdminStore(db: Db) {
-  const requireUser = async (loginId: string) => {
-    const cred = await db.userCredential.findUnique({ where: { login_id: loginId }, select: { user_id: true } });
-    if (!cred) throw new NotFoundError(`아이디(${loginId})를 찾을 수 없습니다`);
-    return cred.user_id;
+  const requireUser = async (email: string) => {
+    const rows = await db.googleAccount.findMany({ where: { email: email.trim().toLowerCase() }, select: { user_id: true } });
+    if (!rows.length) throw new NotFoundError(`이메일(${email})로 가입한 사람을 찾을 수 없습니다`);
+    if (rows.length > 1) throw new NotFoundError(`같은 이메일의 계정이 ${rows.length}개라 고를 수 없습니다`);
+    return rows[0]!.user_id;
   };
 
   return {
@@ -38,17 +39,17 @@ export function createAdminStore(db: Db) {
 
     /** 로그인 계정 목록 (데모 사용자 제외) */
     async listUsers() {
-      const rows = await db.userCredential.findMany({ orderBy: { created_at: "asc" }, select: { login_id: true, user_id: true, created_at: true, user: { select: { _count: { select: { courses: true, blocks: true } } } } } });
-      return rows.map((r) => ({ login_id: r.login_id, pseudonym: pseudonym(r.user_id), created_at: r.created_at, courses: r.user._count.courses, blocks: r.user._count.blocks }));
+      const rows = await db.googleAccount.findMany({ orderBy: { created_at: "asc" }, select: { email: true, user_id: true, created_at: true, user: { select: { _count: { select: { courses: true, blocks: true } } } } } });
+      return rows.map((r) => ({ email: r.email, pseudonym: pseudonym(r.user_id), created_at: r.created_at, courses: r.user._count.courses, blocks: r.user._count.blocks }));
     },
 
     /**
-     * 분석용 내보내기 (loginId를 주면 그 사람만). 아이디·비밀번호·세션·Google 토큰·시간표 주소는 어떤 경우에도 넣지 않음.
+     * 분석용 내보내기 (email을 주면 그 사람만). 이메일·Google 계정 번호·세션·Google 토큰·시간표 주소는 어떤 경우에도 넣지 않음.
      * withText=false면 자유 입력(다시 시작 메모·수행 메모·붙여넣은 원문·시험범위)도 뺌.
      */
-    async exportUsers(opts: { loginId?: string; withText?: boolean } = {}) {
+    async exportUsers(opts: { email?: string; withText?: boolean } = {}) {
       const text = opts.withText === true;
-      const ids = opts.loginId !== undefined ? [await requireUser(opts.loginId)] : (await db.userCredential.findMany({ select: { user_id: true }, orderBy: { created_at: "asc" } })).map((c) => c.user_id);
+      const ids = opts.email !== undefined ? [await requireUser(opts.email)] : (await db.googleAccount.findMany({ select: { user_id: true }, orderBy: { created_at: "asc" } })).map((c) => c.user_id);
       const users = [];
       for (const user_id of ids) {
         const ofTask = { task: { course: { owner_id: user_id } } };
@@ -80,8 +81,8 @@ export function createAdminStore(db: Db) {
     },
 
     /** 한 사람의 계정과 데이터를 모두 지움. 진행 중인 재계획과 겹치지 않게 소유자 잠금으로 학습 데이터부터 지움. 되돌릴 수 없음 */
-    async deleteUser(loginId: string): Promise<void> {
-      const user_id = await requireUser(loginId);
+    async deleteUser(email: string): Promise<void> {
+      const user_id = await requireUser(email);
       await createRepository(db).resetUserData(user_id);
       await db.$transaction([db.serverError.updateMany({ where: { user_id }, data: { user_id: null } }), db.appUser.delete({ where: { user_id } })]);
     },

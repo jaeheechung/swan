@@ -17,8 +17,8 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
   afterAll(() => db.$disconnect());
   beforeEach(async () => {
     await truncateAll(db);
-    a = (await accounts.create({ login_id: "user_a", password_hash: "SECRET-HASH" })).user_id;
-    b = (await accounts.create({ login_id: "user_b", password_hash: "SECRET-HASH" })).user_id;
+    a = (await accounts.create({ sub: "SECRET-SUB-A", email: "user_a@example.com" }, null))!.user_id;
+    b = (await accounts.create({ sub: "SECRET-SUB-B", email: "user_b@example.com" }, null))!.user_id;
     for (const [id, name] of [[a, "A과목"], [b, "B과목"]] as const) {
       const c = await repo.createCourse(id, { name, exam_date: "2026-12-21" });
       await repo.saveExternalSource(id, c.course_id, "SYLLABUS", `${name} 원문`);
@@ -27,8 +27,8 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
     await repo.saveGoogleCalendarConnection(a, { email: "a@example.com", refresh_token: "SECRET-TOKEN", access_token: "SECRET-ACCESS", access_expires_at: "2026-12-02T00:00:00Z", connected_at: "2026-12-01T00:00:00Z" });
   });
 
-  it("내보내기: 고른 사람만, 가명으로. 아이디·비밀번호·토큰은 없고 원문은 옵션을 줄 때만", async () => {
-    const one = await admin.exportUsers({ loginId: "user_a" });
+  it("내보내기: 고른 사람만, 가명으로. 이메일·계정 번호·토큰은 없고 원문은 옵션을 줄 때만", async () => {
+    const one = await admin.exportUsers({ email: "user_a@example.com" });
     expect(one.map((u) => u.user)).toEqual([pseudonym(a)]);
     const plain = JSON.stringify(await admin.exportUsers());
     expect(plain).toContain("A과목");
@@ -37,8 +37,8 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
     for (const s of [plain, full]) for (const secret of ["SECRET", "user_a", "a@example.com", a, b]) expect(s, secret).not.toContain(secret);
     expect(plain).not.toContain("원문");
     expect(full).toContain("A과목 원문");
-    // 빈 아이디를 "전체"로 보지 않음
-    for (const loginId of ["없음", ""]) await expect(admin.exportUsers({ loginId })).rejects.toThrow(NotFoundError);
+    // 빈 이메일을 "전체"로 보지 않음
+    for (const email of ["없음", ""]) await expect(admin.exportUsers({ email })).rejects.toThrow(NotFoundError);
   });
 
   it("LLM 사용량: 사용자·단계·한국 날짜별 호출·실패·토큰", async () => {
@@ -50,14 +50,14 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
 
   it("삭제: A의 계정·데이터만 사라지고 B는 그대로. 오류 기록은 남되 사용자 표시만 지움", async () => {
     await admin.recordServerError({ ref: "ABCD1234", method: "GET", route: "/api/x", status: 500, kind: "Error", user_id: a });
-    const before = JSON.stringify(await admin.exportUsers({ loginId: "user_b", withText: true }));
-    await admin.deleteUser("user_a");
-    expect((await admin.listUsers()).map((u) => u.login_id)).toEqual(["user_b"]);
-    expect(JSON.stringify(await admin.exportUsers({ loginId: "user_b", withText: true }))).toBe(before);
+    const before = JSON.stringify(await admin.exportUsers({ email: "user_b@example.com", withText: true }));
+    await admin.deleteUser("USER_A@example.com");
+    expect((await admin.listUsers()).map((u) => u.email)).toEqual(["user_b@example.com"]);
+    expect(JSON.stringify(await admin.exportUsers({ email: "user_b@example.com", withText: true }))).toBe(before);
     expect(await db.course.count({ where: { owner_id: a } })).toBe(0);
     expect(await db.googleCalendarConnection.count()).toBe(0);
     expect(await admin.listServerErrors()).toEqual([expect.objectContaining({ ref: "ABCD1234", user_id: null })]);
-    await expect(admin.deleteUser("user_a")).rejects.toThrow(NotFoundError);
+    await expect(admin.deleteUser("USER_A@example.com")).rejects.toThrow(NotFoundError);
   });
 
   it("상태 확인: 마지막 마이그레이션 이름을 돌려준다", async () => {
