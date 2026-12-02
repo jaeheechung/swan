@@ -23,7 +23,8 @@ describe("enum 일치", () => {
 
 describe("필드 일치 (DB 전용 열은 명시적으로만 허용)", () => {
   it("2번 Course", () => {
-    expect(without(keys(Prisma.CourseScalarFieldEnum), "owner_id", "created_at")).toEqual(keys(C.Course.shape));
+    // exam_end_at: 시험 종료 시각 (#146, DB 전용 · 공통 Course에는 없음)
+    expect(without(keys(Prisma.CourseScalarFieldEnum), "owner_id", "created_at", "exam_end_at")).toEqual(keys(C.Course.shape));
   });
 
   it("3번 Chapter / StudyUnit", () => {

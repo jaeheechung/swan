@@ -9,6 +9,13 @@ const calendar = [
 ];
 
 describe("buildFixedEvents", () => {
+  it("과목 시험일(당일 포함)부터 그 과목 수업은 전체 일정·주차 상세에 나오지 않는다 (#231)", () => {
+    const fin = { slot_id: "fin", name: "금융공학개론", place: null, weekday: 1, start_minute: 600, end_minute: 675 };
+    const eng = { slot_id: "eng", name: "중급영작문", place: null, weekday: 1, start_minute: 780, end_minute: 855 };
+    const out = buildFixedEvents({ classes: [fin, eng], calendar: [], from: "2026-12-14", to: "2026-12-27", courses: [{ name: "금융공학", exam_date: "2026-12-21" }] });
+    expect(out.map((e) => e.id)).toEqual(["class:fin:2026-12-14", "class:eng:2026-12-14", "class:eng:2026-12-21"]);
+  });
+
   it("수업을 날짜로 펼치고 기간 안 캘린더 일정과 시각 순으로 합친다", () => {
     const out = buildFixedEvents({ classes, calendar, from: "2026-11-30", to: "2026-12-06" });
     expect(out.map((e) => [e.kind, e.id, e.date, e.title])).toEqual([

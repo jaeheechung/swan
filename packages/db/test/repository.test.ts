@@ -14,6 +14,7 @@ import {
   type PlanAdditions,
   RequestIdReusedError,
   ReviewBlockError,
+  ScopeNotDeletableError,
   SourceNotReplaceableError,
 } from "../src/repository";
 import { CourseUpdate } from "../src/types";
@@ -526,6 +527,55 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     });
   });
 
+  describe("시험 종료 시각 (F01, #146 · DB 전용)", () => {
+    const END = "2026-12-10T15:15:00+09:00";
+    const END_UTC = "2026-12-10T06:15:00.000Z";
+
+    it("등록 때 저장 → 다시 조회 → 수정 → null로 지우기, 공통 Course 응답 모양은 그대로", async () => {
+      const c = await repo.createCourse(OWNER, { name: "인공지능", exam_date: "2026-12-10", exam_end_at: END });
+      expect(c).toEqual({ course_id: c.course_id, name: "인공지능", exam_date: "2026-12-10", priority_level: "NORMAL" });
+      // 종료 시각이 없는 과목(beforeEach의 금융공학)은 맵에 없음 — 예시 시각을 채우지 않음
+      expect(await repo.listExamEnds(OWNER)).toEqual({ [c.course_id]: END_UTC });
+
+      const r = await repo.updateCourse(OWNER, c.course_id, { exam_end_at: "2026-12-10T07:30:00Z" });
+      expect(r).toMatchObject({ before_exam_end_at: END_UTC, exam_end_at: "2026-12-10T07:30:00.000Z" });
+      expect(r.course).toEqual(c);
+      // 이름만 바꾸면 종료 시각은 그대로
+      expect((await repo.updateCourse(OWNER, c.course_id, { name: "AI" })).exam_end_at).toBe("2026-12-10T07:30:00.000Z");
+
+      const cleared = await repo.updateCourse(OWNER, c.course_id, { exam_end_at: null });
+      expect(cleared).toMatchObject({ before_exam_end_at: "2026-12-10T07:30:00.000Z", exam_end_at: null });
+      expect(await repo.listExamEnds(OWNER)).toEqual({});
+    });
+
+    it("시험일과 한국 시각 날짜가 다르거나 그날 0시 이하·시간대 없음이면 거부하고 저장하지 않는다", async () => {
+      for (const bad of ["2026-12-11T00:30:00+09:00", "2026-12-09T23:59:00+09:00", "2026-12-10T00:00:00+09:00", "2026-12-10T15:15:00"]) {
+        await expect(repo.createCourse(OWNER, { name: "x", exam_date: "2026-12-10", exam_end_at: bad })).rejects.toBeInstanceOf(z.ZodError);
+        await expect(repo.updateCourse(OWNER, course.course_id, { exam_end_at: bad })).rejects.toBeInstanceOf(z.ZodError);
+      }
+      // UTC로는 전날이어도 한국 시각으로 시험일이면 허용 (12/10 01:00 KST = 12/09 16:00Z)
+      await repo.updateCourse(OWNER, course.course_id, { exam_end_at: "2026-12-09T16:00:00Z" });
+      expect(await repo.listExamEnds(OWNER)).toEqual({ [course.course_id]: "2026-12-09T16:00:00.000Z" });
+      expect((await repo.listCourses(OWNER)).length).toBe(1);
+    });
+
+    it("시험일만 바꾸면 저장된 종료 시각과 어긋나 거부, 함께 보내거나 null로 지우면 통과", async () => {
+      await repo.updateCourse(OWNER, course.course_id, { exam_end_at: END });
+      await expect(repo.updateCourse(OWNER, course.course_id, { exam_date: "2026-12-11" })).rejects.toBeInstanceOf(z.ZodError);
+      expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
+      const moved = await repo.updateCourse(OWNER, course.course_id, { exam_date: "2026-12-11", exam_end_at: "2026-12-11T10:00:00+09:00" });
+      expect(moved).toMatchObject({ course: { exam_date: "2026-12-11" }, exam_end_at: "2026-12-11T01:00:00.000Z" });
+      const cleared = await repo.updateCourse(OWNER, course.course_id, { exam_date: "2026-12-12", exam_end_at: null });
+      expect(cleared).toMatchObject({ course: { exam_date: "2026-12-12" }, exam_end_at: null });
+    });
+
+    it("다른 사용자의 종료 시각은 보이지 않는다", async () => {
+      await repo.createCourse(OTHER, { name: "남의 과목", exam_date: "2026-12-10", exam_end_at: END });
+      expect(await repo.listExamEnds(OWNER)).toEqual({});
+      expect(Object.keys(await repo.listExamEnds(OTHER))).toHaveLength(1);
+    });
+  });
+
   describe("실라버스 파일 업로드 원본 (F02, #168)", () => {
     const pdf = { name: "강의계획서.pdf", mime_type: "application/pdf", size_bytes: 1234, sha256: "a".repeat(64) };
     const png = { name: "2쪽.png", mime_type: "image/png", size_bytes: 99, sha256: "b".repeat(64) };
@@ -776,6 +826,95 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       await repo.startSession(OWNER, { task_id: "t-learn", at: "2026-12-01T09:00:00Z" });
       await repo.submitProgress(OWNER, { request_id: "req-src-0002", task_id: "t-recall", session_id: null, progress_percent: 0 });
       expect(await repo.courseActivity(OWNER, course.course_id)).toEqual({ sessions: 1, progress_records: 1, tasks: 3 });
+    });
+  });
+
+  describe("학습범위 이름 바꾸기·지우기 (F02, #229)", () => {
+    /** 대단원 2개(ch1: u1·u2, ch2: u3) + 기출 문항 q1(u1만)·q2(u1·u3) — 블록 없음 */
+    const scope = (): PlanAdditions => ({
+      chapters: [
+        { chapter_id: "ch1", course_id: course.course_id, name: "Ch.3 파생상품" },
+        { chapter_id: "ch2", course_id: course.course_id, name: "AI 기반 품질관리" },
+      ],
+      units: [
+        { unit_id: "u1", chapter_id: "ch1", name: "바이노미얼 모델", display_order: 1 },
+        { unit_id: "u2", chapter_id: "ch1", name: "블랙-숄즈 모형", display_order: 2 },
+        { unit_id: "u3", chapter_id: "ch2", name: "AI 기반 품질관리", display_order: 3 },
+      ],
+      problemSets: [{ problem_set_id: "ps1", course_id: course.course_id, label: "2025년 기출", question_range_raw: "1-2" }],
+      questions: [
+        { question_id: "q1", problem_set_id: "ps1", label: "1", unit_ids: ["u1"] },
+        { question_id: "q2", problem_set_id: "ps1", label: "2", unit_ids: ["u1", "u3"] },
+      ],
+    });
+
+    it("대단원·중단원 이름을 바꿔도 ID·순서는 그대로다 (§8.3.3)", async () => {
+      await repo.savePlanAdditions(OWNER, scope());
+      await repo.renameScope(OWNER, course.course_id, { kind: "CHAPTER", id: "ch1", name: "  파생상품 가격결정 " });
+      const p = await repo.renameScope(OWNER, course.course_id, { kind: "UNIT", id: "u2", name: "Black-Scholes-Merton" });
+      expect(p.chapters.map((c) => [c.chapter_id, c.name])).toEqual([["ch1", "파생상품 가격결정"], ["ch2", "AI 기반 품질관리"]]);
+      expect(p.units.map((u) => [u.unit_id, u.name, u.display_order])).toEqual([["u1", "바이노미얼 모델", 1], ["u2", "Black-Scholes-Merton", 2], ["u3", "AI 기반 품질관리", 3]]);
+    });
+
+    it("계획이 있는 과목도 이름은 바꿀 수 있다 (ID가 그대로라 과업 참조가 깨지지 않음)", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      const p = await repo.renameScope(OWNER, course.course_id, { kind: "UNIT", id: "u1", name: "이항 모형" });
+      expect(p.units.find((u) => u.unit_id === "u1")!.name).toBe("이항 모형");
+      expect(p.tasks).toHaveLength(3);
+    });
+
+    it("빈 이름·다른 사용자·다른 과목·없는 행은 거부하고 아무것도 바뀌지 않는다", async () => {
+      await repo.savePlanAdditions(OWNER, scope());
+      const before = await repo.loadPlanData(OWNER);
+      const other = await repo.createCourse(OWNER, { name: "선형대수", exam_date: "2026-12-18" });
+      await expect(repo.renameScope(OWNER, course.course_id, { kind: "UNIT", id: "u1", name: "   " })).rejects.toThrow();
+      await expect(repo.renameScope(OTHER, course.course_id, { kind: "UNIT", id: "u1", name: "x" })).rejects.toThrow(NotFoundError);
+      await expect(repo.renameScope(OWNER, other.course_id, { kind: "CHAPTER", id: "ch1", name: "x" })).rejects.toThrow(NotFoundError);
+      await expect(repo.deleteScope(OWNER, other.course_id, { kind: "UNIT", id: "u1" })).rejects.toThrow(NotFoundError);
+      await expect(repo.deleteScope(OTHER, course.course_id, { kind: "CHAPTER", id: "ch1" })).rejects.toThrow(NotFoundError);
+      await expect(repo.deleteScope(OWNER, course.course_id, { kind: "UNIT", id: "u_없음" })).rejects.toThrow(NotFoundError);
+      const after = await repo.loadPlanData(OWNER);
+      expect({ ...after, courses: before.courses }).toEqual(before);
+    });
+
+    it("품질경영 \"AI 기반 품질관리\" 중단원을 지우면 빈 대단원도 사라지고, 그 단원에만 연결된 문항 링크만 빠진다", async () => {
+      await repo.savePlanAdditions(OWNER, scope());
+      const r = await repo.deleteScope(OWNER, course.course_id, { kind: "UNIT", id: "u3" });
+      expect(r.removed).toEqual({ chapters: 1, units: 1, questions: 0, problemSets: 0 });
+      expect(r.plan.chapters.map((c) => c.chapter_id)).toEqual(["ch1"]);
+      expect(r.plan.units.map((u) => u.unit_id)).toEqual(["u1", "u2"]);
+      expect(r.plan.questions.map((q) => [q.question_id, q.unit_ids])).toEqual([["q1", ["u1"]], ["q2", ["u1"]]]);
+    });
+
+    it("대단원을 지우면 그 안의 중단원도 지워지고, 지운 단원에만 연결된 문항과 문항이 없어진 문제 자료도 지워진다", async () => {
+      await repo.savePlanAdditions(OWNER, scope());
+      const r = await repo.deleteScope(OWNER, course.course_id, { kind: "CHAPTER", id: "ch1" });
+      expect(r.removed).toEqual({ chapters: 1, units: 2, questions: 1, problemSets: 0 });
+      expect(r.plan.units.map((u) => u.unit_id)).toEqual(["u3"]);
+      expect(r.plan.questions.map((q) => [q.question_id, q.unit_ids])).toEqual([["q2", ["u3"]]]);
+      const r2 = await repo.deleteScope(OWNER, course.course_id, { kind: "CHAPTER", id: "ch2" });
+      expect(r2.removed).toEqual({ chapters: 1, units: 1, questions: 1, problemSets: 1 });
+      expect(r2.plan.problemSets).toEqual([]);
+    });
+
+    it("계획(블록)이 있는 과목은 단원을 지울 수 없다 (409, 구현 가정) — 아무것도 바뀌지 않음", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      const before = await repo.loadPlanData(OWNER);
+      const err = await repo.deleteScope(OWNER, course.course_id, { kind: "UNIT", id: "u1" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ScopeNotDeletableError);
+      expect(err).toBeInstanceOf(ConflictError);
+      expect((err as ScopeNotDeletableError).code).toBe("COURSE_HAS_BLOCKS");
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
+    });
+
+    it("실행 기록이 있는 과목은 기록을 먼저 판정해 409(COURSE_HAS_RECORDS) — 아무것도 바뀌지 않음", async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+      await repo.submitProgress(OWNER, { request_id: "req-scope-0001", task_id: "t-recall", session_id: null, progress_percent: 30 });
+      const before = await repo.loadPlanData(OWNER);
+      const err = await repo.deleteScope(OWNER, course.course_id, { kind: "CHAPTER", id: "ch1" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ScopeNotDeletableError);
+      expect((err as ScopeNotDeletableError).code).toBe("COURSE_HAS_RECORDS");
+      expect(await repo.loadPlanData(OWNER)).toEqual(before);
     });
   });
 

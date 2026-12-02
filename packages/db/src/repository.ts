@@ -16,7 +16,6 @@ import { randomUUID } from "node:crypto";
 import {
   Chapter,
   Course,
-  CourseInput,
   type PlanData,
   ProblemSet,
   QuestionItem,
@@ -37,10 +36,12 @@ import {
   RepositoryError,
   RequestIdReusedError,
   ReviewBlockError,
+  ScopeNotDeletableError,
   SourceNotReplaceableError,
 } from "./errors";
 import { Prisma } from "./generated/prisma/client";
 import {
+  assertExamEndOnExamDate,
   fromIsoDate,
   iso,
   taskInclude,
@@ -65,6 +66,8 @@ import {
   toStudyUnit,
   toTask,
   toTaskPlanMeta,
+  toExamEnd,
+  toIsoDate,
 } from "./mappers";
 import { AGENT_CALL_LOCK_NAMESPACE, type ExclusiveOptions, lockContext, lockedTransaction, NESTED_LOCK_MESSAGE, type Tx } from "./lock";
 import { activeStudyIntervals, computeActiveSeconds, nextStatus } from "./timer";
@@ -83,6 +86,7 @@ import {
   type ConflictPlan,
   CoreConflictRecord,
   type CoreConflictChoice,
+  CourseCreate,
   CourseUpdate,
   type ExecutionSession,
   ExternalSourceKind,
@@ -211,6 +215,9 @@ export interface ReplaceScheduleInput {
 export interface CourseUpdateResult {
   before: Course;
   course: Course;
+  /** 시험 종료 시각 수정 전·후 (#146, DB 전용, UTC ISO 또는 null) */
+  before_exam_end_at: string | null;
+  exam_end_at: string | null;
 }
 
 /** 과목의 실행 기록·블록 수 (조회) */
@@ -506,8 +513,11 @@ function buildRepository(db: Db, scope: Scope) {
     },
 
     // ── 2번 Course (F01) ──
-    async createCourse(ownerId: string, input: CourseInput): Promise<Course> {
-      const parsed = CourseInput.parse(input);
+    /** 과목 등록. exam_end_at(#146)은 선택 — 시험일과 날짜가 맞지 않으면 ZodError(400). 응답은 공통 Course 그대로 */
+    async createCourse(ownerId: string, input: CourseCreate): Promise<Course> {
+      const parsed = CourseCreate.parse(input);
+      const examEnd = parsed.exam_end_at ? new Date(parsed.exam_end_at) : null;
+      assertExamEndOnExamDate(parsed.exam_date, examEnd);
       const row = await c.course.create({
         data: {
           course_id: newId("course"),
@@ -515,9 +525,23 @@ function buildRepository(db: Db, scope: Scope) {
           name: parsed.name,
           exam_date: fromIsoDate(parsed.exam_date),
           priority_level: parsed.priority_level,
+          exam_end_at: examEnd,
         },
       });
       return toCourse(row);
+    },
+
+    /**
+     * 과목별 시험 종료 시각 (#146): course_id → UTC ISO. 값이 있는 과목만 담음.
+     * 구현 가정(누락값 정책): 종료 시각이 없는 과목은 빠짐 → 스케줄러는 그 과목의 시험일 공용 차단을 만들지 않음(예시 시각을 넣지 않음).
+     */
+    async listExamEnds(ownerId: string): Promise<Record<string, string>> {
+      const rows = await c.course.findMany({
+        where: { owner_id: ownerId, exam_end_at: { not: null } },
+        select: { course_id: true, exam_end_at: true },
+        orderBy: { created_at: "asc" },
+      });
+      return Object.fromEntries(rows.map((r) => [r.course_id, r.exam_end_at!.toISOString()]));
     },
 
     async listCourses(ownerId: string): Promise<Course[]> {
@@ -541,15 +565,25 @@ function buildRepository(db: Db, scope: Scope) {
       return exclusive(ownerId, async (tx) => {
         const row = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
         if (!row) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        const examDate = p.exam_date !== undefined ? fromIsoDate(p.exam_date) : row.exam_date;
+        const examEnd = p.exam_end_at !== undefined ? (p.exam_end_at === null ? null : new Date(p.exam_end_at)) : row.exam_end_at;
+        // 시험일만 바꿔도 저장된 종료 시각이 새 시험일과 맞는지 확인 (#146)
+        assertExamEndOnExamDate(toIsoDate(examDate), examEnd);
         const updated = await tx.course.update({
           where: { course_id: courseId },
           data: {
             ...(p.name !== undefined ? { name: p.name } : {}),
-            ...(p.exam_date !== undefined ? { exam_date: fromIsoDate(p.exam_date) } : {}),
+            ...(p.exam_date !== undefined ? { exam_date: examDate } : {}),
             ...(p.priority_level !== undefined ? { priority_level: p.priority_level } : {}),
+            ...(p.exam_end_at !== undefined ? { exam_end_at: examEnd } : {}),
           },
         });
-        return { before: toCourse(row), course: toCourse(updated) };
+        return {
+          before: toCourse(row),
+          course: toCourse(updated),
+          before_exam_end_at: toExamEnd(row.exam_end_at),
+          exam_end_at: toExamEnd(updated.exam_end_at),
+        };
       });
     },
 
@@ -616,6 +650,22 @@ function buildRepository(db: Db, scope: Scope) {
         if (isPrismaCode(e, "P2003")) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
         throw e;
       }
+    },
+
+    /**
+     * 과목의 가장 최근 실라버스 계열 원본(#221 리뷰, #187 결정성): 같은 내용을 다시 올렸는지 확인하는 데 씀.
+     * 파일은 SHA-256만(올린 순서), 텍스트·시험범위는 저장된 값 그대로. 없으면 null
+     */
+    async latestSyllabusSource(
+      ownerId: string,
+      courseId: string,
+    ): Promise<{ kind: ExternalSourceKind; files: string[]; text: string | null; exam_scope: string | null } | null> {
+      const row = await c.externalSource.findFirst({
+        where: { course_id: courseId, course: { owner_id: ownerId }, kind: { in: ["SYLLABUS", "PSEUDO_SYLLABUS"] } },
+        orderBy: [{ created_at: "desc" }, { source_id: "desc" }],
+        include: { files: { orderBy: { position: "asc" } } },
+      });
+      return row ? { kind: row.kind, files: row.files.map((f) => f.sha256), text: row.raw_text, exam_scope: row.exam_scope } : null;
     },
 
     /** 과목의 실행 기록·블록 수 (조회, 잠금 없음 — 자료 재제출의 잠금 밖 빠른 확인용). 다른 사용자·없는 과목은 NotFoundError */
@@ -698,11 +748,81 @@ function buildRepository(db: Db, scope: Scope) {
       });
     },
 
+    /**
+     * 대단원·중단원 이름 바꾸기 (F02, #229). ID·순서는 그대로 — 과업 이름(scope_labels)은 단원 이름에서 다시 만들어지므로 함께 바뀜.
+     * 다른 사용자·다른 과목의 행이면 404. 블록·실행 기록이 있어도 허용(참조 ID가 바뀌지 않음).
+     */
+    async renameScope(ownerId: string, courseId: string, input: { kind: "CHAPTER" | "UNIT"; id: string; name: string }): Promise<PlanData> {
+      const name = z.string().trim().min(1, "이름이 비어 있습니다").max(200, "이름은 200자 이하로 적어 주세요").parse(input.name);
+      return exclusive(ownerId, async (tx) => {
+        if (input.kind === "CHAPTER") {
+          const { count } = await tx.chapter.updateMany({ where: { chapter_id: input.id, course_id: courseId, course: { owner_id: ownerId } }, data: { name } });
+          if (count !== 1) throw new NotFoundError(`대단원(${input.id})을 찾을 수 없습니다`);
+        } else {
+          const { count } = await tx.studyUnit.updateMany({ where: { unit_id: input.id, chapter: { course_id: courseId, course: { owner_id: ownerId } } }, data: { name } });
+          if (count !== 1) throw new NotFoundError(`중단원(${input.id})을 찾을 수 없습니다`);
+        }
+        return loadPlanDataWith(tx, ownerId);
+      });
+    },
+
+    /**
+     * 대단원·중단원 지우기 (F02, #229). 대단원을 지우면 그 안의 중단원도 함께.
+     *  - 블록·실행 기록이 있는 과목이면 409(ScopeNotDeletableError) — 구현 가정, 이슈 #229 제안
+     *  - 지운 중단원에만 연결된 문항은 함께 지우고(문항의 unit_ids는 1개 이상), 문항이 모두 사라진 문제 자료도 지움
+     *  - 중단원이 모두 사라진 대단원도 지움
+     *  - 남는 계획에 validatePlanData를 돌려 통과할 때만 씀
+     */
+    async deleteScope(ownerId: string, courseId: string, input: { kind: "CHAPTER" | "UNIT"; id: string }): Promise<{ removed: { chapters: number; units: number; questions: number; problemSets: number }; plan: PlanData }> {
+      return exclusive(ownerId, async (tx) => {
+        const course = await tx.course.findFirst({ where: { course_id: courseId, owner_id: ownerId } });
+        if (!course) throw new NotFoundError(`과목(${courseId})을 찾을 수 없습니다`);
+        const plan = await loadPlanDataWith(tx, ownerId);
+        const courseChapters = new Set(plan.chapters.filter((ch) => ch.course_id === courseId).map((ch) => ch.chapter_id));
+        const target = input.kind === "CHAPTER"
+          ? plan.chapters.find((ch) => ch.chapter_id === input.id && courseChapters.has(ch.chapter_id))
+          : plan.units.find((u) => u.unit_id === input.id && courseChapters.has(u.chapter_id));
+        if (!target) throw new NotFoundError(`${input.kind === "CHAPTER" ? "대단원" : "중단원"}(${input.id})을 찾을 수 없습니다`);
+        const activity = await courseActivityWith(tx, courseId);
+        if (activity.sessions + activity.progress_records > 0) throw new ScopeNotDeletableError("COURSE_HAS_RECORDS", activity);
+        if (activity.tasks > 0) throw new ScopeNotDeletableError("COURSE_HAS_BLOCKS", activity);
+
+        const unitIds = new Set(input.kind === "CHAPTER" ? plan.units.filter((u) => u.chapter_id === input.id).map((u) => u.unit_id) : [input.id]);
+        const units = plan.units.filter((u) => !unitIds.has(u.unit_id));
+        const emptyChapters = new Set(
+          plan.chapters.filter((ch) => courseChapters.has(ch.chapter_id) && (ch.chapter_id === input.id || !units.some((u) => u.chapter_id === ch.chapter_id))).map((ch) => ch.chapter_id),
+        );
+        const questions = plan.questions
+          .map((q) => ({ ...q, unit_ids: q.unit_ids.filter((id) => !unitIds.has(id)) }))
+          .filter((q) => q.unit_ids.length > 0);
+        const goneQuestions = plan.questions.filter((q) => !questions.some((k) => k.question_id === q.question_id)).map((q) => q.question_id);
+        const problemSets = plan.problemSets.filter((p) => p.course_id !== courseId || questions.some((q) => q.problem_set_id === p.problem_set_id));
+        const goneSets = plan.problemSets.filter((p) => !problemSets.includes(p)).map((p) => p.problem_set_id);
+        const issues = validatePlanData({ ...plan, chapters: plan.chapters.filter((ch) => !emptyChapters.has(ch.chapter_id)), units, questions, problemSets });
+        if (issues.length > 0) throw new PlanValidationError(issues);
+
+        // 단원을 지우면 문항-단원 링크·분량 근거는 연쇄 삭제됨. 링크가 0개가 될 문항은 먼저 지움
+        if (goneSets.length) await tx.problemSet.deleteMany({ where: { problem_set_id: { in: goneSets } } });
+        if (goneQuestions.length) await tx.questionItem.deleteMany({ where: { question_id: { in: goneQuestions } } });
+        await tx.studyUnit.deleteMany({ where: { unit_id: { in: [...unitIds] } } });
+        if (emptyChapters.size) await tx.chapter.deleteMany({ where: { chapter_id: { in: [...emptyChapters] } } });
+        return {
+          removed: { chapters: emptyChapters.size, units: unitIds.size, questions: goneQuestions.length, problemSets: goneSets.length },
+          plan: await loadPlanDataWith(tx, ownerId),
+        };
+      });
+    },
+
     // ── 3·4·7번 계획 데이터 ──
     loadPlanData: (ownerId: string) => inTx((tx) => loadPlanDataWith(tx, ownerId)),
 
     async courseHasTasks(ownerId: string, courseId: string): Promise<boolean> {
       return (await c.task.count({ where: { course_id: courseId, ...courseWhere(ownerId) } })) > 0;
+    },
+
+    /** 이 사용자의 과목 중 하나라도 블록(Task)이 있는지 — 시험 종료 시각(#146)처럼 모든 과목의 배정에 영향을 주는 변경용 */
+    async hasAnyTasks(ownerId: string): Promise<boolean> {
+      return (await c.task.count({ where: courseWhere(ownerId) })) > 0;
     },
 
     /**
