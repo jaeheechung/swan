@@ -80,10 +80,10 @@ describe("요청 스키마 (AvailabilityUpdate)", () => {
     expect(r.error!.issues[0]!.message).toContain("24:00");
   });
 
-  it("weekly는 최대 28개", () => {
+  it("weekly는 최대 168개 (30분 칸을 가장 잘게 칠한 한 주)", () => {
     const s = { weekday: "MON", start: "19:00", end: "22:00" };
-    expect(ok({ weekly: Array.from({ length: 28 }, () => s) })).toBe(true);
-    expect(ok({ weekly: Array.from({ length: 29 }, () => s) })).toBe(false);
+    expect(ok({ weekly: Array.from({ length: 168 }, () => s) })).toBe(true);
+    expect(ok({ weekly: Array.from({ length: 169 }, () => s) })).toBe(false);
   });
 });
 

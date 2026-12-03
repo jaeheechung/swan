@@ -34,8 +34,8 @@ export const DateWindow = z
   .object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) })
   .refine((w) => new Date(w.start) < new Date(w.end), "시작 시각이 종료 시각보다 빨라야 합니다");
 
-/** 구현 가정: 주간 패턴은 최대 28개 (하루 4구간 × 7일) */
-export const WEEKLY_MAX_SLOTS = 28;
+/** 구현 가정: 주간 패턴은 최대 168개 — 화면의 30분 칸을 한 칸씩 걸러 칠한 경우 (하루 24구간 × 7일, #263) */
+export const WEEKLY_MAX_SLOTS = 168;
 /** 구현 가정: 날짜 구간 직접 입력은 한 번에 최대 500개 (기존 상한 그대로) */
 export const WINDOWS_MAX = 500;
 

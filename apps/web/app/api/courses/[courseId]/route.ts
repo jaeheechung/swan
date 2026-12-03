@@ -2,6 +2,7 @@
 //   → { course, exam_start_at, exam_end_at, replanned, schedule } / DELETE /api/courses/:courseId → { course, replanned, schedule }
 // (DELETE의 course는 지운 과목)
 // 시험일·중요도가 실제로 바뀌고 그 과목에 블록이 있으면 재계획, 이름만 바꾸면 재계획 없음(배정 ID 그대로)
+// 단 이름·시험일 변경이나 삭제로 에브리타임 수업이 바쁜 시간인 기간이 달라지면(#264) 어느 과목에든 블록이 있을 때 재계획
 // 시험 종료 시각(#146)이 바뀌면 사용자의 어느 과목에든 블록이 있을 때 재계획 (시험일 공용 가용시간이 바뀜)
 // 구현 가정: 보낸 필드만 수정(기본값 미적용), 빈 본문·알 수 없는 키·null은 400 (CourseUpdate). exam_start_at·exam_end_at만 null 허용(지우기).
 //   종료 시각의 한국 시각 날짜가 (바뀐) 시험일과 다르면 400 — 시험일만 바꿀 때 저장된 종료 시각이 어긋나도 400

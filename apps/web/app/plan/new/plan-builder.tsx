@@ -10,6 +10,8 @@ import { type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText } from "@/lib/client/api";
 import { type ExamTimes, examTimeBody, examTimeProblem, formatExamTimes, NO_TIMES, toExamTimes } from "@/lib/shared/exam-time";
 import { examDateRange } from "@/lib/shared/exam-range";
+import { emptyWeek, runsOf, SLOT_MIN, SLOTS, slotTime, toSlot, type Week, weekFromWeekly, weeklyFromWeek } from "@/lib/shared/week-grid";
+import type { WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
   daysBetween,
   formatDayKey,
@@ -54,10 +56,6 @@ type SourceResult = {
 
 const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
 const PRIORITY_SIZE: Record<PriorityLevel, number> = { HIGH: 38, NORMAL: 31, LOW: 25 };
-// 구현 가정: 가용시간은 30분 단위로 받음 (하루 48칸)
-const SLOTS = 48;
-const SLOT_MIN = 30;
-type Week = boolean[][]; // [요일 0=월][30분 칸 0~47]
 /** 에브리타임에서 불러온 매주 수업 (#209). weekday 0=일요일, 자정부터 분 */
 type ClassSlot = { slot_id: string; name: string; place: string | null; weekday: number; start_minute: number; end_minute: number };
 type TimetableSource = { provider: "EVERYTIME"; url: string; label: string | null; imported_at: string };
@@ -67,30 +65,13 @@ const classCol = (weekday: number) => (weekday + 6) % 7;
 const cellInClass = (classes: ClassSlot[], d: number, h: number) =>
   classes.some((c) => classCol(c.weekday) === d && c.start_minute < (h + 1) * SLOT_MIN && h * SLOT_MIN < c.end_minute);
 
-const emptyWeek = (): Week => DAYS.map(() => Array.from({ length: SLOTS }, () => false));
 // 구현 가정: 시간표가 비어 있으면 매일 19~22시를 기본값으로 보여줌
 const defaultWeek = (): Week => DAYS.map(() => Array.from({ length: SLOTS }, (_, i) => i >= 38 && i < 44));
 /** KST 날짜 키 → 월=0 … 일=6 */
 const weekdayOf = (key: string) => (new Date(`${key}T00:00:00Z`).getUTCDay() + 6) % 7;
 const nextKey = (key: string) => new Date(Date.parse(`${key}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
-/** 칸 번호 → "HH:MM" */
-const slotTime = (i: number) => `${String(Math.floor((i * SLOT_MIN) / 60)).padStart(2, "0")}:${String((i * SLOT_MIN) % 60).padStart(2, "0")}`;
-/** "HH:MM" → 칸 번호 (내림·올림) */
-const toSlot = (hm: string, up = false) => { const m = Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5)); return up ? Math.ceil(m / SLOT_MIN) : Math.floor(m / SLOT_MIN); };
 
-/** 하루 48칸 → 연속 구간 [시작 칸, 끝 칸) */
-function runsOf(day: boolean[]): [number, number][] {
-  const out: [number, number][] = [];
-  for (let h = 0; h < SLOTS; h++) {
-    if (!day[h]) continue;
-    const s = h;
-    while (h < SLOTS && day[h]) h++;
-    out.push([s, h]);
-  }
-  return out;
-}
-
-/** 저장된 가용시간 구간 → 요일별 시간표 (앞으로의 구간만 봄) */
+/** 예전에 날짜 구간으로 저장한 가용시간 → 요일별 시간표 (앞으로의 구간만 봄). 다음에 저장하면 요일 패턴으로 바뀜 (#263) */
 function weekFromWindows(windows: { start: string; end: string }[]): Week | null {
   const week = emptyWeek();
   let any = false;
@@ -108,7 +89,7 @@ function weekFromWindows(windows: { start: string; end: string }[]): Week | null
 }
 
 /**
- * 한 주 시간표 → 실제 날짜 구간 (오늘부터 마지막 시험 전날까지)
+ * 한 주 시간표 → 실제 날짜 구간 (오늘부터 마지막 시험 전날까지). 화면의 합계에만 씀 — 저장은 요일 패턴으로 (#263)
  * 구현 가정: 시간표는 매주 반복, 마지막 시험일 당일은 넣지 않음, 과목이 없으면 2주
  */
 function windowsFromWeek(week: Week, lastExam: string | null): { start: string; end: string }[] {
@@ -124,7 +105,7 @@ function windowsFromWeek(week: Week, lastExam: string | null): { start: string; 
       out.push({ start: kstToIso(key, slotTime(a)), end });
     }
   }
-  return out.slice(0, 500);
+  return out;
 }
 
 export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: { canReset: boolean; prompts: Record<ExternalOutputKind, string>; syllabusLimits: SyllabusLimits; ai: "gemini" | "mock" }) {
@@ -166,9 +147,9 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
         if (r.courses[0]) setSelected((s) => s || r.courses[0]!.course_id);
       })
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
-    api<{ windows: { start: string; end: string }[] }>("/api/availability")
+    api<{ windows: { start: string; end: string }[]; weekly: WeeklySlot[] }>("/api/availability")
       .then((r) => {
-        const w = weekFromWindows(r.windows);
+        const w = weekFromWeekly(r.weekly) ?? weekFromWindows(r.windows);
         if (w) setWeek(w);
       })
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
@@ -223,7 +204,6 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
   }
 
   const lastExam = courses.length ? courses.map((c) => c.exam_date).sort().at(-1)! : null;
-  const windows = useMemo(() => windowsFromWeek(week, lastExam), [week, lastExam]);
   // 합계는 '한 주'·'시험까지' 모두 수업 칸을 뺀 기준 (저장하는 공부 가능 시간은 그대로 — 수업은 계획 때 바쁜 시간으로 빠짐)
   const freeWeek = useMemo(() => week.map((day, d) => day.map((on, h) => on && !cellInClass(classes, d, h))), [week, classes]);
   const freeWindows = useMemo(() => windowsFromWeek(freeWeek, lastExam), [freeWeek, lastExam]);
@@ -239,7 +219,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
       setSelected(course.course_id);
       setForm((f) => ({ ...f, name: "" }));
       refreshColors();
-      return `과목 "${course.name}"을 등록했어요${replanned ? ". 시험 시간을 비우도록 계획도 다시 짰어요" : ""}`;
+      return `과목 "${course.name}"을 등록했어요${replanned ? ". 바뀐 시험·수업 시간에 맞춰 계획도 다시 짰어요" : ""}`;
     });
 
   const setPriority = (c: Course, priority_level: PriorityLevel) =>
@@ -272,7 +252,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
       setExamTimes((t) => ({ ...t, [c.course_id]: toExamTimes(r.exam_start_at, r.exam_end_at) }));
       refreshColors();
       setEditing(null);
-      return `과목을 "${r.course.name}" · ${r.course.exam_date.slice(5).replace("-", "월 ")}일 시험으로 고쳤어요${r.replanned ? ". 바뀐 시험 일정으로 계획도 다시 짰어요" : ""}`;
+      return `과목을 "${r.course.name}" · ${r.course.exam_date.slice(5).replace("-", "월 ")}일 시험으로 고쳤어요${r.replanned ? ". 바뀐 내용에 맞춰 계획도 다시 짰어요" : ""}`;
     });
 
   /** 과목 지우기 (#225). 계획(블록)·실행 기록이 있으면 서버가 409로 막음 — 그 이유를 그대로 보여 줌 */
@@ -281,7 +261,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
     void run(async () => {
       let replanned = false;
       try {
-        // #224 이후: 종료 시각이 있던 과목을 지우면 다른 과목이 재계획될 수 있음 — 안내에 표시
+        // #224·#264: 종료 시각이 있거나 에브리타임 수업과 이어진 과목을 지우면 다른 과목이 재계획될 수 있음 — 안내에 표시
         replanned = (await api<{ replanned?: boolean }>(`/api/courses/${c.course_id}`, { method: "DELETE" })).replanned === true;
       } catch (e) {
         if (e instanceof ApiError && (e.code === "COURSE_HAS_BLOCKS" || e.code === "COURSE_HAS_RECORDS")) {
@@ -298,7 +278,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
       if (editing?.course_id === c.course_id) setEditing(null);
       setExamTimes(({ [c.course_id]: _, ...others }) => others);
       refreshColors();
-      return `과목 "${c.name}"을 지웠어요${replanned ? ". 비워 둔 시험 시간을 다시 쓰도록 계획도 다시 짰어요" : ""}`;
+      return `과목 "${c.name}"을 지웠어요${replanned ? ". 바뀐 시험·수업 시간에 맞춰 계획도 다시 짰어요" : ""}`;
     });
   };
 
@@ -320,7 +300,8 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
 
   const saveWeekAndNext = () =>
     run(async () => {
-      await api("/api/availability", { method: "PUT", body: { windows } });
+      // 요일 패턴으로 저장 — 과목 추가·시험일 변경 뒤에도 서버가 새 시험일까지 펼침 (#263)
+      await api("/api/availability", { method: "PUT", body: { weekly: weeklyFromWeek(week) } });
       setStep(2);
     });
 
