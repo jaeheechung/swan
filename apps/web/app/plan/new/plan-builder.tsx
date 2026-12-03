@@ -8,7 +8,8 @@ import type { Chapter, Course, PriorityLevel, ProblemSet, QuestionItem, StudyUni
 import Link from "next/link";
 import { type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText } from "@/lib/client/api";
-import { shiftedExamEnd } from "@/lib/shared/exam-end";
+import { type ExamTimes, examTimeBody, examTimeProblem, formatExamTimes, NO_TIMES, toExamTimes } from "@/lib/shared/exam-time";
+import { examDateRange } from "@/lib/shared/exam-range";
 import {
   daysBetween,
   formatDayKey,
@@ -36,6 +37,9 @@ const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [
   { kind: "PSEUDO_SYLLABUS", title: "짭라버스", hint: "실라버스가 없으면 교안·학습 자료와 함께 넣어 주세요" },
   { kind: "RECALL_PROBLEM_LIST", title: "기출", hint: "연습문제 자료와 함께 넣어 주세요 (실라버스를 먼저 내세요)" },
 ];
+
+/** GET /api/plan (#214) */
+type PlanTargets = { ready: Course[]; needs_scope: Course[] };
 
 type CourseScope = { chapters: Chapter[]; units: StudyUnit[]; problemSets: ProblemSet[]; questions: QuestionItem[] };
 
@@ -123,8 +127,10 @@ function windowsFromWeek(week: Week, lastExam: string | null): { start: string; 
   return out.slice(0, 500);
 }
 
-export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: Record<ExternalOutputKind, string>; syllabusLimits: SyllabusLimits; ai: "gemini" | "mock" }) {
+export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: { canReset: boolean; prompts: Record<ExternalOutputKind, string>; syllabusLimits: SyllabusLimits; ai: "gemini" | "mock" }) {
   const { color: courseColor, refresh: refreshColors } = useCourseColors();
+  // 서버가 받는 시험일 범위를 입력란에도 (#233)
+  const { min: examMin, max: examMax } = examDateRange();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [courses, setCourses] = useState<Course[]>([]);
   const [selected, setSelected] = useState<string>("");
@@ -141,18 +147,22 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   const [timetable, setTimetable] = useState<TimetableSource | null>(null);
   const [etUrl, setEtUrl] = useState("");
   const [schedule, setSchedule] = useState<ScheduleView | null>(null);
+  /** 지금 계획을 만들 수 있는 과목 / 학습범위가 없는 과목 (#214) */
+  const [targets, setTargets] = useState<PlanTargets>({ ready: [], needs_scope: [] });
   const [busy, setBusy] = useState(false);
   /** 1단계에서 고치는 중인 과목 (#225) */
-  const [editing, setEditing] = useState<{ course_id: string; name: string; exam_date: string } | null>(null);
-  /** 과목별 시험 종료 시각 (#146·#224가 GET /api/courses에 함께 주는 값 — 없으면 빈 맵) */
-  const [examEnds, setExamEnds] = useState<Record<string, string>>({});
+  const [editing, setEditing] = useState<{ course_id: string; name: string; exam_date: string; times: ExamTimes } | null>(null);
+  /** 과목별 시험 시작·종료 시각 (#146, 선택 입력) */
+  const [examTimes, setExamTimes] = useState<Record<string, ExamTimes>>({});
+  /** 새 과목의 시험 시각 */
+  const [newTimes, setNewTimes] = useState<ExamTimes>(NO_TIMES);
   const [message, setMessage] = useState<{ type: "ok" | "error"; text: string } | null>(null);
 
   useEffect(() => {
-    api<{ courses: Course[]; exam_end_at?: Record<string, string> }>("/api/courses")
+    api<{ courses: Course[]; exam_start_at: Record<string, string>; exam_end_at: Record<string, string> }>("/api/courses")
       .then((r) => {
         setCourses(r.courses);
-        setExamEnds(r.exam_end_at ?? {});
+        setExamTimes(Object.fromEntries(r.courses.map((c) => [c.course_id, toExamTimes(r.exam_start_at[c.course_id], r.exam_end_at[c.course_id])])));
         if (r.courses[0]) setSelected((s) => s || r.courses[0]!.course_id);
       })
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
@@ -191,8 +201,11 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
 
   useEffect(() => {
     if (step !== 3) return;
-    api<{ schedule: ScheduleView }>("/api/schedule")
-      .then((r) => setSchedule(r.schedule))
+    Promise.all([api<{ schedule: ScheduleView }>("/api/schedule"), api<PlanTargets>("/api/plan")])
+      .then(([r, t]) => {
+        setTargets(t);
+        setSchedule(r.schedule);
+      })
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
   }, [step]);
 
@@ -217,12 +230,16 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
 
   const addCourse = () =>
     run(async () => {
-      const { course } = await api<{ course: Course }>("/api/courses", { method: "POST", body: form });
+      const problem = examTimeProblem(newTimes);
+      if (problem) throw new Error(problem);
+      const { course, replanned } = await api<{ course: Course; replanned: boolean }>("/api/courses", { method: "POST", body: { ...form, ...examTimeBody(form.exam_date, newTimes) } });
       setCourses((cs) => [...cs, course]);
+      setExamTimes((t) => ({ ...t, [course.course_id]: newTimes }));
+      setNewTimes(NO_TIMES);
       setSelected(course.course_id);
       setForm((f) => ({ ...f, name: "" }));
       refreshColors();
-      return `과목 "${course.name}"을 등록했어요`;
+      return `과목 "${course.name}"을 등록했어요${replanned ? ". 시험 시간을 비우도록 계획도 다시 짰어요" : ""}`;
     });
 
   const setPriority = (c: Course, priority_level: PriorityLevel) =>
@@ -235,23 +252,27 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
   const saveCourse = (c: Course) =>
     run(async () => {
       if (!editing) return;
-      const body: { name?: string; exam_date?: string; exam_end_at?: string } = {};
+      const before = examTimes[c.course_id] ?? NO_TIMES;
+      const timesChanged = editing.times.start !== before.start || editing.times.end !== before.end;
+      // 바뀌었을 때만 확인 — 종료 시각만 저장된 과목(#224 API)도 이름은 고칠 수 있게
+      const problem = timesChanged ? examTimeProblem(editing.times) : null;
+      if (problem) throw new Error(problem);
+      const dateChanged = editing.exam_date !== c.exam_date;
+      const body: { name?: string; exam_date?: string; exam_start_at?: string | null; exam_end_at?: string | null } = {};
       if (editing.name.trim() !== c.name) body.name = editing.name.trim();
-      if (editing.exam_date !== c.exam_date) {
-        body.exam_date = editing.exam_date;
-        // 시험 종료 시각이 저장된 과목(#224)은 시험일만 바꾸면 날짜가 어긋나 400 — 같은 시각을 새 시험일로 옮겨 함께 보냄
-        const end = shiftedExamEnd(examEnds[c.course_id], editing.exam_date);
-        if (end) body.exam_end_at = end;
-      }
+      if (dateChanged) body.exam_date = editing.exam_date;
+      // 시각이 바뀌었거나, 시험일이 바뀌어 저장된 시각도 새 날짜로 옮겨야 할 때만 보냄 (시험일만 보내면 날짜가 어긋나 400)
+      if (timesChanged || (dateChanged && before.end)) Object.assign(body, examTimeBody(editing.exam_date, editing.times));
       if (!Object.keys(body).length) {
         setEditing(null);
         return;
       }
-      const r = await api<{ course: Course; replanned: boolean; exam_end_at?: string | null }>(`/api/courses/${c.course_id}`, { method: "PATCH", body });
+      const r = await api<{ course: Course; replanned: boolean; exam_start_at: string | null; exam_end_at: string | null }>(`/api/courses/${c.course_id}`, { method: "PATCH", body });
       setCourses((cs) => cs.map((x) => (x.course_id === c.course_id ? r.course : x)));
-      if (r.exam_end_at !== undefined) setExamEnds(({ [c.course_id]: _, ...rest }) => (r.exam_end_at ? { ...rest, [c.course_id]: r.exam_end_at } : rest));
+      setExamTimes((t) => ({ ...t, [c.course_id]: toExamTimes(r.exam_start_at, r.exam_end_at) }));
+      refreshColors();
       setEditing(null);
-      return `과목을 "${r.course.name}" · ${r.course.exam_date.slice(5).replace("-", "월 ")}일 시험으로 고쳤어요${r.replanned ? ". 바뀐 시험일로 계획도 다시 짰어요" : ""}`;
+      return `과목을 "${r.course.name}" · ${r.course.exam_date.slice(5).replace("-", "월 ")}일 시험으로 고쳤어요${r.replanned ? ". 바뀐 시험 일정으로 계획도 다시 짰어요" : ""}`;
     });
 
   /** 과목 지우기 (#225). 계획(블록)·실행 기록이 있으면 서버가 409로 막음 — 그 이유를 그대로 보여 줌 */
@@ -275,7 +296,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
       setResults(({ [c.course_id]: _, ...others }) => others);
       setSelected((s) => (s === c.course_id ? rest[0]?.course_id ?? "" : s));
       if (editing?.course_id === c.course_id) setEditing(null);
-      setExamEnds(({ [c.course_id]: _, ...others }) => others);
+      setExamTimes(({ [c.course_id]: _, ...others }) => others);
       refreshColors();
       return `과목 "${c.name}"을 지웠어요${replanned ? ". 비워 둔 시험 시간을 다시 쓰도록 계획도 다시 짰어요" : ""}`;
     });
@@ -360,13 +381,20 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
 
   const createPlan = () =>
     run(async () => {
-      await api("/api/plan", { method: "POST", body: {} });
-      const r = await api<{ schedule: ScheduleView }>("/api/schedule");
-      setSchedule(r.schedule);
+      // 학습범위가 있고 과업이 없는 과목만 (#214) — 범위 없는 과목이 섞여 있어도 나머지는 만들 수 있게
+      const made = targets.ready.map((c) => c.name);
+      try {
+        await api("/api/plan", { method: "POST", body: { course_ids: targets.ready.map((c) => c.course_id) } });
+        setSchedule((await api<{ schedule: ScheduleView }>("/api/schedule")).schedule);
+      } finally {
+        // 실패해도(다른 탭에서 먼저 만든 경우 등) 만들 수 있는 과목을 다시 읽어 같은 409가 반복되지 않게
+        await api<PlanTargets>("/api/plan").then(setTargets).catch(() => undefined);
+      }
+      return `${made.join(", ")} 계획을 만들었어요`;
     });
 
   const resetDemo = () => {
-    if (!confirm("데모 사용자의 과목·계획·기록을 모두 지웁니다. 계속할까요?")) return;
+    if (!confirm("지금 사용자의 과목·계획·기록을 모두 지웁니다. 계속할까요?")) return;
     void run(async () => {
       await api("/api/demo/reset", { method: "POST" });
       setCourses([]);
@@ -413,7 +441,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
           );
         })}
         <span className="tabs-gap" />
-        <button className="ghost small" disabled={busy} onClick={resetDemo}>데모 초기화</button>
+        {canReset && <button className="ghost small" disabled={busy} onClick={resetDemo}>데모 초기화</button>}
       </div>
       {message && <p className={`notice ${message.type === "ok" ? "ok" : "error"}`}>{message.text}</p>}
 
@@ -436,7 +464,8 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                       onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
                     >
                       <input required autoFocus aria-label="과목명" value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
-                      <input required type="date" aria-label="시험일" value={editing.exam_date} onChange={(e) => setEditing({ ...editing, exam_date: e.target.value })} />
+                      <input required type="date" min={examMin} max={examMax} aria-label="시험일" value={editing.exam_date} onChange={(e) => setEditing({ ...editing, exam_date: e.target.value })} />
+                      <ExamTimeInputs value={editing.times} onChange={(times) => setEditing({ ...editing, times })} />
                       <span className="row" style={{ gap: 8 }}>
                         <button type="submit" className="sm" disabled={busy || !editing.name.trim() || !editing.exam_date}>저장</button>
                         <button type="button" className="ghost small" disabled={busy} onClick={() => setEditing(null)}>취소</button>
@@ -445,9 +474,9 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                   ) : (
                     <div className="course-info">
                       <strong>{c.name}</strong>
-                      <span className="label">{c.exam_date.slice(5).replace("-", "월 ")}일 시험 · {formatDday(kstDatePlus(0), c.exam_date)}</span>
+                      <span className="label">{c.exam_date.slice(5).replace("-", "월 ")}일{examTimes[c.course_id]?.end && <span className="num"> {formatExamTimes(examTimes[c.course_id])}</span>} 시험 · {formatDday(kstDatePlus(0), c.exam_date)}</span>
                       <span className="course-actions">
-                        <button type="button" className="link-btn" disabled={busy} onClick={() => setEditing({ course_id: c.course_id, name: c.name, exam_date: c.exam_date })}>수정</button>
+                        <button type="button" className="link-btn" disabled={busy} onClick={() => setEditing({ course_id: c.course_id, name: c.name, exam_date: c.exam_date, times: examTimes[c.course_id] ?? NO_TIMES })}>수정</button>
                         <button type="button" className="link-btn danger" disabled={busy} onClick={() => removeCourse(c)}>삭제</button>
                       </span>
                     </div>
@@ -471,7 +500,8 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                   }}
                 >
                   <input required placeholder="과목 추가 (예: 금융공학)" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-                  <input required type="date" aria-label="시험일" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} />
+                  <input required type="date" min={examMin} max={examMax} aria-label="시험일" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} />
+                  <ExamTimeInputs value={newTimes} onChange={setNewTimes} />
                   <select aria-label="중요도" value={form.priority_level} onChange={(e) => setForm({ ...form, priority_level: e.target.value as PriorityLevel })}>
                     {(["HIGH", "NORMAL", "LOW"] as const).map((p) => <option key={p} value={p}>{PRIORITY_LABEL[p]}</option>)}
                   </select>
@@ -479,7 +509,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
                 </form>
               </li>
             </ul>
-            <p className="label" style={{ marginTop: 20 }}>과목은 돌의 색, 중요도는 돌의 크기로 보여요. 과목명 · 시험일 · 중요도만 직접 적어요.</p>
+            <p className="label" style={{ marginTop: 20 }}>과목은 돌의 색, 중요도는 돌의 크기로 보여요. 과목명 · 시험일 · 중요도만 직접 적어요. 시험 시각은 선택이고, 적으면 시험이 끝날 때까지 그날은 다른 과목도 비워 둬요.</p>
           </section>
 
           <section>
@@ -618,8 +648,24 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai }: { prompts: 
         </div>
       )}
 
-      {step === 3 && <PlanResult schedule={schedule} courses={courses} busy={busy} ai={ai} onCreate={createPlan} />}
+      {step === 3 && <PlanResult schedule={schedule} targets={targets} courses={courses} busy={busy} ai={ai} onCreate={createPlan} />}
     </div>
+  );
+}
+
+/** 시험 시작–끝 시각 (#146, 선택). 둘 다 비우거나 둘 다 적음 */
+function ExamTimeInputs({ value, onChange }: { value: ExamTimes; onChange: (t: ExamTimes) => void }) {
+  return (
+    <span className="exam-times" title="시험 시각 (선택)">
+      <label>
+        <span className="label">시험 시작</span>
+        <input type="time" aria-label="시험 시작 시각 (선택)" value={value.start} onChange={(e) => onChange({ ...value, start: e.target.value })} />
+      </label>
+      <label>
+        <span className="label">끝</span>
+        <input type="time" aria-label="시험 끝나는 시각 (선택)" required={!!value.start} value={value.end} onChange={(e) => onChange({ ...value, end: e.target.value })} />
+      </label>
+    </span>
   );
 }
 
@@ -737,21 +783,34 @@ function TimetableImport({
 }
 
 /* 계획 확인 (시안 03): 날마다 놓인 돌 */
-function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: ScheduleView | null; courses: Course[]; busy: boolean; ai: "gemini" | "mock"; onCreate: () => void }) {
-  const courseColor = useCourseColor();
+function PlanResult({ schedule, targets, courses, busy, ai, onCreate }: { schedule: ScheduleView | null; targets: PlanTargets; courses: Course[]; busy: boolean; ai: "gemini" | "mock"; onCreate: () => void }) {
+  const { color: courseColor, examTime } = useCourseColors();
   if (!schedule) return <p className="muted">불러오는 중…</p>;
-  if (schedule.blocks.length === 0)
+  const needsScope = targets.needs_scope.length > 0 && (
+    <p className="small muted" style={{ marginTop: 10 }}>{targets.needs_scope.map((c) => c.name).join(", ")}: 학습 범위가 없어 빠져요. 2단계에서 실라버스를 올려 주세요.</p>
+  );
+  // 배정도 보류도 없고 만들 과목도 없음: 과목이 없거나, 학습 범위가 없거나, 시험이 모두 지났거나, 과업을 모두 마친 경우
+  if (schedule.blocks.length === 0 && schedule.holds.length === 0 && targets.ready.length === 0)
+    return (
+      <div className="empty">
+        <strong>지금 새로 만들 계획이 없어요</strong>
+        {needsScope || <p>{courses.length === 0 ? "1단계에서 과목을 먼저 추가해 주세요." : "시험일이 오늘이거나 지난 과목이거나, 과업을 모두 마친 상태예요. 새 과목을 추가하거나 시험일을 확인해 주세요."}</p>}
+      </div>
+    );
+  if (schedule.blocks.length === 0 && targets.ready.length > 0)
     return (
       <div className="empty">
         <strong>돌을 만들 준비가 됐어요</strong>
         <p>학습 범위가 있고 아직 계획이 없는 과목으로 블록을 만들고, 한 주 시간표의 빈 시간에 놓아요.</p>
         {ai === "mock" && <p className="small">지금은 서비스 AI 대신 규칙 기반 예시로 만들어요.</p>}
-        <button className="primary lg" disabled={busy || courses.length === 0} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
+        <button className="primary lg" disabled={busy} onClick={onCreate} style={{ marginTop: 14 }}>계획 만들기</button>
+        {needsScope}
       </div>
     );
   const byDay = groupStudyDays(schedule.blocks);
   // 시험일까지 보이도록 과목 시험일도 범위에 넣음
   const keys = [...byDay.keys(), ...courses.map((c) => c.exam_date)].sort();
+  if (!keys.length) return <p className="muted">아직 보여 줄 계획이 없어요.</p>;
   const span = Math.min(daysBetween(keys[0]!, keys.at(-1)!), 20);
   const days = Array.from({ length: span + 1 }, (_, i) => new Date(Date.parse(`${keys[0]}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10));
   const tasks = new Map(schedule.blocks.map((b) => [b.task_id, b.task]));
@@ -759,6 +818,17 @@ function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: Sched
   const minutes = schedule.blocks.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
   return (
     <section>
+      {(targets.ready.length > 0 || needsScope) && (
+        <div className="notice">
+          {targets.ready.length > 0 && (
+            <div className="row spread">
+              <span><strong>{targets.ready.map((c) => c.name).join(", ")}</strong>은 아직 계획이 없어요. 지금 있는 과목의 과업과 기록은 그대로 두고 더해요.</span>
+              <button className="primary" disabled={busy} onClick={onCreate}>이 과목 계획 만들기</button>
+            </div>
+          )}
+          {needsScope}
+        </div>
+      )}
       <div className="row spread" style={{ alignItems: "flex-start" }}>
         <div>
           <h1 className="hero-title">돌 {schedule.blocks.length}개를 준비했어요</h1>
@@ -771,7 +841,7 @@ function PlanResult({ schedule, courses, busy, ai, onCreate }: { schedule: Sched
       <div className="columns tall">
         {days.map((d) => (
           <div key={d} className="col">
-            {courses.filter((c) => c.exam_date === d).map((c) => <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험</span></span>)}
+            {courses.filter((c) => c.exam_date === d).map((c) => <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험{examTime(c.course_id) && <span className="num"> {examTime(c.course_id)}</span>}</span></span>)}
             <span className="col-stones">
               {(byDay.get(d)?.starts ?? []).map((b) => (
                 <Stone key={b.block_id} seed={b.block_id} size={20} minutes={minutesBetween(b.start, b.end)} lie fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} />

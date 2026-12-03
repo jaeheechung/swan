@@ -13,7 +13,7 @@
  *   토큰 수(#202)는 결과의 usage, 출력이 틀려 거부된 호출은 AgentOutputError.usage. 모델이 응답하지 않은 호출(연결 실패·시간 초과)은 null.
  *
  * 구현 가정(§11 LLM 운영 — 호출·비용 한도 미정): 사용자당 시간당 30회, 환경변수 AGENT_CALL_LIMIT_PER_HOUR로 바꿈(0이면 끔).
- * 구현 가정: 로그인 전이라 모든 방문자가 데모 사용자 한 명(repo.ts currentUserId)이므로 이 상한은 사실상 **서비스 전체** 상한.
+ * 로그인(#87) 뒤로는 사용자마다 세므로 서비스 전체 상한은 없음 (로컬 데모 사용자는 한 명으로 셈).
  * 구현 가정: Gemini 응답에는 항상 usageMetadata가 있다고 보고, usage 없는 성공은 모델을 부르지 않은 것으로 봄.
  * 구현 가정: 기록 저장(예약 뒤 결과 쓰기)이 실패해도 요청은 실패시키지 않음(로그만 남김) — 그 행은 진행 중으로 남아 상한에 셈.
  *   예약 자체가 실패하면(DB 끊김) LLM을 부르지 않고 에러를 그대로 던짐 — 셀 수 없는 호출을 막기 위해.
@@ -76,7 +76,7 @@ export interface AgentGuardOptions {
   log?: (line: string) => void;
 }
 
-type Recorder = Pick<Repository, "reserveAgentCall" | "finishAgentCall" | "countAgentCalls">;
+type Recorder = Pick<Repository, "reserveAgentCall" | "finishAgentCall" | "countAgentCalls" | "oldestAgentCallAt">;
 
 /** guardAgent가 돌려주는 에이전트: 원문 저장 같은 앞 작업 전에 상한만 미리 확인할 수 있음 */
 export interface GuardedAgent extends SwanAgent {
@@ -144,9 +144,12 @@ export function guardAgent(agent: SwanAgent, repo: Recorder, userId: string, opt
   guarded.assertAvailable = async (step) => {
     if (!llmSteps.has(step) || perHour <= 0) return;
     const started = now();
-    const used = await repo.countAgentCalls(userId, new Date(started.getTime() - HOUR_MS));
-    // 정확한 대기 시간은 예약 때 계산하므로 여기서는 보수적으로 1시간
-    if (used >= perHour) throw new AgentRateLimitError(HOUR_MS / 1000);
+    const since = new Date(started.getTime() - HOUR_MS);
+    const used = await repo.countAgentCalls(userId, since);
+    if (used < perHour) return;
+    // 예약(reserveAgentCall)과 같은 계산: 창 안의 가장 오래된 호출이 1시간을 벗어나면 한 건 자리가 남 (#234)
+    const oldest = await repo.oldestAgentCallAt(userId, since);
+    throw new AgentRateLimitError(retryAfter(new Date((oldest ?? started).getTime() + HOUR_MS)));
   };
   return guarded;
 }

@@ -11,3 +11,8 @@ export class UnauthenticatedError extends Error {
     super("로그인이 필요합니다");
   }
 }
+
+/** 데모 초기화(POST /api/demo/reset)를 쓸 수 있는가. 요청 시점에 판단 (빌드 시점 값으로 고정하지 않도록 process.env를 대괄호로 읽음) */
+export function demoResetAllowed(): boolean {
+  return process.env["NODE_ENV"] !== "production" || process.env["SWAN_ALLOW_DEMO_RESET"] === "1";
+}

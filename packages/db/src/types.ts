@@ -15,7 +15,7 @@ export type ExternalSourceKind = z.infer<typeof ExternalSourceKind>;
 
 /**
  * 실제 실라버스 파일 업로드 원본 기록 (#168, 구현 가정). 파일 내용은 저장하지 않고 이름·형식·크기·SHA-256만 남김
- * (업로드 한도 최대 20MB·강의계획서 개인정보 — 해석 뒤 다시 읽는 곳이 없음). 형식·개수·크기 제한은 API·에이전트가 먼저 확인.
+ * (업로드 한도 최대 4MB·강의계획서 개인정보 — 해석 뒤 다시 읽는 곳이 없음). 형식·개수·크기 제한은 API·에이전트가 먼저 확인.
  * 파일과 텍스트 중 하나 이상. 텍스트·시험범위는 앞뒤 공백을 지우고, 비면 null로 저장
  */
 export const SyllabusUploadFile = z.object({
@@ -43,8 +43,8 @@ export type SyllabusUploadRecord = z.input<typeof SyllabusUploadRecord>;
 export const ExamEndAt = IsoDateTime.nullable();
 export type ExamEndAt = z.infer<typeof ExamEndAt>;
 
-/** 과목 등록 입력 (F01, POST /api/courses): 공통 CourseInput + 선택 exam_end_at */
-export const CourseCreate = CourseInput.extend({ exam_end_at: ExamEndAt.optional() });
+/** 과목 등록 입력 (F01, POST /api/courses): 공통 CourseInput + 선택 exam_start_at·exam_end_at (시작은 종료가 있을 때만, 종료보다 앞) */
+export const CourseCreate = CourseInput.extend({ exam_start_at: ExamEndAt.optional(), exam_end_at: ExamEndAt.optional() });
 export type CourseCreate = z.input<typeof CourseCreate>;
 
 /**
@@ -52,7 +52,7 @@ export type CourseCreate = z.input<typeof CourseCreate>;
  * CourseInput.partial()은 쓰지 않음 — zod 4에서 priority_level 기본값(NORMAL)이 partial 뒤에도 채워져,
  * 이름만 바꿔도 HIGH 과목이 NORMAL로 초기화되고 중요도가 "바뀐" 것으로 보여 재계획까지 돔.
  * 이름·시험일 검증은 공통 Course 스키마 조각을 그대로 재사용 (#76 날짜 검증 수정이 자동 반영됨).
- * 구현 가정: 빈 객체·알 수 없는 키(course_id·owner_id 등)·null 값은 거부(400). 단 exam_end_at의 null은 지우기(#146).
+ * 구현 가정: 빈 객체·알 수 없는 키(course_id·owner_id 등)·null 값은 거부(400). 단 exam_start_at·exam_end_at의 null은 지우기(#146).
  */
 export const CourseUpdate = z
   .strictObject({
@@ -61,8 +61,10 @@ export const CourseUpdate = z
     priority_level: PriorityLevel.optional(),
     /** #146: null을 보내면 시험 종료 시각을 지움 (다른 필드의 null은 여전히 거부) */
     exam_end_at: ExamEndAt.optional(),
+    /** #146: 시험 시작 시각. 종료 시각을 null로 지우면 시작 시각도 함께 지워짐 */
+    exam_start_at: ExamEndAt.optional(),
   })
-  .refine((o) => Object.values(o).some((v) => v !== undefined), "바꿀 항목(name·exam_date·priority_level·exam_end_at)을 하나 이상 보내세요");
+  .refine((o) => Object.values(o).some((v) => v !== undefined), "바꿀 항목(name·exam_date·priority_level·exam_start_at·exam_end_at)을 하나 이상 보내세요");
 export type CourseUpdate = z.infer<typeof CourseUpdate>;
 
 /**
