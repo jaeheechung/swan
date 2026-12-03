@@ -27,7 +27,7 @@
 | 웹 | Next.js 16 (App Router) | 확정 | 화면 + API 라우트를 한 앱에서. Vercel 배포가 쉬움 |
 | 스키마 검증 | zod 4 | 확정 | LLM 출력·사용자 입력을 같은 스키마로 런타임 검증 |
 | 저장소 구조 | pnpm 모노레포 (`apps/*`, `packages/*`) | 확정 | 파트별 폴더 분리 → 병렬 작업 시 머지 충돌 최소화 |
-| DB | Postgres — 개발: 로컬 Docker(Postgres 17) / 스테이징: 서버 Postgres(Supabase 서울 권장, Neon 대안) | 확정 | 앱은 풀링 연결, 마이그레이션은 직접 연결. SQLite는 쓰지 않음 |
+| DB | Postgres — 개발: 로컬 Docker(Postgres 17) / 운영: 서버 Postgres(Supabase 서울 권장, Neon 대안) | 확정 | 앱은 풀링 연결, 마이그레이션은 직접 연결. SQLite는 쓰지 않음 |
 | ORM | Prisma 7 (`@prisma/adapter-pg`) | 확정 | `packages/db`. API는 Prisma를 직접 쓰지 않고 저장소 계층만 사용 |
 | 테스트 | vitest | 확정 | 수행률·스케줄 규칙을 §10.2 사례로 검증. 저장소 계층은 테스트용 DB로 검증 |
 | 배포 | Vercel (서울 `icn1`) + 서버 Postgres | 확정 (계정 생성 전) | `docs/04-deploy.md` |
@@ -47,7 +47,7 @@
 | 스케줄러 `packages/scheduler` | 베이스라인 greedy: 지난 시간 제외, 60분 분할, 선행학습, 보류 후보 반환 | 🟡 10% 가산 폐지·배정 길이 변경은 [구현 PR #142](https://github.com/jaeheechung/swan/pull/142)에서 추적 |
 | API `apps/web/app/api` | 과목·외부 AI 텍스트·가용시간·계획 생성·스케줄·재계획·세션/타이머·수행률(→자동 재계획)·전체 과업 | ✅ |
 | 화면 `apps/web/app` | S01~S04 + 사이드바 임시 디자인 (로컬 확인용, 최종 디자인 아님) | 🟡 최종 디자인 전 |
-| 배포 | `vercel.json`(icn1), main 머지 시 스테이징 마이그레이션 워크플로 | 설정만 (계정 없음) |
+| 배포 | `vercel.json`(icn1, `release` 브랜치만 배포), 운영 빌드 안에서 마이그레이션 | 설정만 (계정 없음) |
 
 가짜이거나 단순화한 곳에는 `TODO(LLM 파트)`, `TODO(스케줄러 파트)`, `TODO(프론트 파트)`, `TODO(백엔드 파트)`를 달아 두었습니다. `grep -rn "TODO(" apps packages`로 찾을 수 있습니다.
 
