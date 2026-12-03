@@ -4,8 +4,8 @@
 //   {weekly: [{weekday: "MON", start: "19:00", end: "22:00"}]}  요일별 시간 (#92) → 패턴 그대로 저장, 날짜 구간은 비움.
 //     날짜로 펼치는 일은 재계획 때 스케줄러가 함(설계 정리 D1). 응답 {weekly, windows(화면용으로 펼친 구간), schedule}
 // 구현 가정: Google Calendar 연동 대신 수동 입력 (§11 캘린더 연동 세부 미정). TODO(백엔드 파트): 캘린더 연동 시 교체
-// TODO(프론트 파트): S01(plan-builder)에 요일별 시작·종료 입력(7줄, 종료 "자정"=24:00) → PUT {weekly}.
-//   과목 추가·시험일 변경 뒤에 다시 보낼 필요 없음 (다음 재계획이 새 시험일까지 펼침)
+// S01(plan-builder)의 한 주 시간표는 {weekly}로 저장 (#263) — 과목 추가·시험일 변경 뒤에 다시 보낼 필요 없음
+//   (다음 재계획이 새 시험일까지 펼침)
 import { handler, readJson } from "@/lib/server/http";
 import { saveAvailabilityAndReplan, saveWeeklyAvailabilityAndReplan } from "@/lib/server/planning";
 import { currentUserId, getRepo } from "@/lib/server/repo";

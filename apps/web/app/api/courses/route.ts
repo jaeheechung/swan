@@ -5,6 +5,7 @@
 // 구현 가정(#146): 시험 종료 시각은 학생이 직접 입력하는 선택값(DB 전용, 공통 Course에는 넣지 않음).
 //   한국 시각 날짜가 exam_date와 다르거나 그날 0시 이하면 400. 없으면 종료 시각 없이 저장(예시 시각을 채우지 않음)
 // 구현 가정(#146): 종료 시각을 넣어 등록하고 사용자의 어느 과목에든 블록이 있으면 PATCH와 같이 재계획 (createCourseAndReplan)
+// #264: 새 과목으로 에브리타임 수업이 바쁜 시간인 기간이 달라질 때도 같은 조건으로 재계획
 import { CourseCreate } from "@swan/db";
 import { handler, readJson } from "@/lib/server/http";
 import { createCourseAndReplan } from "@/lib/server/planning";

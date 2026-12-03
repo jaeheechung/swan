@@ -112,6 +112,16 @@ export function classEndDates(classes: readonly WeeklyClass[], courses: readonly
 }
 
 /**
+ * 과목이 before → after로 바뀔 때(등록·수정·삭제) 어느 수업이든 펼치는 마지막 날이 달라지는가 (#264).
+ * 수업은 모든 과목의 공용 가용시간에서 빠지므로, 달라지면 바뀐 과목에 블록이 없어도 다른 과목 배정을 다시 계산해야 함
+ */
+export function classEndsChanged(classes: readonly WeeklyClass[], before: readonly CourseLike[], after: readonly CourseLike[]): boolean {
+  const a = classEndDates(classes, before);
+  const b = classEndDates(classes, after);
+  return classes.some((c) => a.get(c.slot_id) !== b.get(c.slot_id));
+}
+
+/**
  * 첫 날짜 ~ 마지막 날짜(둘 다 포함, 한국 날짜)의 수업을 시각 순으로 펼침.
  * endDates(slot_id → 시험일)가 있으면 그 날짜(당일 포함)부터는 그 수업을 펼치지 않음 (#231).
  * 구현 가정: 최대 400일까지만 펼침 (잘못된 범위로 끝없이 돌지 않게)

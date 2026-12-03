@@ -55,7 +55,7 @@ import type { GuardedAgent } from "./agent-guard";
 import { recentStudyHistory, STALE_SESSION_MINUTES } from "./study-history";
 import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
-import { addDays, classBusyForPlanning, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
+import { addDays, classBusyForPlanning, classEndsChanged, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
 import { calendarExclusionKey, parseFixedEventId } from "@/lib/shared/fixed-schedule";
 import { assertExamDateInRange } from "@/lib/shared/exam-range";
 import { EverytimeError, type EverytimeTimetable, fetchEverytimeTimetable, parseEverytimeUrl } from "./everytime";
@@ -387,12 +387,25 @@ export interface CourseChangeResult {
 }
 
 /**
+ * 과목을 바꾸고(등록·수정·삭제) 그 때문에 에브리타임 수업이 바쁜 시간인 기간이 달라졌는지 함께 알려 줌 (#264).
+ * 수업↔과목은 이름과 시험일로 이어지므로(#231 classEndDates) 과목 이름·시험일·존재 여부가 모든 과목의 공용 가용시간을 바꿈.
+ */
+async function changeCourse<T>(r: LockedRepository, ownerId: string, change: () => Promise<T>): Promise<{ result: T; classesChanged: boolean }> {
+  const slots = await r.listClassSlots(ownerId);
+  if (slots.length === 0) return { result: await change(), classesChanged: false };
+  const before = await r.listCourses(ownerId);
+  const result = await change();
+  return { result, classesChanged: classEndsChanged(slots, before, await r.listCourses(ownerId)) };
+}
+
+/**
  * 과목 수정 → 필요하면 재계획 (§4.5 재계획 트리거).
  * 구현 가정(§11 재계획 트리거 세부): 시험일·중요도·시험 종료 시각(#146) 값이 실제로 바뀌었고 그 과목에 블록이 있을 때만 재계획.
  *  - 단 시험 종료 시각은 시험일의 공용 가용시간(#143)이라 다른 과목 배정이 바뀜 → 그 과목이 아니라 사용자의 어느 과목에든
  *    블록이 있으면 재계획 (구현 가정)
  *  - 시험일은 배정 기한(§8.3.2, 스케줄러는 시험일 0시 UTC 전까지만 배치), 중요도는 배치 순서라 바뀌면 남은 계획을 다시 계산
- *  - 이름은 스케줄러 입력이 아니어서 재계획하지 않음 → 배정 ID 그대로 (§4.5 "메모만 수정"과 같은 원칙)
+ *  - 이름·시험일이 바뀌어 에브리타임 수업이 바쁜 시간인 기간이 달라지면(#264) 이것도 공용 가용시간이라 어느 과목에든 블록이 있으면 재계획
+ *  - 그 밖의 이름 변경은 스케줄러 입력이 아니어서 재계획하지 않음 → 배정 ID 그대로 (§4.5 "메모만 수정"과 같은 원칙)
  *  - 같은 값으로 다시 보내거나 블록이 없는 과목이면 재계획하지 않음 (재계획은 앞으로의 배정 ID를 모두 바꿈)
  * 구현 가정: 수정과 재계획은 한 잠금 트랜잭션(#84) — 재계획이 실패하면 수정도 롤백되어 그대로 다시 요청하면 됨.
  */
@@ -405,11 +418,12 @@ export async function updateCourseAndReplan(
 ): Promise<CourseChangeResult> {
   assertExamDateInRange(patch.exam_date, now);
   return repo.runExclusive(ownerId, async (r) => {
-    const { before, course, before_exam_end_at, exam_end_at, exam_start_at } = await r.updateCourse(ownerId, courseId, patch);
+    const { result, classesChanged } = await changeCourse(r, ownerId, () => r.updateCourse(ownerId, courseId, patch));
+    const { before, course, before_exam_end_at, exam_end_at, exam_start_at } = result;
     const affectsCourse = before.exam_date !== course.exam_date || before.priority_level !== course.priority_level;
-    const affectsExamDay = before_exam_end_at !== exam_end_at;
+    const affectsEveryCourse = before_exam_end_at !== exam_end_at || classesChanged;
     const replanned =
-      (affectsExamDay && (await r.hasAnyTasks(ownerId))) || (affectsCourse && (await r.courseHasTasks(ownerId, courseId)));
+      (affectsEveryCourse && (await r.hasAnyTasks(ownerId))) || (affectsCourse && (await r.courseHasTasks(ownerId, courseId)));
     const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
     return { course, exam_end_at, exam_start_at, replanned, schedule };
   });
@@ -430,7 +444,9 @@ export interface CourseCreateResult {
  * 구현 가정: 새 과목에는 블록이 없지만 시험 종료 시각은 시험일의 공용 가용시간(#143)이라, 종료 시각을 넣어 등록하면
  *   다른 과목의 기존 배정이 그 시험 시간과 겹칠 수 있음 → 수정(updateCourseAndReplan)과 같은 조건으로,
  *   종료 시각이 있고 사용자의 어느 과목에든 블록이 있으면 같은 잠금 트랜잭션(#84)에서 재계획(실패 시 등록도 롤백).
- *  - 종료 시각 없이 등록하면 스케줄러 입력이 바뀌지 않으므로 기존처럼 잠금·재계획 없이 저장만 함
+ *  - 새 과목 때문에 에브리타임 수업이 바쁜 시간인 기간이 달라져도(#264) 같은 조건으로 재계획. 빈 시간이 늘 때뿐 아니라,
+ *    같은 이름·다른 시험일의 과목이 생겨 이어지던 수업이 끊기면 그 수업이 다시 바쁜 시간이 됨
+ *  - 둘 다 아니면 스케줄러 입력이 바뀌지 않으므로 저장만 함
  *  - 블록이 하나도 없으면(최초 계획 전) 재계획하지 않음 — 최초 계획이 종료 시각을 읽음
  */
 export async function createCourseAndReplan(repo: Repository, ownerId: string, input: CourseCreate, now: Date = new Date()): Promise<CourseCreateResult> {
@@ -438,10 +454,9 @@ export async function createCourseAndReplan(repo: Repository, ownerId: string, i
   // 저장된 값(같은 순간의 UTC ISO)으로 응답 — 입력 문자열을 그대로 돌려주지 않음
   const exam_end_at = input.exam_end_at ? new Date(input.exam_end_at).toISOString() : null;
   const exam_start_at = input.exam_start_at ? new Date(input.exam_start_at).toISOString() : null;
-  if (exam_end_at === null) return { course: await repo.createCourse(ownerId, input), exam_end_at, exam_start_at, replanned: false, schedule: null };
   return repo.runExclusive(ownerId, async (r) => {
-    const course = await r.createCourse(ownerId, input);
-    const replanned = await r.hasAnyTasks(ownerId);
+    const { result: course, classesChanged } = await changeCourse(r, ownerId, () => r.createCourse(ownerId, input));
+    const replanned = (exam_end_at !== null || classesChanged) && (await r.hasAnyTasks(ownerId));
     return { course, exam_end_at, exam_start_at, replanned, schedule: replanned ? await replanLocked(r, ownerId, now) : null };
   });
 }
@@ -451,15 +466,16 @@ export async function createCourseAndReplan(repo: Repository, ownerId: string, i
  * 지울 수 있는 과목에는 블록이 없어 배정·보류 후보도 없으므로 보통은 재계획하지 않음 — 재계획하면 다른 과목의
  * 앞으로의 배정 ID만 바뀜. 응답 형식은 수정과 맞춤.
  * 구현 가정(#146, PR #224 리뷰): 지운 과목에 시험 종료 시각이 있었고 사용자의 다른 과목에 블록이 있으면 같은 잠금
- *   트랜잭션에서 재계획 — 그 시험 때문에 비워 둔 시험일 시간(#143)을 다른 과목이 다시 쓸 수 있게 함. 그 밖에는 replanned false.
+ *   트랜잭션에서 재계획 — 그 시험 때문에 비워 둔 시험일 시간(#143)을 다른 과목이 다시 쓸 수 있게 함.
+ *   지운 과목과 이어져 있던 에브리타임 수업이 다시 바쁜 시간이 될 때도 재계획(#264). 그 밖에는 replanned false.
  * 학습범위가 없는 과목을 지우면 최초 계획(POST /api/plan)의 "학습범위가 없는 과목" 409가 풀림 (#77 보류 항목).
  */
 export async function deleteCourse(repo: Repository, ownerId: string, courseId: string, now: Date = new Date()): Promise<CourseChangeResult> {
   return repo.runExclusive(ownerId, async (r) => {
     const hadExamEnd = Object.hasOwn(await r.listExamEnds(ownerId), courseId);
-    const course = await r.deleteCourse(ownerId, courseId);
+    const { result: course, classesChanged } = await changeCourse(r, ownerId, () => r.deleteCourse(ownerId, courseId));
     // 지운 과목에는 블록이 없었으므로 남은 블록은 모두 다른 과목 것
-    const replanned = hadExamEnd && (await r.hasAnyTasks(ownerId));
+    const replanned = (hadExamEnd || classesChanged) && (await r.hasAnyTasks(ownerId));
     const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
     return { course, replanned, schedule };
   });
