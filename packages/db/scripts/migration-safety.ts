@@ -36,3 +36,22 @@ export function unsafeStatements(sql: string): string[] {
     return reasons.length ? [`${[...new Set(reasons)].join(", ")}: ${s.slice(0, 160)}`] : [];
   });
 }
+
+export interface MigrationChange {
+  /** git diff --name-status의 상태: A(추가) | M(수정) */
+  status: "A" | "M";
+  file: string;
+  sql: string;
+}
+
+/**
+ * PR에서 바뀐 마이그레이션 파일마다 문제를 찾습니다.
+ * 이미 머지된 파일을 고치면 prisma migrate deploy는 적용된 이름만 보고 건너뛰어 운영 DB에 반영되지 않으므로(오류도 없음) 막습니다.
+ */
+export function migrationProblems(changes: MigrationChange[]): string[] {
+  return changes.flatMap(({ status, file, sql }) =>
+    status === "M"
+      ? [`${file}\n  이미 머지된 마이그레이션을 고쳤습니다. 적용된 DB에는 반영되지 않으니 새 마이그레이션으로 추가하세요`]
+      : unsafeStatements(sql).map((problem) => `${file}\n  ${problem}`),
+  );
+}

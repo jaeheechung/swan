@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { unsafeStatements } from "../scripts/migration-safety";
+import { migrationProblems, unsafeStatements } from "../scripts/migration-safety";
 
 describe("마이그레이션 안전 검사 (#236)", () => {
   it.each([
@@ -31,5 +31,13 @@ describe("마이그레이션 안전 검사 (#236)", () => {
   it("이유를 적은 예외 주석이 있으면 통과, 이유가 비면 막음", () => {
     expect(unsafeStatements('-- allow-unsafe-migration: 쓰는 코드 없음 (#1)\nDROP TABLE "a";')).toEqual([]);
     expect(unsafeStatements('-- allow-unsafe-migration:\nDROP TABLE "a";')).toHaveLength(1);
+  });
+
+  it("이미 머지된 마이그레이션을 고치면 내용과 상관없이 막음 (deploy가 건너뛰어 운영 DB에 반영되지 않음)", () => {
+    const sql = 'ALTER TABLE "course" ADD COLUMN "a" TEXT;';
+    expect(migrationProblems([{ status: "A", file: "new.sql", sql }])).toEqual([]);
+    expect(migrationProblems([{ status: "M", file: "old.sql", sql: `-- allow-unsafe-migration: 이유\n${sql}` }])).toEqual([
+      expect.stringContaining("이미 머지된"),
+    ]);
   });
 });
