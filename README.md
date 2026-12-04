@@ -66,5 +66,5 @@ docs/                 명세 · 구현 계획 · 환경 구축
 - [제품 명세](docs/spec/SWAN-spec.md)
 - [구현 방향](docs/01-implementation-plan.md)
 - [개발 환경 구축](docs/02-dev-environment.md) — Docker·로컬 DB 명령 포함
-- [스테이징 배포](docs/04-deploy.md) — Vercel·서버 Postgres 연결 순서, 환경변수
+- [배포](docs/04-deploy.md) — Vercel·Supabase 연결 순서, 릴리스(main → release), 백업, 환경변수
 - [협업 규칙](CONTRIBUTING.md) · [에이전트 지침](AGENTS.md)

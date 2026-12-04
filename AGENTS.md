@@ -34,6 +34,6 @@
 - 가짜로 만들었거나 단순화한 부분에는 `TODO(LLM 파트)` · `TODO(스케줄러 파트)` · `TODO(프론트 파트)` · `TODO(백엔드 파트)`를 단다.
 - 규칙·계산 로직에는 vitest 테스트를 함께 추가한다. 명세 §10.2 사례를 테스트 이름에 그대로 써도 좋다.
 - 커밋 메시지: `feat(web): ...`, `fix(scheduler): ...`, `test(contracts): ...` (Conventional Commits)
-- `main`에 직접 push하지 않는다. 작업 브랜치(`main`에서 분기)에서 커밋하고 PR로 올린다.
+- `main`과 `release`(운영 배포 전용, `docs/04-deploy.md` 6절)에 직접 push하지 않는다(첫 배포 때 저장소 소유자의 1회만 예외). 작업 브랜치(`main`에서 분기)에서 커밋하고 PR로 올린다.
 - `.env*`, API 키를 커밋하지 않는다.
 - 패키지를 새로 추가할 때는 이유를 PR에 적는다.

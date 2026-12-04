@@ -25,12 +25,17 @@ jobs:
       TEST_DATABASE_URL: postgresql://swan:swan@localhost:5432/swan_test
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # PR에서는 HEAD^1 = 대상 브랜치 (마이그레이션 검사의 기준)
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile # postinstall에서 prisma generate
+      - name: 마이그레이션 안전 검사 (#236, docs/04-deploy.md 6절)
+        if: github.event_name == 'pull_request'
+        run: pnpm --filter @swan/db check:migrations HEAD^1
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
