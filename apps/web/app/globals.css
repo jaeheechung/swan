@@ -622,3 +622,33 @@ button.wk-item.editable:hover:not(:disabled) { background: rgba(128, 141, 160, 0
 }
 .account-id { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 760px) { .account-id { max-width: 120px; } }
+
+/* 공개 화면: 서비스 소개·개인정보처리방침 (로그인 없이 봄, Google OAuth 심사 요건) */
+.foot-links { display: inline-flex; gap: 14px; margin-left: 14px; }
+.foot-links a { color: var(--faint); }
+.public { max-width: 820px; margin: 0 auto; }
+.public-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 32px; }
+.public-head .logo .logo-swan { height: 96px; }
+.public-head .logo .logo-word { height: 50px; margin-bottom: 10px; margin-left: -22px; }
+.public-nav { display: flex; align-items: center; gap: 20px; padding-bottom: 12px; }
+.public-nav a { color: var(--muted); text-decoration: none; font-weight: 500; }
+.public-nav a:hover { color: var(--ink); }
+.public-nav .public-login { color: var(--ink); font-weight: 700; }
+.public-body h1 { font-size: 2rem; margin-bottom: 14px; }
+.public-body h2 { margin-top: 40px; }
+.public-body .lead { font-size: 1.05rem; color: var(--ink-2); max-width: 720px; }
+.public-body > p:has(> .btn) { margin: 24px 0 8px; }
+.public-steps { padding-left: 1.3em; }
+.public-steps li { margin: 8px 0; }
+.public-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin: 8px 0; }
+.public-table th, .public-table td { text-align: left; vertical-align: top; padding: 10px 12px 10px 0; border-bottom: 1.5px dotted var(--hair); }
+.public-table th { font-weight: 700; color: var(--muted); }
+.public-table td:first-child { white-space: nowrap; font-weight: 600; }
+.public-en { margin-top: 56px; padding-top: 8px; border-top: 1.5px solid var(--hair); color: var(--ink-2); font-size: 0.92rem; }
+@media (max-width: 600px) {
+  .public-table, .public-table tbody, .public-table tr, .public-table td { display: block; }
+  .public-table thead { display: none; }
+  .public-table tr { padding: 10px 0; border-bottom: 1.5px dotted var(--hair); }
+  .public-table td { border: none; padding: 2px 0; }
+  .foot-links { display: flex; margin: 6px 0 0; }
+}

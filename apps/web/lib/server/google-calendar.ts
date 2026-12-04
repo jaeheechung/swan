@@ -6,7 +6,8 @@
  *   재계획 때 스케줄러 busy로 넘어가 일정이 있는 시간대에는 배정하지 않음 (planning.ts loadReplanInput).
  * 외부 SDK(googleapis)를 추가하지 않고 REST를 fetch로 부릅니다. fetchImpl은 테스트에서 바꿔 끼움.
  *
- * 구현 가정: 범위는 읽기 전용 calendar.readonly + 계정 표시용 email. 종일 일정·'바쁨 아님(투명)'·거절한 일정·취소된 일정은 빼고,
+ * 구현 가정: 범위는 일정 읽기 전용 calendar.events.readonly + 계정 표시용 email. Google 심사가 가장 좁은 범위를 요구해 calendar.readonly에서 줄임
+ *   (우리는 기본 캘린더의 일정 목록 events.list만 부름 — 캘린더 목록·설정은 읽지 않음). 종일 일정·'바쁨 아님(투명)'·거절한 일정·취소된 일정은 빼고,
  *   시각이 있는 일정만 바쁜 시간으로 봄 (종일 "시험기간" 같은 표시가 하루 전체를 막지 않게).
  * 구현 가정: GOOGLE_CLIENT_ID·GOOGLE_CLIENT_SECRET·GOOGLE_TOKEN_KEY(토큰 암호화 키)가 없으면 연동은 꺼진 상태(configured: false)
  *   — 나머지 기능은 그대로 동작. 리디렉션 URI는 GOOGLE_REDIRECT_URI, 개발에서만 없으면 요청 출처 + /api/calendar/google/callback
@@ -19,7 +20,7 @@ import { parseTokenKey } from "./token-crypto";
 export const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 export const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const GOOGLE_EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
-export const GOOGLE_SCOPES = ["openid", "email", "https://www.googleapis.com/auth/calendar.readonly"];
+export const GOOGLE_SCOPES = ["openid", "email", "https://www.googleapis.com/auth/calendar.events.readonly"];
 export const CALLBACK_PATH = "/api/calendar/google/callback";
 export const STATE_COOKIE = "swan_gcal_state";
 /** 구현 가정: 한 번 동기화에서 읽는 일정 상한 (바쁜 시간 저장 상한 CALENDAR_BUSY_MAX와 같음) */

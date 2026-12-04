@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/client/api";
 import { COURSE_COLORS, courseColor } from "@/lib/client/format";
+import { isPublicPage } from "@/lib/shared/auth-rules";
 import { formatExamTimes, toExamTimes } from "@/lib/shared/exam-time";
 
 interface CourseColors {
@@ -24,7 +25,7 @@ export function CourseColorProvider({ children }: { children: ReactNode }) {
   const [courses, setCourses] = useState<Course[]>([]);
   const [times, setTimes] = useState<Record<string, string>>({});
   const refresh = useCallback(() => {
-    if (window.location.pathname === "/login") return; // 로그인 전에는 과목이 없음 (#87)
+    if (isPublicPage(window.location.pathname)) return; // 로그인 전에 보는 화면에는 과목이 없음 (#87)
     api<{ courses: Course[]; exam_start_at: Record<string, string>; exam_end_at: Record<string, string> }>("/api/courses")
       .then((r) => {
         setCourses(r.courses);

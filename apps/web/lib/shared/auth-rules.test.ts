@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { crossSiteWrite, inAppBrowser, loginRequired, safeNext } from "./auth-rules";
+import { crossSiteWrite, inAppBrowser, isPublicPage, loginRequired, safeNext } from "./auth-rules";
 
 describe("로그인 규칙", () => {
   it("운영 빌드는 언제나 로그인 필수 — 환경변수로 끌 수 없다. 로컬은 SWAN_REQUIRE_LOGIN=1일 때만", () => {
@@ -15,6 +15,11 @@ describe("로그인 규칙", () => {
   it("로그인 뒤 돌아갈 곳은 우리 화면만", () => {
     expect(safeNext("/weeks/2026-12-07?x=1")).toBe("/weeks/2026-12-07?x=1");
     for (const bad of [null, "", "https://evil.example", "//evil.example", "/\\evil.example", "/\t/evil.example", "javascript:alert(1)", "/api/auth/logout", "/login", "/login?next=/login"]) expect(safeNext(bad), String(bad)).toBe("/");
+  });
+
+  it("로그인 없이 보는 화면은 로그인·서비스 소개·개인정보처리방침뿐 (Google OAuth 심사 요건)", () => {
+    for (const p of ["/login", "/about", "/privacy"]) expect(isPublicPage(p), p).toBe(true);
+    for (const p of ["/", "/schedule", "/plan/new", "/about/x", "/privacy/", "/api/auth/me"]) expect(isPublicPage(p), p).toBe(false);
   });
 
   it("다른 사이트에서 온 쓰기만 막는다", () => {
