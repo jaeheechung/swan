@@ -1,6 +1,7 @@
 /** 규칙 기반 최초 배치·재계획 엔진 (§4.3, §4.5, §9). */
 import type { Course, StudyUnit, Task } from "@swan/contracts";
 import { resolveCoreConflicts } from "./core-conflicts";
+import type { WorkMeter } from "./budget";
 import { subtractBusyWindows, type TimeWindow } from "./availability-intervals";
 import { examDayPeriods } from "./exam-day";
 import { reserveReviewRounds } from "./first-review";
@@ -10,7 +11,7 @@ import { spaceReviews } from "./review-spacing";
 import { dailyPace, paceDay } from "./daily-pace";
 import { levelFinalReviews } from "./review-leveling";
 import { effectiveAvailability, type AvailabilityChanges, type AvailabilityWindow } from "./dated-availability";
-import { MAX_BLOCK_MINUTES, STEP, relevantStudyBlocks, StudyTimeline, type PreservedStudyBlock } from "./study-limits";
+import { MAX_BLOCK_MINUTES, STEP, instant, isoOf, relevantStudyBlocks, StudyTimeline, type PreservedStudyBlock } from "./study-limits";
 
 export type { AvailabilityWindow, WeeklyAvailability } from "./dated-availability";
 export { listAvailableWindows } from "./dated-availability";
@@ -65,7 +66,33 @@ function courseStage(task: Task): number {
   return 2;
 }
 
-export function schedule(input: ScheduleInput): ScheduleResult {
+/**
+ * #271 한 번의 schedule 호출에서 배정 엔진(allocateInOrder)을 몇 번 돌렸는지. 회귀 테스트·측정용이며 결과에는 영향이 없다.
+ * - allocations: 모든 과업을 처음부터 다시 배치한 횟수 (핵심 교환 시도·복습 자리 예약 탐색 등, 비싼 호출)
+ * - reviewFits: 복습 하나를 고정된 시간표 사이에 끼워 본 횟수 (복습 간격·자리 다툼·고른 분배, 싼 호출)
+ */
+export interface ScheduleStats {
+  allocations: number;
+  reviewFits: number;
+  /** 배정 엔진이 한 일의 양 (budget.ts WorkMeter) */
+  work?: number;
+}
+
+export function schedule(input: ScheduleInput, stats: ScheduleStats = { allocations: 0, reviewFits: 0 }): ScheduleResult {
+  const meter: WorkMeter = { used: 0 };
+  const allocateInOrder = (input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string,
+    rotate = false, pace?: Pace) => {
+    stats.allocations++;
+    const result = allocateAll(input, order, promote, defer, rotate, pace, meter);
+    stats.work = meter.used;
+    return result;
+  };
+  const fitOne = (single: ScheduleInput) => {
+    stats.reviewFits++;
+    const result = allocateAll(single, undefined, undefined, undefined, false, undefined, meter);
+    stats.work = meter.used;
+    return result;
+  };
   const now = Date.parse(input.now);
   const preservedStudyBlocks = relevantStudyBlocks(input.preservedStudyBlocks, now);
   const spans = effectiveAvailability({ ...input, busy: [...(input.busy ?? []), ...preservedStudyBlocks] }, now);
@@ -97,17 +124,18 @@ export function schedule(input: ScheduleInput): ScheduleResult {
       if (!prepared.units?.length) return normal;
       const rotated = allocateInOrder(prepared, undefined, promote, defer, true, pace);
       return preservesCoverage(prepared.tasks, normal.blocks, rotated.blocks) ? rotated : normal;
-    });
+    }, meter);
     const finish = (plan: SchedulePlan) => {
       const result = reserveReviewRounds(
         prepared,
         order => order ? allocateInOrder(prepared, order, undefined, undefined, false, pace) : plan,
-        ordinary => spaceReviews(prepared, ordinary, single => allocateInOrder(single)),
+        ordinary => spaceReviews(prepared, ordinary, fitOne, meter),
         pace === undefined,
+        meter,
       );
       // 마지막 차수 고르기는 하루 상한과 따로 켠다 — 학습·기출이 모두 끝나 상한이 없는 재계획에도 적용한다.
       // 구현 가정: 고른 분배는 보류가 없을 때만 쓴다(배정 수를 줄이지 않는다).
-      const leveled = result.unplaced.length ? result : levelFinalReviews(prepared, result, single => allocateInOrder(single));
+      const leveled = result.unplaced.length ? result : levelFinalReviews(prepared, result, fitOne, meter);
       return { ...leveled, unplaced: [...leveled.unplaced, ...[...blocked].map(task_id => ({ task_id, reason: "PREREQUISITE" as const }))] };
     };
     if (!base.conflict) return finish(base);
@@ -134,9 +162,11 @@ export function schedule(input: ScheduleInput): ScheduleResult {
 /** #230 하루 학습·기출 상한(분)과, 상한 안에서 학습·기출을 복습보다 먼저 둘지. */
 interface Pace { minutes: number; learningFirst: boolean }
 
-function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string, rotate = false,
-  pace?: Pace): ScheduleResult {
-  const windows = input.windows.map(w => ({ start: Date.parse(w.start), end: Date.parse(w.end) }));
+function allocateAll(input: ScheduleInput, order?: ReadonlyMap<string, number>, promote?: string, defer?: string, rotate = false,
+  pace?: Pace, meter?: WorkMeter): ScheduleResult {
+  // #271 이 배치에서 한 일의 양(과업을 살펴본 횟수 등). 시간 대신 쓰는 결정적인 비용 척도다.
+  let work = 0;
+  const windows = input.windows.map(w => ({ start: instant(w.start), end: instant(w.end) }));
   const courseById = new Map(input.courses.map(c => [c.course_id, c]));
 
   // 배정할 수 없었던 핵심 과업을 같은 자리의 다른 후보보다 먼저 시도한다.
@@ -181,12 +211,28 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
   // A task can be interrupted by a course switch. If it cannot finish, release all its
   // provisional pieces and retry the remaining tasks on the original calendar.
   const noCapacity = new Set<string>();
+  const positions = new Map(sorted.map((t, i) => [t, i]));
+  const prerequisiteLists = sorted.map(t => prerequisites.get(t.task_id)!);
   for (;;) {
     const pending = sorted.filter(t => !noCapacity.has(t.task_id));
+    work += sorted.length + (input.preservedStudyBlocks?.length ?? 0);
     const finished = new Set([...tasksById.values()].filter(t => t.remaining_percent === 0).map(t => t.task_id));
     const learned = new Set(input.completedUnitIds);
-    const ready = (t: Task) => t.required_unit_ids.every(u => learned.has(u)) &&
-      prerequisites.get(t.task_id)!.every(id => finished.has(id));
+    // #271 learned·finished는 한 번의 배치 안에서 늘기만 하므로, 과업마다 이미 확인한 선행조건 위치부터 이어서 본다.
+    // (매 자리마다 처음부터 다시 훑던 것과 결과는 같다.)
+    const unitsChecked = new Int32Array(sorted.length), prerequisitesChecked = new Int32Array(sorted.length);
+    const isReady = new Uint8Array(sorted.length);
+    const ready = (t: Task) => {
+      const i = positions.get(t)!;
+      if (isReady[i]) return true;
+      const units = t.required_unit_ids, required = prerequisiteLists[i]!;
+      let unit = unitsChecked[i]!, prerequisite = prerequisitesChecked[i]!;
+      while (unit < units.length && learned.has(units[unit]!)) unit++;
+      if (unit === units.length) while (prerequisite < required.length && finished.has(required[prerequisite]!)) prerequisite++;
+      unitsChecked[i] = unit;
+      prerequisitesChecked[i] = prerequisite;
+      return !!(isReady[i] = Number(unit === units.length && prerequisite === required.length));
+    };
     const remaining = new Map(pending.map(t => [t.task_id,
       Math.ceil((input.estimatedMinutes[t.task_id] ?? MAX_BLOCK_MINUTES) / 10) * STEP]));
     const timeline = new StudyTimeline(input.preservedStudyBlocks);
@@ -200,25 +246,48 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
       let at = window.start;
       while (at + STEP <= window.end && pending.length) {
         timeline.advance(at);
-        const room = (t: Task) => timeline.capacity(t.course_id, at,
-          Math.min(window.end, deadline(t)) - at);
-        let eligible = pending.filter(t => ready(t) && room(t) >= STEP && !capped(t, at));
+        // #271 같은 자리에서 남은 용량은 과목(과 그 마감)에만 달려 있어 과목별로 한 번만 계산한다.
+        const rooms = new Map<string, number>();
+        const room = (t: Task) => {
+          let value = rooms.get(t.course_id);
+          if (value === undefined) rooms.set(t.course_id, value = timeline.capacity(t.course_id, at, Math.min(window.end, deadline(t)) - at));
+          return value;
+        };
+        // 용량(과목별로 한 번)을 먼저 본다 — 마감이 지난 과목의 과업은 선행조건을 확인할 필요가 없다. 순서만 바뀌고 결과는 같다.
+        const accepts = (t: Task) => room(t) >= STEP && ready(t) && !capped(t, at);
         // 상한 안에서는 학습·기출이 먼저다. 복습은 남는 자리에서 임시로 잡고 spaceReviews가 목표일로 옮긴다.
-        if (pace?.learningFirst) eligible = [...eligible.filter(t => t.activity !== "REVIEW"), ...eligible.filter(t => t.activity === "REVIEW")];
+        // #271 후보 전체가 아니라 실제로 쓰는 앞부분만 만든다: 첫 후보, 그리고 교차 순서(nextReview)가 보는
+        // "첫 후보와 같은 과목·등급의 복습이 이어지는 구간"까지. 전체 목록의 앞부분과 같아 결과는 같다.
+        const eligible: Task[] = [];
+        const collect = (wanted: (t: Task) => boolean) => {
+          for (const t of pending) {
+            work++;
+            if (!wanted(t) || !accepts(t)) continue;
+            const base = eligible[0];
+            if (base && !(rotate && base.activity === "REVIEW" && !splits.has(base.task_id) &&
+              t.activity === "REVIEW" && t.course_id === base.course_id && t.tier === base.tier)) return;
+            eligible.push(t);
+          }
+        };
+        if (pace?.learningFirst) {
+          collect(t => t.activity !== "REVIEW");
+          if (!eligible.length) collect(t => t.activity === "REVIEW");
+        } else collect(() => true);
         if (!eligible.length) {
           at = timeline.nextOpportunity(at, window.end);
           continue;
         }
         const next = rotate && !splits.has(eligible[0]!.task_id)
-          ? nextReview(input, eligible, blocks, at, learned) : 0;
+          ? (work += blocks.length, nextReview(input, eligible, blocks, at, learned)) : 0;
         const task = eligible[next]!;
         const id = task.task_id;
         const left = remaining.get(id)!;
         let duration = Math.min(left, room(task));
         // A switch can itself be split. Leave the earlier exam its last usable study time.
         if (duration > STEP && task !== pending[0]) {
-          const urgent = pending.find(t => ready(t) && deadline(t) >= at + STEP &&
-            deadline(t) < deadline(task) && room(t) < STEP);
+          work += pending.length;
+          const urgent = pending.find(t => deadline(t) >= at + STEP &&
+            deadline(t) < deadline(task) && room(t) < STEP && ready(t));
           if (urgent) {
             const due = deadline(urgent);
             const available = windows.reduce((sum, w) => sum + Math.max(0, Math.min(w.end, due) - Math.max(w.start, at)), 0);
@@ -233,7 +302,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
           continue;
         }
         const end = at + duration, split = splits.get(id) ?? 0;
-        blocks.push({ task_id: id, start: new Date(at).toISOString(), end: new Date(end).toISOString(), split_index: split });
+        blocks.push({ task_id: id, start: isoOf(at), end: isoOf(end), split_index: split });
         timeline.place(task.course_id, at, duration);
         if (task.activity !== "REVIEW") started.set(paceDay(at), (started.get(paceDay(at)) ?? 0) + duration / 60_000);
         splits.set(id, split + 1);
@@ -257,6 +326,7 @@ function allocateInOrder(input: ScheduleInput, order?: ReadonlyMap<string, numbe
       noCapacity.add(partial.task_id);
       continue;
     }
+    if (meter) meter.used += work;
     return { blocks, unplaced: sorted.filter(t => !finished.has(t.task_id))
       .map(t => ({ task_id: t.task_id, reason: ready(t) ? "NO_CAPACITY" : "PREREQUISITE" })) };
   }

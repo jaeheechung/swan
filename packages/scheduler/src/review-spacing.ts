@@ -1,20 +1,36 @@
 import type { Task } from "@swan/contracts";
 import type { AvailabilityWindow, ScheduleBlock, ScheduleInput, ScheduleResult } from "./index";
 import { completionTimes, koreaDay, koreaMidnight, reviewAnchor, reviewTargetDay, singleUnit } from "./review-target";
-import { respectsStudyLimits } from "./study-limits";
+import { instant, isoOf, respectsStudyLimits } from "./study-limits";
+import { REVIEW_SEARCH_WORK_LIMIT, searchBudget, type WorkMeter } from "./budget";
 
 export type Allocate = (input: ScheduleInput) => ScheduleResult;
+
+/**
+ * #271 복습 자리 다툼(resolveReviewContention)에서 두 복습의 자리를 바꿔 보는 끼워 보기 횟수 상한.
+ * 구현 가정: 시간이 아니라 횟수(와 budget.ts의 일의 양)로 잘라 같은 입력이면 같은 결과다. 상한에 닿으면 남은 비교를 건너뛰고, 그때까지 고친
+ * 유효한 시간표를 쓴다(보류된 복습을 빈자리에 넣는 단계는 상한과 관계없이 계속한다).
+ * 이슈 표의 입력에서는 이 단계 한 번에 많아야 약 1만 5천 번 끼워 본다.
+ */
+export const MAX_CONTENTION_FITS = 30_000;
 type FitReview = (task: Task, occupied: ScheduleBlock[], after: number, before: number) => ScheduleBlock[];
-const iso = (at: number) => new Date(at).toISOString();
-const timeOrder = (a: ScheduleBlock, b: ScheduleBlock) => Date.parse(a.start) - Date.parse(b.start);
+const iso = isoOf;
+const timeOrder = (a: ScheduleBlock, b: ScheduleBlock) => instant(a.start) - instant(b.start);
 
 function freeWindows(windows: AvailabilityWindow[], occupied: ScheduleBlock[], after: number, before: number) {
   const free: AvailabilityWindow[] = [];
-  const busy = occupied.map((block) => [Date.parse(block.start), Date.parse(block.end)] as const);
+  const busy = occupied.map((block) => [instant(block.start), instant(block.end)] as const);
+  // #271 이미 지난 배정은 다음 구간에도 영향이 없으므로 건너뛴다(앞에서부터 다시 훑던 것과 결과가 같다).
+  let skip = 0, lastStart = -Infinity;
   for (const window of windows) {
-    let start = Math.max(after, Date.parse(window.start));
-    const end = Math.min(before, Date.parse(window.end));
-    for (const [left, right] of busy) {
+    let start = Math.max(after, instant(window.start));
+    const end = Math.min(before, instant(window.end));
+    if (start >= end) continue;
+    if (start < lastStart) skip = 0;
+    lastStart = start;
+    while (skip < busy.length && busy[skip]![1] <= start) skip++;
+    for (let i = skip; i < busy.length; i++) {
+      const [left, right] = busy[i]!;
       if (left >= end) break;
       if (left > start && start < end) free.push({ start: iso(start), end: iso(left) });
       start = Math.max(start, right);
@@ -49,7 +65,7 @@ export function reviewFitter(input: ScheduleInput, allocate: Allocate) {
   return { fit, validCalendar };
 }
 
-export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, allocate: Allocate): ScheduleResult {
+export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, allocate: Allocate, meter?: WorkMeter): ScheduleResult {
   const byId = new Map(input.tasks.map((t) => [t.task_id, t]));
   const courses = new Map(input.courses.map((c) => [c.course_id, c]));
   const readyAt = Date.parse(input.now);
@@ -149,12 +165,18 @@ export function spaceReviews(input: ScheduleInput, baseline: ScheduleResult, all
     }
   }
   if (!validCalendar(blocks)) return baseline;
-  return resolveReviewContention(input, { ...baseline, blocks, unplaced }, fit, validCalendar);
+  return resolveReviewContention(input, { ...baseline, blocks, unplaced }, fit, validCalendar, meter);
 }
 
 /** Compare concrete alternative placements for two reviews. All other assigned work remains reserved. */
-function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, fit: FitReview,
-  validCalendar: (blocks: ScheduleBlock[]) => boolean): ScheduleResult {
+function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, fitReview: FitReview,
+  validCalendar: (blocks: ScheduleBlock[]) => boolean, meter?: WorkMeter): ScheduleResult {
+  const exhausted = searchBudget(meter, REVIEW_SEARCH_WORK_LIMIT);
+  const fits = { used: 0 };
+  const fit: FitReview = (...args) => {
+    fits.used++;
+    return fitReview(...args);
+  };
   const byId = new Map(input.tasks.map((t) => [t.task_id, t]));
   const courses = new Map(input.courses.map((c) => [c.course_id, c]));
   const flagged = new Set(input.reviewNeededUnitIds ?? []);
@@ -247,6 +269,8 @@ function resolveReviewContention(input: ScheduleInput, initial: ScheduleResult, 
     }
     if (start !== undefined && (goal === undefined || koreaDay(start) === goal)) continue;
     for (const other of reviews) {
+      // #271 자리 다툼 비교는 더 나은 날짜를 찾는 선택 단계다. 끼워 보기 예산을 다 쓰면 지금까지의 유효한 시간표를 쓴다.
+      if (fits.used >= MAX_CONTENTION_FITS || exhausted()) break;
       if (task === other || dependsOn(task, other.task_id) || dependsOn(other, task.task_id)) continue;
       const occupiedStart = state.starts.get(other.task_id);
       if (occupiedStart === undefined) continue;

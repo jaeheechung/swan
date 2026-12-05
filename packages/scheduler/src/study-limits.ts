@@ -8,6 +8,30 @@ const COURSE_LIMIT = 120 * 60_000;
 // Wall-clock time from the end of the 120th minute. Other courses may use this interval.
 const COURSE_REST = 60 * 60_000;
 
+// #271 복습 자리를 찾을 때 같은 ISO 시각 문자열을 수만 번 다시 해석하므로 결과를 기억해 둔다(순수 함수라 결과는 같다).
+// 시각은 10분 단위라 서로 다른 값이 많지 않지만, 오래 떠 있는 서버에서 끝없이 커지지 않게 상한을 둔다.
+const CACHE_LIMIT = 100_000;
+const parsed = new Map<string, number>();
+const formatted = new Map<number, string>();
+/** Date.parse와 같다. */
+export function instant(iso: string): number {
+  let value = parsed.get(iso);
+  if (value === undefined) {
+    if (parsed.size >= CACHE_LIMIT) parsed.clear();
+    parsed.set(iso, value = Date.parse(iso));
+  }
+  return value;
+}
+/** new Date(at).toISOString()과 같다. */
+export function isoOf(at: number): string {
+  let value = formatted.get(at);
+  if (value === undefined) {
+    if (formatted.size >= CACHE_LIMIT) formatted.clear();
+    formatted.set(at, value = new Date(at).toISOString());
+  }
+  return value;
+}
+
 export interface PreservedStudyBlock extends AvailabilityWindow {
   course_id: string;
 }
@@ -55,8 +79,8 @@ const valid = (run: Run) => !run.earlyReturn && (!run.hasNewStudy || run.study <
 /** Moving a review away can also remove the only course switch between two existing blocks. */
 export function respectsStudyLimits(blocks: ScheduleBlock[], courses: ReadonlyMap<string, string>, fixed: PreservedStudyBlock[] = []) {
   const entries = [
-    ...blocks.map(b => ({ course: courses.get(b.task_id)!, start: Date.parse(b.start), end: Date.parse(b.end), isNew: true })),
-    ...fixed.map(b => ({ course: b.course_id, start: Date.parse(b.start), end: Date.parse(b.end), isNew: false })),
+    ...blocks.map(b => ({ course: courses.get(b.task_id)!, start: instant(b.start), end: instant(b.end), isNew: true })),
+    ...fixed.map(b => ({ course: b.course_id, start: instant(b.start), end: instant(b.end), isNew: false })),
   ].sort((a, b) => a.start - b.start);
   let run = empty;
   for (const b of entries) {
@@ -74,7 +98,7 @@ export class StudyTimeline {
   private readonly fixed;
 
   constructor(preserved: PreservedStudyBlock[] = []) {
-    this.fixed = preserved.map(b => ({ course: b.course_id, start: Date.parse(b.start), end: Date.parse(b.end) }))
+    this.fixed = preserved.map(b => ({ course: b.course_id, start: instant(b.start), end: instant(b.end) }))
       .filter(b => b.end > b.start).sort((a, b) => a.start - b.start);
   }
 
