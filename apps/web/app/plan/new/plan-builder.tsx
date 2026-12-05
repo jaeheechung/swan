@@ -6,11 +6,12 @@
 import type { ExternalOutputKind } from "@swan/agent";
 import type { Chapter, Course, PriorityLevel, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
 import Link from "next/link";
-import { type PointerEvent, useEffect, useMemo, useState } from "react";
+import { type MouseEvent, type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText } from "@/lib/client/api";
 import { type ExamTimes, examTimeBody, examTimeProblem, formatExamTimes, NO_TIMES, toExamTimes } from "@/lib/shared/exam-time";
+import { COURSE_NAME_MAX } from "@/lib/shared/course-name";
 import { examDateRange } from "@/lib/shared/exam-range";
-import { emptyWeek, runsOf, SLOT_MIN, SLOTS, slotTime, toSlot, type Week, weekFromWeekly, weeklyFromWeek } from "@/lib/shared/week-grid";
+import { emptyWeek, runsOf, SLOT_MIN, SLOTS, slotTime, toSlot, type Week, weekFromWeekly, weeklyFromWeek, withCell } from "@/lib/shared/week-grid";
 import type { WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
   daysBetween,
@@ -444,7 +445,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
                       }}
                       onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
                     >
-                      <input required autoFocus aria-label="과목명" value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
+                      <input required autoFocus aria-label="과목명" maxLength={COURSE_NAME_MAX} value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
                       <input required type="date" min={examMin} max={examMax} aria-label="시험일" value={editing.exam_date} onChange={(e) => setEditing({ ...editing, exam_date: e.target.value })} />
                       <ExamTimeInputs value={editing.times} onChange={(times) => setEditing({ ...editing, times })} />
                       <span className="row" style={{ gap: 8 }}>
@@ -480,7 +481,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
                     void addCourse();
                   }}
                 >
-                  <input required placeholder="과목 추가 (예: 금융공학)" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+                  <input required placeholder="과목 추가 (예: 금융공학)" maxLength={COURSE_NAME_MAX} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
                   <input required type="date" min={examMin} max={examMax} aria-label="시험일" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} />
                   <ExamTimeInputs value={newTimes} onChange={setNewTimes} />
                   <select aria-label="중요도" value={form.priority_level} onChange={(e) => setForm({ ...form, priority_level: e.target.value as PriorityLevel })}>
@@ -660,8 +661,8 @@ function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[
   }, []);
   const setCell = (d: number, h: number, v: boolean) => {
     // 수업 칸(#209)은 고정 일정이라 새로 칠하지 않음 (예전에 칠한 칸을 지우는 것은 됨)
-    if (week[d]![h] === v || (v && cellInClass(classes, d, h))) return;
-    onChange(week.map((day, i) => (i === d ? day.map((x, j) => (j === h ? v : x)) : day)));
+    const next = withCell(week, d, h, v, cellInClass(classes, d, h));
+    if (next) onChange(next);
   };
   const down = (d: number, h: number) => (e: PointerEvent) => {
     e.preventDefault();
@@ -670,6 +671,11 @@ function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[
     const v = !week[d]![h];
     setPaint(v);
     setCell(d, h, v);
+  };
+  // #277: Enter·Space로 누른 버튼은 detail 0인 click만 옴 — 포인터는 pointerdown에서 이미 칠했으므로 detail 0일 때만 토글
+  const keyToggle = (d: number, h: number) => (e: MouseEvent) => {
+    if (e.detail !== 0) return;
+    setCell(d, h, !week[d]![h]);
   };
   return (
     <div className="week">
@@ -702,6 +708,7 @@ function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[
                 aria-pressed={week[d]![h]}
                 disabled={cellInClass(classes, d, h) && !week[d]![h]}
                 onPointerDown={down(d, h)}
+                onClick={keyToggle(d, h)}
                 onPointerEnter={() => paint !== null && setCell(d, h, paint)}
               />
             ))}

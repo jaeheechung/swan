@@ -401,6 +401,7 @@ input.range { width: 100%; margin: 8px 0 4px; }
   background: repeating-linear-gradient(45deg, var(--chestnut) 0 1.2px, #fff 1.2px 4.5px); }
 .week-cell { position: relative; z-index: 1; border: none; border-radius: 4px; padding: 0; background: transparent; min-height: 0; }
 .week-cell:hover:not(:disabled) { background: rgba(74, 64, 56, 0.07); }
+.week-cell:focus-visible { outline: 2px solid var(--ink); outline-offset: -1px; }
 .course-tabs { display: flex; gap: 22px; margin: 12px 0 18px; }
 .course-tab { border: none; padding: 0; background: none; font-size: 1.5rem; font-weight: 800; color: var(--faint); display: inline-flex; align-items: center; gap: 8px; }
 .course-tab:hover:not(:disabled) { background: none; color: var(--ink-2); }
