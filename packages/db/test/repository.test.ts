@@ -17,7 +17,7 @@ import {
   ScopeNotDeletableError,
   SourceNotReplaceableError,
 } from "../src/repository";
-import { CourseUpdate } from "../src/types";
+import { COURSE_NAME_MAX, CourseCreate, CourseUpdate } from "../src/types";
 import { InvalidTimerTransitionError } from "../src/timer";
 import { createTestDb, testDbUrl, truncateAll } from "./helpers";
 
@@ -427,12 +427,16 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
       expect(r.course).toMatchObject({ name: "금융공학 II", priority_level: "HIGH", exam_date: "2026-12-10" });
     });
 
-    it("CourseUpdate: 빈 객체·알 수 없는 키(course_id)·null·형식 아닌 시험일·빈 이름·잘못된 중요도는 거부", async () => {
+    it("CourseUpdate: 빈 객체·알 수 없는 키(course_id)·null·형식 아닌 시험일·빈 이름·100자 넘는 이름·잘못된 중요도는 거부", async () => {
       expect(CourseUpdate.safeParse({ name: "x" }).data).toEqual({ name: "x" });
-      for (const bad of [{}, { course_id: "c" }, { name: "x", owner_id: OTHER }, { name: null }, { exam_date: "2026/12/02" }, { name: "  " }, { priority_level: "URGENT" }]) {
+      for (const bad of [{}, { course_id: "c" }, { name: "x", owner_id: OTHER }, { name: null }, { exam_date: "2026/12/02" }, { name: "  " }, { name: "가".repeat(101) }, { priority_level: "URGENT" }]) {
         expect(CourseUpdate.safeParse(bad).success).toBe(false);
       }
       await expect(repo.updateCourse(OWNER, course.course_id, {} as CourseUpdate)).rejects.toThrow();
+      // #278: 과목명 상한은 등록·수정 모두 (앞뒤 공백을 뺀 길이)
+      expect(CourseCreate.safeParse({ name: "가".repeat(COURSE_NAME_MAX + 1), exam_date: "2026-12-10" }).success).toBe(false);
+      expect(CourseCreate.safeParse({ name: ` ${"가".repeat(COURSE_NAME_MAX)} `, exam_date: "2026-12-10" }).success).toBe(true);
+      await expect(repo.updateCourse(OWNER, course.course_id, { name: "가".repeat(COURSE_NAME_MAX + 1) })).rejects.toThrow();
       expect(await repo.getCourse(OWNER, course.course_id)).toEqual(course);
     });
 
