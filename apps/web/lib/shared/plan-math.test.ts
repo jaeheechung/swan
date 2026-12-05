@@ -1,6 +1,6 @@
 import type { Task } from "@swan/contracts";
 import { describe, expect, it } from "vitest";
-import { completedTaskEnds, completedUnitIds, remainingEstimate, type SpeedSample, speedKey, studySpeedFactors } from "./plan-math";
+import { completedTaskEnds, completedUnitIds, remainingEstimate, type SpeedSample, speedKey, studySpeedFactors, taskRemainingEstimate } from "./plan-math";
 
 describe("remainingEstimate (구현 가정: 선형 비례)", () => {
   it("처음 블록을 70% 수행하고 종료 → 60분 × 30% = 18분 (§10.1)", () => {
@@ -27,6 +27,15 @@ describe("studySpeedFactors (F08 실측 속도, #185 · 구현 가정: 5분 미�
     ...over,
   });
   const LEARN = speedKey("c1", "LEARN");
+
+  it("taskRemainingEstimate: 60분 학습을 30분에 100% → 같은 과목 학습만 0.5배, 다른 과목·활동은 그대로 (#279)", () => {
+    const speeds = studySpeedFactors([sample(30, 100, 1)]);
+    expect(taskRemainingEstimate({ course_id: "c1", activity: "LEARN", remaining_percent: 100 }, 60, speeds)).toBe(30);
+    expect(taskRemainingEstimate({ course_id: "c1", activity: "LEARN", remaining_percent: 30 }, 60, speeds)).toBe(9);
+    expect(taskRemainingEstimate({ course_id: "c1", activity: "REVIEW", remaining_percent: 100 }, 60, speeds)).toBe(60);
+    expect(taskRemainingEstimate({ course_id: "c2", activity: "LEARN", remaining_percent: 100 }, 60, speeds)).toBe(60);
+    expect(taskRemainingEstimate({ course_id: "c1", activity: "LEARN", remaining_percent: 0 }, 60, speeds)).toBe(0);
+  });
 
   it("60분 학습을 43분에 100% 끝내면 같은 과목 학습 속도 ≈ 0.72, 남은 60분 학습은 44분", () => {
     const speed = studySpeedFactors([sample(43, 100, 1)]).get(LEARN)!;

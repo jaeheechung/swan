@@ -53,7 +53,7 @@ import {
 import { listAvailableWindows, type ScheduleInput, type SchedulePlan, type ScheduleResult, schedule } from "@swan/scheduler";
 import type { GuardedAgent } from "./agent-guard";
 import { recentStudyHistory, STALE_SESSION_MINUTES } from "./study-history";
-import { completedTaskEnds, completedUnitIds, remainingEstimate, speedKey, studySpeedFactors } from "@/lib/shared/plan-math";
+import { completedTaskEnds, completedUnitIds, studySpeedFactors, taskRemainingEstimate } from "@/lib/shared/plan-math";
 import { fromStoredSlot, toSchedulerWeekly, toStoredSlot, type WeeklySlot } from "@/lib/shared/weekly-availability";
 import { addDays, classBusyForPlanning, classEndsChanged, expandClasses, kstDate, kstMinuteToIso } from "@/lib/shared/class-schedule";
 import { calendarExclusionKey, parseFixedEventId } from "@/lib/shared/fixed-schedule";
@@ -197,7 +197,7 @@ export async function loadReplanInput(r: Repository | LockedRepository, ownerId:
     const m = metaById.get(t.task_id);
     // 보조값이 없으면(저장소가 막으므로 정상 경로에서는 없음) 스케줄러 기본값을 씀
     // 같은 과목·활동의 실측 속도로 보정(F08, #185). 처음 예상시간(task_plan_meta)은 바꾸지 않음
-    if (m) estimatedMinutes[t.task_id] = remainingEstimate(m.estimated_minutes, t.remaining_percent, speeds.get(speedKey(t.course_id, t.activity)) ?? 1);
+    if (m) estimatedMinutes[t.task_id] = taskRemainingEstimate(t, m.estimated_minutes, speeds);
   }
 
   const input: ScheduleInput = {
@@ -1229,19 +1229,23 @@ export async function getTaskDetail(repo: Repository, ownerId: string, taskId: s
   const plan = await repo.loadPlanData(ownerId);
   const task = plan.tasks.find((t) => t.task_id === taskId);
   if (!task) throw new NotFoundError(`블록(${taskId})을 찾을 수 없습니다`);
-  const [meta, session, records, totals, blocks, holds] = await Promise.all([
+  const [meta, session, records, totals, blocks, holds, speedSamples] = await Promise.all([
     repo.listTaskMeta(ownerId),
     repo.getActiveSession(ownerId, taskId),
     repo.listProgressRecords(ownerId, taskId),
     repo.sessionTotals(ownerId),
     repo.listScheduleBlocks(ownerId),
     repo.listHoldCandidates(ownerId),
+    repo.listStudySpeedSamples(ownerId),
   ]);
   const hold = holds.find((h) => h.task_id === taskId);
+  const taskMeta = meta.find((m) => m.task_id === taskId) ?? null;
   return {
     task,
     course: plan.courses.find((c) => c.course_id === task.course_id)!,
-    meta: meta.find((m) => m.task_id === taskId) ?? null,
+    meta: taskMeta,
+    /** 남은 예상시간(분). 재계획(loadReplanInput)과 같은 함수·같은 입력 — 실측 속도 보정 포함 (F08, #279). 보조값이 없으면 null */
+    remaining_estimate_minutes: taskMeta ? taskRemainingEstimate(task, taskMeta.estimated_minutes, studySpeedFactors(speedSamples)) : null,
     scope_labels: scopeLabels(task, plan),
     blocks: blocks.filter((b) => b.task_id === taskId),
     hold: hold ? { reason: hold.reason } : null,
