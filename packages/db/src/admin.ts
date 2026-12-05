@@ -1,5 +1,6 @@
 /**
  * 사용자 테스트 운영용 조회·삭제·오류 기록 (#237, #239). 운영 스크립트(apps/web/scripts/beta-admin.ts)와 오류 처리(http.ts)만 씀 — API로 열지 않음.
+ * Google 권한 취소처럼 apps/web 코드가 필요한 일은 운영 스크립트 쪽에서 함 (이 패키지는 apps/web을 import하지 않음).
  */
 import { createHash } from "node:crypto";
 import type { Db } from "./client";
@@ -78,6 +79,15 @@ export function createAdminStore(db: Db) {
                count(*)::int AS calls, (count(*) FILTER (WHERE ok IS DISTINCT FROM true))::int AS failed, coalesce(sum(total_tokens), 0)::int AS tokens
         FROM agent_call GROUP BY 1, 2, 3 ORDER BY 3, 1, 2`;
       return rows.map(({ user_id, ...r }) => ({ user: pseudonym(user_id), ...r }));
+    },
+
+    /**
+     * 계정 삭제 전에 Google 캘린더 접근 권한을 취소하려고(#281) 저장된 토큰을 꺼냄. 연결이 없으면 null, 사람이 없으면 NotFoundError.
+     * 값은 암호화된 그대로(token-crypto.ts) — 복호화·취소는 운영 스크립트(apps/web/lib/server/delete-user.ts)가 함. 출력·내보내기에 쓰지 않음.
+     */
+    async storedGoogleTokens(email: string): Promise<{ refresh_token: string; access_token: string | null } | null> {
+      const user_id = await requireUser(email);
+      return db.googleCalendarConnection.findUnique({ where: { user_id }, select: { refresh_token: true, access_token: true } });
     },
 
     /** 한 사람의 계정과 데이터를 모두 지움. 진행 중인 재계획과 겹치지 않게 소유자 잠금으로 학습 데이터부터 지움. 되돌릴 수 없음 */

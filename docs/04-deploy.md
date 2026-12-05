@@ -143,7 +143,7 @@ DIRECT_URL='<운영 직접 연결 주소>' pnpm db:migrate:deploy
 | 참가자가 "오류 번호 XXXXXXXX"를 알려 줌 | `errors` — 경로·시각·종류. 자세한 내용은 Vercel 로그에서 같은 번호로 검색. **로그는 Pro 1일(Hobby 1시간)만 남으므로 받은 날 바로** |
 | 주 1회 + 스키마가 바뀌는 릴리스 직전 (복원용 전체 백업) | 아래 `pg_dump` |
 | LLM 사용량 확인 | `usage` |
-| 참가자가 삭제를 요청 | `delete-user 이메일 --yes 이메일` — 되돌릴 수 없음 |
+| 참가자가 삭제를 요청 | `GOOGLE_TOKEN_KEY='<운영 키>' delete-user 이메일 --yes 이메일` — 되돌릴 수 없음. Google 캘린더를 연결한 사람이면 먼저 Google에 접근 권한 취소를 요청합니다(#281). 키가 없거나 취소가 실패해도 삭제는 하고 경고를 띄우니, 그때는 참가자에게 Google 계정 > 보안 > 서드 파티 연결(https://myaccount.google.com/connections)에서 SWAN을 지우도록 안내 |
 
 `GET /api/health`는 DB에 닿으면 200과 마지막 마이그레이션 이름(`last_migration`)을, 3초 안에 못 닿거나 실패한 마이그레이션이 있으면 503을 돌려줍니다. 배포 뒤 `last_migration`이 `packages/db/prisma/migrations`의 마지막 폴더 이름과 같은지 비교하세요. 내보낸 파일은 저장소에 커밋하지 마세요.
 참가자에게 연 뒤에는 외부 감시 서비스로 `/api/health`를 5분마다 확인하는 것을 권장합니다.
