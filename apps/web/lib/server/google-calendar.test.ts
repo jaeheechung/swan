@@ -66,7 +66,7 @@ describe("google-calendar 순수 함수", () => {
   it("동의 화면 주소: 읽기 전용 범위·offline·state", () => {
     const u = new URL(buildAuthUrl(CONFIG, "http://localhost:3000/api/calendar/google/callback", "n.s"));
     expect(u.origin + u.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
-    expect(u.searchParams.get("scope")).toContain("calendar.readonly");
+    expect(u.searchParams.get("scope")).toContain("calendar.events.readonly");
     expect(u.searchParams.get("access_type")).toBe("offline");
     expect(u.searchParams.get("state")).toBe("n.s");
   });

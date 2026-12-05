@@ -10,6 +10,13 @@ export const SESSION_COOKIE = "swan_session";
 export const loginRequired = (env: Record<string, string | undefined> = process.env): boolean =>
   env["NODE_ENV"] === "production" || env["SWAN_REQUIRE_LOGIN"] === "1";
 
+/**
+ * 로그인 없이 볼 수 있는 화면. 서비스 소개·개인정보처리방침은 Google OAuth 심사(브랜드 확인)가
+ * "로그인하지 않은 사람도 볼 수 있는 홈페이지·개인정보처리방침"을 요구해서 공개함. 사용자 데이터를 다루지 않음
+ */
+export const PUBLIC_PAGES: readonly string[] = ["/login", "/about", "/privacy"];
+export const isPublicPage = (pathname: string): boolean => PUBLIC_PAGES.includes(pathname);
+
 /** 로그인 실패 종류 (콜백은 브라우저 이동이라 /login?error=<코드>로 알림) */
 export type LoginErrorCode = "LOGIN_NOT_CONFIGURED" | "LOGIN_EXPIRED" | "LOGIN_CANCELLED" | "GOOGLE_FAILED" | "SIGNUP_REQUIRED" | "SIGNUP_CODE" | "SIGNUP_CLOSED" | "SIGNUP_FULL";
 export const LOGIN_ERROR_TEXT: Record<LoginErrorCode, string> = {

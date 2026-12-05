@@ -19,9 +19,14 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             <SideNav />
             <main className="content">{children}</main>
             <footer className="foot">
-            {/* LLM_PROVIDER=gemini면 실제 서비스 AI, 아니면 데모(규칙 기반·고정 예시) (#165·#169) */}
-            {process.env.LLM_PROVIDER === "gemini" ? "SWAN · 서비스 AI(Gemini) 연결됨" : "SWAN · 데모 모드 — 서비스 AI 없이 규칙 기반·고정 예시로 동작 중"}
-          </footer>
+              {/* LLM_PROVIDER=gemini면 실제 서비스 AI, 아니면 데모(규칙 기반·고정 예시) (#165·#169) */}
+              {process.env.LLM_PROVIDER === "gemini" ? "SWAN · 서비스 AI(Gemini) 연결됨" : "SWAN · 데모 모드 — 서비스 AI 없이 규칙 기반·고정 예시로 동작 중"}
+              {/* 개인정보처리방침은 모든 화면에서 찾을 수 있게 (Google OAuth 심사 요건) */}
+              <span className="foot-links">
+                <a href="/about">서비스 소개</a>
+                <a href="/privacy">개인정보처리방침</a>
+              </span>
+            </footer>
           </div>
         </CourseColorProvider>
       </body>

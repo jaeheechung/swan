@@ -107,6 +107,9 @@ export default function LoginForm({ next, code: invited, error: failed, errorRef
           {me?.signup === "full" && <p className="small muted">베타 인원이 모두 찼어요. 이미 가입한 분은 그대로 로그인할 수 있어요.</p>}
           {me?.signup === "closed" && <p className="small muted">지금은 새 가입을 받지 않아요. 이미 가입한 분은 로그인할 수 있어요.</p>}
           <p className="small muted">비밀번호는 받지 않아요. Google에서 이메일과 계정 번호만 받아, 다른 기기에서도 내 계획을 이어 보는 데 써요. 캘린더는 나중에 원할 때 따로 연결해요.</p>
+          <p className="small muted">
+            <a href="/about">SWAN 소개</a> · <a href="/privacy">개인정보처리방침</a>
+          </p>
         </form>
       )}
     </div>

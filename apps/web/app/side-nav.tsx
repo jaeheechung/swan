@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useCourseColors } from "./course-colors";
 import { api } from "@/lib/client/api";
+import { isPublicPage } from "@/lib/shared/auth-rules";
 import { formatDateLong, formatDday, formatTime, kstDateKey } from "@/lib/client/format";
 
 const NAV = [
@@ -21,7 +22,7 @@ export default function SideNav() {
   /** 로그인한 이메일 (#87). 로컬 개발에서 로그인하지 않았으면 null = 데모 사용자 */
   const [user, setUser] = useState<string | null>(null);
   useEffect(() => {
-    if (pathname === "/login") return;
+    if (isPublicPage(pathname)) return;
     api<{ user: { email: string } | null }>("/api/auth/me").then((r) => setUser(r.user?.email ?? null)).catch(() => undefined);
   }, [pathname]);
   const logout = async () => {
@@ -39,7 +40,8 @@ export default function SideNav() {
   const current = pathname;
   const todayKey = now ? kstDateKey(now.toISOString()) : null;
 
-  if (pathname === "/login") return null;
+  // 로그인 전에 보는 화면(로그인·소개·개인정보처리방침)은 자기 머리글을 씀
+  if (isPublicPage(pathname)) return null;
   return (
     <header className="topbar">
       <Link href="/" className="logo" aria-label="SWAN 홈 (오늘)">

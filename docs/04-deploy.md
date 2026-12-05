@@ -101,7 +101,7 @@ DIRECT_URL='<운영 직접 연결 주소>' pnpm db:migrate:deploy
    git push -u origin release
    ```
 8. Settings → Functions에서 Region이 `icn1`(Seoul)인지 확인합니다.
-9. 배포 주소가 정해졌으니 9절의 Google 설정을 하고, 값을 환경변수에 넣은 뒤 다시 배포(Redeploy)합니다.
+9. 9절대로 도메인을 연결하고 Google 설정을 한 뒤, 값을 환경변수에 넣고 다시 배포(Redeploy)합니다.
 
 ### 첫 배포 후 확인 (#86)
 "All Deployments" 보호가 켜져 있으면 `curl`은 막힙니다. Vercel에 로그인한 브라우저에서 주소를 여세요.
@@ -168,33 +168,97 @@ pg_restore --clean --if-exists --no-owner --no-privileges -d postgresql://swan:s
 | `DATABASE_POOL_MAX` | Vercel (Production) | `3` (인스턴스당 연결 수. Vercel Fluid compute는 한 인스턴스가 여러 요청을 처리하므로 1보다 조금 크게) | 권장 |
 | `DATABASE_URL_UNPOOLED` | Vercel (Neon 연동이 자동 생성) | Neon 직접 연결 주소. 앱 실행에는 쓰지 않음 | — |
 | `LLM_PROVIDER`, `GEMINI_API_KEY` | Vercel (Production) | `gemini`와 키. 비우면 자료 해석이 **고정 예시(mock)** 로 나와 테스트가 안 됨 | 사용자 테스트 시 필수 |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Vercel (Production) | Google 로그인(#261)과 캘린더 연동이 함께 씀. 만드는 순서는 9절. `GOOGLE_REDIRECT_URI` = `https://<배포 주소>/api/calendar/google/callback` (로그인 콜백은 여기서 출처만 가져와 씀) | **필수** (없으면 아무도 로그인 못 함) |
-| `GOOGLE_TOKEN_KEY` | Vercel (Production) | 캘린더 토큰 암호화 키. `openssl rand -base64 32`로 만들고 바꾸지 말 것 | 캘린더 연동 시 필수 |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Vercel (Production) | Google 로그인(#261)과 캘린더 연동이 함께 씀. 만드는 순서는 9절. `GOOGLE_REDIRECT_URI` = `https://<도메인>/api/calendar/google/callback` (로그인 콜백은 여기서 출처만 가져와 씀) | **필수** (없으면 아무도 로그인 못 함) |
+| `GOOGLE_TOKEN_KEY` | Vercel (Production) | 캘린더 토큰 암호화 키. `openssl rand -base64 32`로 만들고 바꾸지 말 것(바꾸면 전원 재연결). **이 값이 있어야 캘린더 연동이 켜짐** — 베타부터 넣음 (9절) | 베타부터 필수 |
+| `SWAN_CONTACT_EMAIL` | Vercel (Production) | 소개·개인정보처리방침에 보이는 문의 이메일. Google 동의 화면의 지원 이메일과 같은 값 | 브랜드 확인 전 필수 |
 | `SWAN_SIGNUP_CODE` | Vercel (Production) | 참가자 가입 코드. 8자 이상 영문·숫자. 비우거나 짧으면 **새 가입이 닫힘** (이미 가입한 사람은 로그인됨). 초대 링크: `https://<배포 주소>/login?code=<가입 코드>` | 가입을 받으려면 필수 |
-| `SWAN_SIGNUP_LIMIT` | Vercel (Production) | 가입 인원 상한 (예: `50`). 차면 새 가입이 자동으로 닫힘. 숫자가 아니면 닫힘. 공개 게시판에 올릴 때 꼭 정하기 | 권장 |
+| `SWAN_SIGNUP_LIMIT` | Vercel (Production) | 가입 인원 상한 (예: `60`). 차면 새 가입이 자동으로 닫힘. 숫자가 아니면 닫힘. 미검증 캘린더의 100명 상한보다 넉넉히 낮게 (9절) | **필수** |
 | `AGENT_CALL_LIMIT_PER_HOUR` | Vercel (Production) | 로그인 사용자 **한 명당** 시간당 자료 해석 횟수 (기본 30). 서비스 전체 상한은 없으므로 참가자 수 × 이 값으로 Gemini 한도를 가늠 | 선택 |
 
 로컬 개발용 `.env`(`DATABASE_URL`, `DIRECT_URL`, `TEST_DATABASE_URL`)는 `docs/02-dev-environment.md` 참고.
 
-## 9. Google 로그인·캘린더 설정 (#261, #210)
-Google Cloud 콘솔(https://console.cloud.google.com)에서 **프로젝트 소유자가 한 번** 합니다. 메뉴 이름은 바뀔 수 있습니다.
-배포 주소가 정해진 뒤에 하세요.
+## 9. 도메인과 Google 로그인·캘린더 (#261, #210)
+**결정 (2026-12-05):** 베타(약 2주)는 **처음부터 캘린더를 켠 채** Google OAuth 앱을 **"In production + 미검증"** 상태로 엽니다.
+Google의 "제한된 사용자(100명 미만)" 예외로 심사 없이 쓸 수 있습니다. 심사(브랜드 확인·캘린더 데이터 접근)는 베타 중에 신청하고,
+승인되면 같은 프로젝트라 **경고 화면과 인원 상한이 자동으로 사라집니다**(코드·설정 변경 없음, 참가자 재연결 없음).
+근거: [검증이 필요 없는 경우](https://support.google.com/cloud/answer/13464323) · [앱 사용자 범위 관리](https://support.google.com/cloud/answer/15549945)
+
+| | 베타 (미검증) | 심사 승인 후 |
+| --- | --- | --- |
+| 로그인 (`openid`, 이메일) | 동작. 브랜드 확인 전에는 동의 화면에 앱 이름 대신 주소가 보일 수 있음 | 동의 화면에 SWAN 표시 |
+| 캘린더 (`calendar.events.readonly`) | 동작. 연결할 때 **"확인되지 않은 앱" 경고 화면**, **프로젝트 전체 새 사용자 100명**까지 | 경고·상한 없음 |
+| 켜는 방법 | `GOOGLE_CLIENT_ID`·`GOOGLE_CLIENT_SECRET`·`GOOGLE_REDIRECT_URI` + **`GOOGLE_TOKEN_KEY`** (없으면 캘린더 버튼이 꺼짐) | 그대로 |
+
+**도메인은 베타 전에 정합니다.** 심사에는 소유한 도메인이 필요하고(`vercel.app`은 소유 확인이 사실상 어려움), 베타 중에 주소를 바꾸면
+로그인 상태가 주소마다 따로라 **참가자 전원이 다시 로그인**해야 하고 초대 링크도 바뀝니다. 캘린더 연결은 서버에 저장돼 주소가 바뀌어도 남습니다.
+**요청 권한도 베타 전에 확정합니다.** 승인 뒤 범위를 바꾸면 참가자가 다시 동의해야 합니다.
+
+⚠️ **100명 상한 운영**
+- 상한은 프로젝트 전체 기간 기준이고 **초기화하거나 바꿀 수 없습니다.** 경고 화면을 본 새 사용자마다 셉니다(경고만 보고 취소한 사람도 셀 수 있음).
+- 팀원의 점검 계정도 셉니다. 점검은 계정 몇 개로만 합니다.
+- `SWAN_SIGNUP_LIMIT`은 넉넉히 낮게(예: `60`) 둡니다.
+
+**Testing과 In production:** 새 프로젝트의 기본값은 **Testing**입니다. Testing은 콘솔에 이메일로 등록한 사람(최대 100명)만 쓸 수 있고
+**캘린더 연결이 7일마다 만료**됩니다. 베타는 반드시 **Publish app으로 In production**으로 바꿔서 엽니다(7일 만료 없음, 가입 코드로 누구나).
+
+### 9-1. 도메인 (저장소 소유자)
+1. 도메인을 삽니다 (연 1~2만 원). 이후 Google 설정의 주소는 모두 이 도메인으로 씁니다.
+2. Vercel → Settings → **Domains**에 도메인을 추가하고, 안내대로 도메인 업체의 DNS에 레코드를 넣습니다.
+3. https://search.google.com/search-console 에서 **도메인 속성**으로 추가하고 DNS TXT 레코드로 소유를 확인합니다.
+   - 반드시 **아래 Google Cloud 프로젝트의 소유자(또는 편집자) 계정**으로 확인해야 합니다.
+
+### 9-2. Google Cloud 프로젝트와 로그인 (저장소 소유자)
+Google Cloud 콘솔(https://console.cloud.google.com)에서 합니다. 메뉴 이름은 바뀔 수 있습니다.
 
 1. 새 프로젝트를 만들고(예: `swan-beta`), **APIs & Services → Library**에서 **Google Calendar API**를 켭니다.
-2. **Google Auth Platform**(OAuth 동의 화면)을 시작합니다: 앱 이름 `SWAN`, 지원 이메일, Audience는 **External**.
-3. **Data Access**에서 범위를 더합니다: `openid`, `.../auth/userinfo.email`, `.../auth/calendar.readonly`.
-4. **Clients → Create client → Web application**. **Authorized redirect URIs**에 두 개를 글자 그대로 넣습니다.
-   - `https://<배포 주소>/api/auth/google/callback` (로그인)
-   - `https://<배포 주소>/api/calendar/google/callback` (캘린더)
-   - 로컬에서도 확인하려면 `http://localhost:3000/api/auth/google/callback`, `http://localhost:3000/api/calendar/google/callback`도
-5. 나온 클라이언트 ID·비밀값을 Vercel 환경변수에 넣고 다시 배포합니다. 채팅이나 이슈에 붙여 넣지 마세요.
-6. **Audience → Publish app**으로 **In production**으로 바꿉니다.
-   - Testing 상태로 두면 캘린더를 연결할 사람을 한 명씩 등록해야 하고, 캘린더 연결이 **7일마다** 끊깁니다.
-   - 심사(verification)는 신청하지 않아도 됩니다. 로그인은 이메일 범위만 써서 제한이 없습니다.
-   - 캘린더는 심사 전이라 "확인되지 않은 앱" 경고가 뜨고, **프로젝트를 통틀어 100명**까지만 연결할 수 있습니다(초기화되지 않음).
+2. **Google Auth Platform → Branding**
+   - 앱 이름 `SWAN`, 사용자 지원 이메일, 개발자 연락처 이메일
+   - 앱 홈페이지 `https://<도메인>/about`, 개인정보처리방침 `https://<도메인>/privacy`
+   - 승인된 도메인 `<도메인>` (9-1에서 소유 확인한 것)
+   - 로고는 넣지 않아도 됩니다. 넣으면 바꿀 때마다 다시 확인받습니다.
+3. **Audience**: **External**
+4. **Data Access**: `openid`, `.../auth/userinfo.email`, `.../auth/calendar.events.readonly`
+5. **Clients → Create client → Web application**. **Authorized redirect URIs**에 글자 그대로 넣습니다.
+   - `https://<도메인>/api/auth/google/callback` (로그인)
+   - `https://<도메인>/api/calendar/google/callback` (캘린더)
+   - 로컬 확인용: `http://localhost:3000/api/auth/google/callback`, `http://localhost:3000/api/calendar/google/callback`
+6. 클라이언트 ID·비밀값을 Vercel 환경변수에 넣고 다시 배포합니다. 채팅이나 이슈에 붙여 넣지 마세요.
+   - `GOOGLE_REDIRECT_URI` = `https://<도메인>/api/calendar/google/callback`, `SWAN_CONTACT_EMAIL` = 지원 이메일과 같은 값
+   - **`GOOGLE_TOKEN_KEY`**도 함께 넣습니다: `openssl rand -base64 32`로 만들고 덤프와 다른 곳에 따로 보관. **바꾸면 저장된 연결을 풀 수 없어 전원이 다시 연결**해야 하니 바꾸지 마세요.
+7. **Audience → Publish app**으로 **In production**으로 바꿉니다 (Testing으로 두지 않기).
+
+### 9-3. 심사 신청 (베타 중)
+베타 운영과 별개로 진행합니다. 승인되면 자동으로 적용되므로 기다리는 동안 할 일은 없습니다.
+1. **Verification Center**에서 **브랜드 확인**을 신청합니다 (자동이면 몇 분, 수동 검토는 영업일 2~3일).
+2. 캘린더 시연 영상을 찍습니다 (Google 화면 언어는 **English**로). 아래 대본 참고. YouTube에 "일부 공개"로 올립니다.
+   - 팀 계정 하나로 찍습니다 (100명 상한에 셈).
+3. **Verification Center → Data access**에서 `calendar.events.readonly`의 사용 이유와 영상 링크를 내고 신청합니다 (공식 영업일 3~5일, 보완 요청이 오면 더 걸림).
+4. 승인되면 경고 화면과 인원 상한이 사라집니다. 참가자는 다시 연결할 필요가 없습니다.
+   - 심사 중에는 Branding을 바꿀 수 없습니다. 승인 뒤 요청 권한을 바꾸면 다시 심사·동의가 필요합니다.
+
+**권한 사용 이유 (제출용 초안)**
+> SWAN is a study planner that schedules exam-preparation tasks into a student's free time. With the student's explicit opt-in,
+> SWAN reads the start time, end time and title of events on the student's primary Google Calendar for the exam period, and
+> excludes those times when it places study tasks, so that study sessions never overlap classes, appointments or other events.
+> Event titles are shown only to the student in their weekly schedule so they can see why a time slot is unavailable, and the
+> student can remove an individual event from planning (for example, an event they plan to skip).
+> SWAN never creates, modifies or deletes calendar events, and calendar data is not used for advertising, not sold, and not sent to
+> any AI model. We request calendar.events.readonly rather than calendar.readonly because SWAN only lists events and never reads
+> calendar lists or settings. calendar.freebusy is not sufficient because it returns only busy intervals without event identifiers
+> and titles, which the student needs to see and individually remove an event from planning.
+
+**시연 영상 대본**
+1. `https://<도메인>/about`에서 앱 이름과 설명을 보여 줌 → 개인정보처리방침 링크
+2. Google 로그인 → 동의 화면에서 앱 이름 SWAN과 요청 범위가 보이게 (주소창의 `client_id`가 보이면 더 좋음)
+3. S01에서 과목 등록 → "Google 캘린더 연결" → **calendar.events.readonly 동의 화면 전체**가 보이게
+4. 캘린더 일정이 주간 일정에 바쁜 시간으로 나타나고, 그 시간을 피해 공부 블록이 놓이는 것을 보여 줌
+5. 일정 하나를 계획에서 빼는 동작, 연결 해제(일정 삭제·권한 취소)까지
 
 ### 링크를 돌리기 전에 확인
+- 개인정보처리방침의 초안 표시·구현 가정 값을 팀이 확정했는지. 브랜드 확인은 신청해 두면 좋지만 필수는 아님
+- **In production**인지 (Testing이면 등록한 이메일만 들어오고 7일마다 캘린더가 끊김), `GOOGLE_TOKEN_KEY`를 넣었는지
+- 참가자 안내문에 **캘린더 경고 화면 넘어가는 법**을 캡처와 함께 넣었는지: 영어 화면은 **Advanced → Go to SWAN (unsafe)**, 한국어 화면은 **고급 → SWAN(으)로 이동(안전하지 않음)**. 심사 전이라 뜨는 화면이고 SWAN은 캘린더를 읽기만 한다는 설명도 함께
 - 카카오톡·에브리타임 같은 **앱 안 브라우저에서는 Google이 로그인을 막습니다.** 로그인 화면이 이를 알아보고 외부 브라우저로 안내하지만, 앱마다 동작이 달라 실제 폰으로 확인해야 합니다: 카카오톡(Android·iPhone), 에브리타임(Android·iPhone).
 - 학교 Google 계정은 학교 관리자가 외부 앱을 막았을 수 있습니다. 막히면 개인 Gmail을 쓰도록 안내하세요.
 - 점검용 계정을 지우고(`beta delete-user`), Supabase를 Pro로 올리고, Deployment Protection을 Standard로 낮춥니다.
-- 게시판에 올릴 때는 `SWAN_SIGNUP_LIMIT`을 먼저 정하세요. 가입 코드가 든 링크는 본 사람 누구나 쓸 수 있습니다.
+- `SWAN_SIGNUP_LIMIT`을 100보다 넉넉히 낮게(예: `60`) 정하세요(캘린더 100명 상한). 가입 코드가 든 링크는 본 사람 누구나 쓸 수 있습니다.
