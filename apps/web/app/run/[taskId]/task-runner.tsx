@@ -28,7 +28,6 @@ import {
 } from "@/lib/client/format";
 import type { getTaskDetail, submitProgressAndReplan } from "@/lib/server/planning";
 import type { ScheduleView } from "@/lib/server/views";
-import { remainingEstimate } from "@/lib/shared/plan-math";
 import { PomoStone, Stone } from "../../stone";
 import { useCourseColor } from "../../course-colors";
 
@@ -309,7 +308,8 @@ export default function TaskRunner({ taskId, blockId }: { taskId: string; blockI
           </div>
           <p className="label" style={{ marginTop: 16 }}>
             누적 학습 {formatDurationWords(detail.total_active_seconds)}
-            {meta && ` · 남은 예상 ${remainingEstimate(meta.estimated_minutes, task.remaining_percent)}분`}
+            {/* 서버가 재계획과 같은 계산(실측 속도 보정 포함)으로 준 값을 그대로 씀 (#279) */}
+            {detail.remaining_estimate_minutes !== null && ` · 남은 예상 ${detail.remaining_estimate_minutes}분`}
             {detail.blocks.length > 0 && ` · 배정 ${detail.blocks.map((b) => `${formatDate(b.start)} ${formatTime(b.start)}`).join(", ")}`}
           </p>
         </section>

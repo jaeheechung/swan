@@ -1182,6 +1182,24 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect((await repo.listStudySpeedSamples(OWNER)).map((x) => [x.active_seconds / 60, x.done_percent])).toEqual([[42, 70], [18, 30]]);
     });
 
+    it("수행 화면의 남은 예상 시간은 재계획 입력과 같다 — 60분 학습을 30분에 100% 끝내면 다른 학습 과업 상세도 30분 (#279)", async () => {
+      const { input: before } = await loadReplanInput(repo, OWNER, at("10:00"));
+      const other = before.tasks.find((t) => t.activity === "LEARN" && t.task_id !== initial.blocks.find((b) => b.task.activity === "LEARN")!.task_id)!;
+      // 기록 전에는 둘 다 처음 예상시간 그대로
+      expect((await getTaskDetail(repo, OWNER, other.task_id, at("10:00"))).remaining_estimate_minutes).toBe(before.estimatedMinutes[other.task_id]);
+      expect(before.estimatedMinutes[other.task_id]).toBe(60);
+
+      const done = await studyFirstLearn(30, 100, "req-speed-279");
+      const { input } = await loadReplanInput(repo, OWNER, at("10:00"));
+      expect(input.estimatedMinutes[other.task_id]).toBe(30); // 실측 속도 0.5배
+      // 수행률 기록 직후 다시 불러온 과업 상세(화면이 load()로 다시 읽는 값)가 스케줄러 입력과 같음
+      for (const t of input.tasks) {
+        expect((await getTaskDetail(repo, OWNER, t.task_id, at("10:00"))).remaining_estimate_minutes).toBe(input.estimatedMinutes[t.task_id]);
+      }
+      // 끝낸 과업은 0분
+      expect((await getTaskDetail(repo, OWNER, done, at("10:00"))).remaining_estimate_minutes).toBe(0);
+    });
+
     it("복습 속도는 복습에만 쓴다 — 복습을 예상의 절반에 끝내면 다른 복습만 0.5배, 학습은 그대로", async () => {
       const { input: before, meta } = await loadReplanInput(repo, OWNER, at("10:00"));
       const reviews = before.tasks.filter((t) => t.activity === "REVIEW");

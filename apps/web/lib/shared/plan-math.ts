@@ -74,6 +74,18 @@ export function studySpeedFactors(samples: SpeedSample[]): Map<string, number> {
 }
 
 /**
+ * 과업 하나의 남은 예상시간(분) — 처음 예상시간 × 잔여율 × 그 과목·활동의 실측 속도(F08, #185, 표본이 없으면 1).
+ * 재계획 입력(loadReplanInput)과 수행 화면(getTaskDetail, #279)이 같은 값을 쓰도록 이 함수 하나로 계산함.
+ */
+export function taskRemainingEstimate(
+  task: Pick<Task, "course_id" | "activity" | "remaining_percent">,
+  estimatedMinutes: number,
+  speeds: Map<string, number>,
+): number {
+  return remainingEstimate(estimatedMinutes, task.remaining_percent, speeds.get(speedKey(task.course_id, task.activity)) ?? 1);
+}
+
+/**
  * 단원마다 "그 단원의 학습"으로 보는 LEARN 블록 (completedUnitIds, #96 인계 메모).
  *
  * - 한 단원의 첫 학습이 여러 블록으로 나뉠 수 있음(A1·A2, 서로 다른 series의 1회차) → 그 단원의 UNIT 범위를 가진
