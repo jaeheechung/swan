@@ -611,8 +611,8 @@ model TimetableSource {
   @@map("timetable_source")
 }
 
-/// 구현 가정(#210): Google 캘린더 연결 (사용자당 하나, 읽기 전용 calendar.readonly). 로그인 전이라 데모 사용자 기준(#87).
-/// TODO(백엔드 파트): 토큰 암호화 저장 — 지금은 개발 환경용 평문
+/// 구현 가정(#210): Google 캘린더 연결 (사용자당 하나, 일정 읽기 전용 calendar.events.readonly).
+/// refresh_token·access_token은 AES-256-GCM으로 암호화해 저장 (apps/web/lib/server/token-crypto.ts, 키 GOOGLE_TOKEN_KEY).
 model GoogleCalendarConnection {
   user_id           String    @id
   email             String?
