@@ -60,7 +60,7 @@ export default function WeeksView() {
     const left = (start: string, finish: string) => Date.parse(finish) > Date.parse(view.now) && inRange(start, finish, todayKey, end);
     if (!view.blocks.some((b) => left(b.start, b.end)) && !fixed.some((f) => left(f.start, f.end))) return allWeeks.slice(1);
     return allWeeks;
-  }, [todayKey, view, allWeeks, fixed]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [todayKey, view, allWeeks, fixed]);
   const examsLeft = !!todayKey && courses.some((c) => c.exam_date >= todayKey);
 
   return (
