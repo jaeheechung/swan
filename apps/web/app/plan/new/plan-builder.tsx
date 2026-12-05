@@ -31,7 +31,7 @@ import { Stone } from "../../stone";
 import SyllabusUpload, { isScopeWarning, type SyllabusLimits } from "./syllabus-upload";
 import { ScopeName } from "./scope-name";
 import ExamNames from "./exam-names";
-import { useCourseColor, useCourseColors } from "../../course-colors";
+import { useCourseColors } from "../../course-colors";
 import { CalendarPanel } from "../../calendar-sync";
 
 const KINDS: { kind: ExternalOutputKind; title: string; hint: string }[] = [

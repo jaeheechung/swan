@@ -12,6 +12,7 @@
     "build": "pnpm --filter @swan/web build",
     "test": "pnpm -r --workspace-concurrency=1 --if-present test",
     "typecheck": "pnpm -r --if-present typecheck",
+    "lint": "pnpm -r --if-present lint",
     "check": "pnpm typecheck && pnpm test",
     "db:up": "docker compose up -d --wait db",
     "db:down": "docker compose down",

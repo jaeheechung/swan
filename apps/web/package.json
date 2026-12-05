@@ -9,6 +9,7 @@
     "start": "next start",
     "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint . --max-warnings=0",
     "demo:data": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/demo-data.ts",
     "demo:conflict": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/demo-conflict.ts",
     "beta": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/beta-admin.ts"
@@ -25,6 +26,8 @@
   },
   "devDependencies": {
     "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0"
+    "@types/react-dom": "^19.2.0",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "16.4.6"
   }
 }

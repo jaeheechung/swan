@@ -20,7 +20,6 @@ import {
   formatStudyRange,
   formatStudyTime,
   formatWeekday,
-  kstDateKey,
   minutesBetween,
   newRequestId,
 } from "@/lib/client/format";
@@ -335,8 +334,6 @@ function ReviewPanel({ blocks, todayKey, onDone }: { blocks: Block[]; todayKey: 
   const [requestId, setRequestId] = useState(newRequestId);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // 핵심 충돌 선택 뒤의 안내. 재계획으로 패널이 다시 그려지거나 사라져도 남도록 여기서 들고 있음
-  const [conflictNotice, setConflictNotice] = useState<ConflictNotice | null>(null);
   const shown = blocks.slice(0, 5);
   const ready = shown.filter((b) => answers[b.block_id]?.percent != null);
 

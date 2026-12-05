@@ -1,6 +1,6 @@
 import type { PlanData, Task } from "@swan/contracts";
 import { describe, expect, it } from "vitest";
-import { buildOverview, buildScheduleView, countTasks, createUnitResolver, type OverviewCourse, reviewStatusOf, scopeLabels, summarizeTasks } from "./views";
+import { buildOverview, buildScheduleView, countTasks, createUnitResolver, type OverviewCourse, reviewStatusOf, scopeLabels } from "./views";
 
 const task = (id: string, extra: Partial<Task> = {}): Task => ({
   task_id: id,

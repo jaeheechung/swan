@@ -37,5 +37,6 @@ jobs:
         if: github.event_name == 'pull_request'
         run: pnpm --filter @swan/db check:migrations HEAD^1
       - run: pnpm typecheck
+      - run: pnpm lint
       - run: pnpm test
       - run: pnpm build

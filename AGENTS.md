@@ -29,7 +29,7 @@
 자기 작업 범위 밖의 폴더는 수정하지 않는다. 필요하면 PR 설명에 요청으로 남긴다.
 
 ## 3. 작업 방식
-- 작업 전 `pnpm install`, 작업 후 반드시 `pnpm check`(typecheck + test)를 통과시킨다. DB 테스트는 로컬 Postgres가 필요하다(`pnpm db:up`, `docs/02-dev-environment.md`).
+- 작업 전 `pnpm install`, 작업 후 반드시 `pnpm check`(typecheck + test)와 `pnpm lint`(apps/web ESLint, 경고도 실패)를 통과시킨다. DB 테스트는 로컬 Postgres가 필요하다(`pnpm db:up`, `docs/02-dev-environment.md`).
 - API 라우트는 Prisma를 직접 쓰지 않고 `@swan/db`의 저장소 계층만 쓴다. DB 스키마를 바꾸면 마이그레이션 파일을 함께 커밋한다.
 - 가짜로 만들었거나 단순화한 부분에는 `TODO(LLM 파트)` · `TODO(스케줄러 파트)` · `TODO(프론트 파트)` · `TODO(백엔드 파트)`를 단다.
 - 규칙·계산 로직에는 vitest 테스트를 함께 추가한다. 명세 §10.2 사례를 테스트 이름에 그대로 써도 좋다.

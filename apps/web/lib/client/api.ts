@@ -26,6 +26,8 @@ export async function api<T>(path: string, init?: { method?: string; body?: unkn
     const e = data?.error;
     // 로그인이 풀렸으면(만료·로그아웃) 로그인 화면으로, 로그인 뒤 이 화면으로 돌아옴 (#87)
     if (res.status === 401 && e?.code === "UNAUTHENTICATED" && window.location.pathname !== "/login") {
+      // 컴포넌트 밖(라우터 없음)이고, 로그인 상태가 바뀌므로 화면을 새로 불러오는 게 맞음
+      // eslint-disable-next-line @next/next/no-location-assign-relative-destination
       window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
     }
     throw new ApiError(res.status, e?.code ?? "UNKNOWN", e?.message ?? `요청 실패 (${res.status})`, e?.issues);
