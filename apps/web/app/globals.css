@@ -156,6 +156,9 @@ pre.prompt {
 
 .empty { text-align: center; padding: 56px 20px; color: var(--muted); }
 .empty strong { display: block; color: var(--ink); font-size: 1.15rem; font-weight: 800; margin-bottom: 6px; }
+/* 오류·404 화면 (#282) */
+.empty > .stone { margin: 0 auto 18px; }
+.error-actions { justify-content: center; margin-top: 22px; }
 
 .stone { display: block; flex: none; overflow: visible; }
 

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 import type { NextConfig } from "next";
+import { SECURITY_HEADERS } from "./lib/shared/security-headers";
 
 /**
  * 저장소 루트의 .env(DATABASE_URL 등)를 불러옵니다. 배포·CI에서는 파일 없이 환경변수로 주입합니다.
@@ -19,6 +20,12 @@ if (existsSync(rootEnv)) {
 const nextConfig: NextConfig = {
   // 워크스페이스 패키지를 TS 소스 그대로 가져와 빌드
   transpilePackages: ["@swan/contracts", "@swan/scheduler", "@swan/agent", "@swan/db"],
+  // X-Powered-By: Next.js를 보내지 않음 (#282)
+  poweredByHeader: false,
+  // 보안 헤더 (#282, lib/shared/security-headers.ts)
+  async headers() {
+    return [{ source: "/:path*", headers: SECURITY_HEADERS }];
+  },
 };
 
 export default nextConfig;

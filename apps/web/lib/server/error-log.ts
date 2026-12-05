@@ -23,10 +23,24 @@ export const isDbBusy = (e: unknown): boolean => ["P2028", "P2024", "P1001", "P1
 export async function logServerError(req: Request, e: unknown, ref: string, status: number): Promise<void> {
   const route = new URL(req.url).pathname;
   console.error(`[api] 처리하지 못한 에러 ref=${ref} ${req.method} ${route}`, e);
+  await saveServerError(ref, req.method, route, status, e);
+}
+
+/**
+ * 화면(서버 컴포넌트) 렌더링 중 처리하지 못한 오류 (instrumentation.ts의 onRequestError, #282).
+ * 오류 화면(app/error.tsx)은 Next가 붙인 digest를 오류 번호로 보여 주므로 같은 값을 ref로 남김.
+ */
+export async function logRenderError(digest: string, method: string, path: string, e: unknown): Promise<void> {
+  const route = path.split("?")[0] ?? path;
+  console.error(`[page] 처리하지 못한 에러 ref=${digest} ${method} ${route}`, e);
+  await saveServerError(digest, method, route, 500, e);
+}
+
+async function saveServerError(ref: string, method: string, route: string, status: number, e: unknown): Promise<void> {
   if (process.env["NODE_ENV"] === "test") return;
   const write = async () => {
     const user_id = await currentUserId().catch(() => null);
-    const row: ServerErrorInput = { ref, method: req.method, route: route.slice(0, 300), status, kind: errorKind(e), user_id };
+    const row: ServerErrorInput = { ref: ref.slice(0, 64), method, route: route.slice(0, 300), status, kind: errorKind(e), user_id };
     await createAdminStore(getPrisma()).recordServerError(row);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
