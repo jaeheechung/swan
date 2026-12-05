@@ -1294,6 +1294,77 @@ describe.skipIf(!testDbUrl)("저장소 계층 (테스트 DB)", () => {
     });
   });
 
+  describe("재계획 이력 (#238)", () => {
+    beforeEach(async () => {
+      await repo.savePlanAdditions(OWNER, plan());
+    });
+    const summary = {
+      blocks: [{ task_id: "t-learn", start: "2026-12-01T09:00:00+09:00", end: "2026-12-01T10:00:00+09:00" }],
+      holds: [{ task_id: "t-review", reason: "NO_CAPACITY" as const }],
+      core_conflict: { task_ids: ["t-learn", "t-recall"] as [string, string], chosen_task_id: null },
+    };
+
+    it("재계획 한 번마다 한 행: 시각·트리거·배정/보류/충돌 요약을 UTC로 저장하고 기록한 순서로 돌려준다", async () => {
+      const second = await repo.recordReplanEvent(OWNER, { at: "2026-12-01T01:00:00Z", trigger: "PROGRESS", summary: { blocks: [], holds: [], core_conflict: null } });
+      const first = await repo.recordReplanEvent(OWNER, { at: "2026-12-01T00:00:00Z", trigger: "INITIAL_PLAN", summary });
+      expect(first.event_id).toMatch(/^replan_/);
+      // 기준 시각(at)이 아니라 기록한 순서 (같은 사용자의 재계획은 소유자 잠금으로 직렬화)
+      expect(await repo.listReplanEvents(OWNER)).toEqual([
+        second,
+        {
+          event_id: first.event_id,
+          at: "2026-12-01T00:00:00.000Z",
+          trigger: "INITIAL_PLAN",
+          summary: { ...summary, blocks: [{ task_id: "t-learn", start: "2026-12-01T00:00:00.000Z", end: "2026-12-01T01:00:00.000Z" }] },
+        },
+      ]);
+      expect(await repo.listReplanEvents(OTHER)).toEqual([]);
+    });
+
+    it("알 수 없는 트리거·형식이 틀린 요약·없는 과업은 저장하지 않는다", async () => {
+      await expect(repo.recordReplanEvent(OWNER, { at: "2026-12-01T00:00:00Z", trigger: "SOMETHING" as never, summary })).rejects.toThrow();
+      await expect(
+        repo.recordReplanEvent(OWNER, { at: "2026-12-01T00:00:00Z", trigger: "MANUAL", summary: { ...summary, holds: [{ task_id: "t-review", reason: "LATER" as never }] } }),
+      ).rejects.toThrow();
+      await expect(
+        repo.recordReplanEvent(OWNER, { at: "2026-12-01T00:00:00Z", trigger: "MANUAL", summary: { ...summary, blocks: [{ task_id: "없음", start: "2026-12-01T00:00:00Z", end: "2026-12-01T01:00:00Z" }] } }),
+      ).rejects.toThrow(NotFoundError);
+      expect(await db.replanEvent.count()).toBe(0);
+    });
+
+    it("잠금 트랜잭션이 실패하면 이력도 남지 않는다 (replaceSchedule과 함께 롤백)", async () => {
+      await expect(
+        repo.runExclusive(OWNER, async (r) => {
+          await r.replaceSchedule(OWNER, { now: "2026-12-01T00:00:00Z", blocks: [{ task_id: "t-learn", start: "2026-12-01T09:00:00Z", end: "2026-12-01T10:00:00Z", split_index: 0 }], holds: [] });
+          await r.recordReplanEvent(OWNER, { at: "2026-12-01T00:00:00Z", trigger: "MANUAL", summary });
+          throw new Error("뒤 단계 실패");
+        }),
+      ).rejects.toThrow("뒤 단계 실패");
+      expect(await repo.listReplanEvents(OWNER)).toEqual([]);
+      expect(await repo.listScheduleBlocks(OWNER)).toEqual([]);
+    });
+
+    it("과업이 지워져도 이력은 남고, 데모 초기화(resetUserData)는 그 사용자의 이력만 지운다", async () => {
+      await repo.recordReplanEvent(OWNER, { at: "2026-12-01T00:00:00Z", trigger: "MANUAL", summary });
+      const otherCourse = await repo.createCourse(OTHER, { name: "선형대수", exam_date: "2026-12-12" });
+      await repo.replaceCourseSource(OTHER, otherCourse.course_id, {
+        kind: "SYLLABUS",
+        chapters: [{ chapter_id: "o-ch", course_id: otherCourse.course_id, name: "Ch.1" }],
+        units: [{ unit_id: "o-u1", chapter_id: "o-ch", name: "행렬", display_order: 1 }],
+      });
+      await repo.savePlanAdditions(OTHER, {
+        tasks: [{ ...task("o-t1"), course_id: otherCourse.course_id, items: [{ item_id: "i-o-t1", task_id: "o-t1", scope_ref: { kind: "UNIT", id: "o-u1" }, order: 0 }] }],
+        taskMeta: [{ task_id: "o-t1", estimated_minutes: 60, instruction_text: "읽기" }],
+      });
+      await repo.recordReplanEvent(OTHER, { at: "2026-12-01T00:00:00Z", trigger: "MANUAL", summary: { blocks: [], holds: [{ task_id: "o-t1", reason: "NO_CAPACITY" }], core_conflict: null } });
+      await db.task.deleteMany({ where: { task_id: "t-review" } });
+      expect(await repo.listReplanEvents(OWNER)).toHaveLength(1);
+      await repo.resetUserData(OWNER);
+      expect(await repo.listReplanEvents(OWNER)).toEqual([]);
+      expect(await repo.listReplanEvents(OTHER)).toHaveLength(1);
+    });
+  });
+
   describe("실제 완료 시각 (F07·F09, #96 · 설계 정리 D2)", () => {
     // 기록 created_at은 DB 시계(실제 현재 시각)라, 배정 종료를 쓰는 경우는 그보다 이른 날짜의 배정으로 확인한다
     const NOW = "2026-11-01T13:00:00.000Z";

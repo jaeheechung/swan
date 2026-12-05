@@ -9,5 +9,5 @@ export const runtime = "nodejs";
 
 export const POST = handler(async () => {
   const userId = await currentUserId();
-  return Response.json({ schedule: await replan(getRepo(), userId) });
+  return Response.json({ schedule: await replan(getRepo(), userId, "MANUAL") });
 });

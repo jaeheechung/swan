@@ -22,6 +22,7 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
     for (const [id, name] of [[a, "A과목"], [b, "B과목"]] as const) {
       const c = await repo.createCourse(id, { name, exam_date: "2026-12-21" });
       await repo.saveExternalSource(id, c.course_id, "SYLLABUS", `${name} 원문`);
+      await db.replanEvent.create({ data: { event_id: `replan-${name}`, user_id: id, at: new Date("2026-12-01T16:00:00Z"), trigger: "MANUAL", summary: { blocks: [], holds: [], core_conflict: null } } });
       await db.agentCall.create({ data: { call_id: `call-${name}`, user_id: id, step: "readSyllabus", started_at: new Date("2026-12-01T16:00:00Z"), ok: name === "A과목", total_tokens: 100 } });
     }
     await repo.saveGoogleCalendarConnection(a, { email: "a@example.com", refresh_token: "SECRET-TOKEN", access_token: "SECRET-ACCESS", access_expires_at: "2026-12-02T00:00:00Z", connected_at: "2026-12-01T00:00:00Z" });
@@ -30,6 +31,8 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
   it("내보내기: 고른 사람만, 가명으로. 이메일·계정 번호·토큰은 없고 원문은 옵션을 줄 때만", async () => {
     const one = await admin.exportUsers({ email: "user_a@example.com" });
     expect(one.map((u) => u.user)).toEqual([pseudonym(a)]);
+    // #238 재계획 이력도 그 사람 것만 (자유 입력이 없어 withText와 무관)
+    expect(one[0]!.replan_events).toEqual([{ event_id: "replan-A과목", at: new Date("2026-12-01T16:00:00Z"), trigger: "MANUAL", summary: { blocks: [], holds: [], core_conflict: null } }]);
     const plain = JSON.stringify(await admin.exportUsers());
     expect(plain).toContain("A과목");
     expect(plain).toContain("B과목");
@@ -56,6 +59,7 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
     expect(JSON.stringify(await admin.exportUsers({ email: "user_b@example.com", withText: true }))).toBe(before);
     expect(await db.course.count({ where: { owner_id: a } })).toBe(0);
     expect(await db.googleCalendarConnection.count()).toBe(0);
+    expect(await db.replanEvent.findMany({ select: { user_id: true } })).toEqual([{ user_id: b }]);
     expect(await admin.listServerErrors()).toEqual([expect.objectContaining({ ref: "ABCD1234", user_id: null })]);
     await expect(admin.deleteUser("USER_A@example.com")).rejects.toThrow(NotFoundError);
   });
