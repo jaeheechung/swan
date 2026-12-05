@@ -53,7 +53,7 @@ export function createAdminStore(db: Db) {
       const users = [];
       for (const user_id of ids) {
         const ofTask = { task: { course: { owner_id: user_id } } };
-        const [courses, tasks, blocks, sessions, progress, choices, agent_calls] = await Promise.all([
+        const [courses, tasks, blocks, sessions, progress, choices, agent_calls, replan_events] = await Promise.all([
           db.course.findMany({
             where: { owner_id: user_id },
             omit: { owner_id: true },
@@ -65,8 +65,10 @@ export function createAdminStore(db: Db) {
           db.progressRecord.findMany({ where: ofTask, omit: { note: !text }, orderBy: { created_at: "asc" } }),
           db.coreConflictChoice.findMany({ where: { owner_id: user_id }, omit: { owner_id: true } }),
           db.agentCall.findMany({ where: { user_id }, omit: { user_id: true }, orderBy: { started_at: "asc" } }),
+          // #238 재계획 이력 (트리거·결과 요약). 자유 입력이 없어 withText와 무관하게 넣음
+          db.replanEvent.findMany({ where: { user_id }, omit: { user_id: true, seq: true }, orderBy: { seq: "asc" } }),
         ]);
-        users.push({ user: pseudonym(user_id), courses, tasks, blocks, sessions, progress, core_conflict_choices: choices, agent_calls });
+        users.push({ user: pseudonym(user_id), courses, tasks, blocks, sessions, progress, core_conflict_choices: choices, agent_calls, replan_events });
       }
       return users;
     },

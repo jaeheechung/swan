@@ -40,4 +40,18 @@ describe("마이그레이션 안전 검사 (#236)", () => {
       expect.stringContaining("이미 머지된"),
     ]);
   });
+
+  it("이미 머지된 마이그레이션을 지우거나 이름을 바꾸면 막음 (#275)", () => {
+    const sql = 'ALTER TABLE "course" ADD COLUMN "exam_start_at" TIMESTAMPTZ(3);';
+    // 삭제
+    expect(migrationProblems([{ status: "D", file: "20261203010000_course_exam_start/migration.sql", sql: "" }])).toEqual([
+      expect.stringContaining("지웠거나 이름을 바꿨습니다"),
+    ]);
+    // 이름 변경 = 옛 이름 D + 새 이름 A (내용은 안전해도 막음)
+    const renamed = migrationProblems([
+      { status: "D", file: "20261203010000_course_exam_start/migration.sql", sql: "" },
+      { status: "A", file: "20261203010001_course_exam_start/migration.sql", sql },
+    ]);
+    expect(renamed).toEqual([expect.stringContaining("20261203010000_course_exam_start")]);
+  });
 });

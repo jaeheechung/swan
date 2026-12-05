@@ -4,7 +4,7 @@
  *   users                          가입한 사람 목록 (이메일·가명·가입 시각·과목 수)
  *   usage                          LLM 사용량 (가명·단계·날짜별 호출 수·실패 수·토큰)
  *   errors [개수]                   최근 서버 오류 (참가자가 알려 준 오류 번호로 찾기)
- *   export <파일> [--user 이메일] [--with-text]   학습 기록을 JSON으로 (가명. 자유 입력은 --with-text일 때만)
+ *   export <파일> [--user 이메일] [--with-text]   학습 기록·재계획 이력을 JSON으로 (가명. 자유 입력은 --with-text일 때만)
  *   delete-user <이메일> --yes <이메일>   계정과 데이터를 모두 삭제 (되돌릴 수 없음)
  *
  * 연결할 DB는 DATABASE_URL (셸 값이 루트 .env보다 우선). 실행할 때마다 어느 DB인지 먼저 보여 줌.

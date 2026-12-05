@@ -34,6 +34,15 @@ export function runsOf(day: boolean[]): [number, number][] {
 export const weeklyFromWeek = (week: Week): WeeklySlot[] =>
   WEEKDAYS.flatMap((weekday, d) => runsOf(week[d]!).map(([a, b]) => ({ weekday, start: slotTime(a), end: slotTime(b) })));
 
+/**
+ * 칸 하나를 v로 바꾼 새 시간표. 바뀔 것이 없으면 null (#277 키보드·포인터 공통)
+ * inClass: 그 칸이 수업과 겹치는가 — 수업 칸(#209)은 고정 일정이라 새로 칠하지 않음 (예전에 칠한 칸을 지우는 것은 됨)
+ */
+export function withCell(week: Week, d: number, h: number, v: boolean, inClass: boolean): Week | null {
+  if (week[d]![h] === v || (v && inClass)) return null;
+  return week.map((day, i) => (i === d ? day.map((x, j) => (j === h ? v : x)) : day));
+}
+
 /** 저장된 요일 패턴 → 시간표. 비어 있으면 null */
 export function weekFromWeekly(weekly: readonly WeeklySlot[]): Week | null {
   if (weekly.length === 0) return null;

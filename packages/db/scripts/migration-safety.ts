@@ -38,20 +38,24 @@ export function unsafeStatements(sql: string): string[] {
 }
 
 export interface MigrationChange {
-  /** git diff --name-status의 상태: A(추가) | M(수정) */
-  status: "A" | "M";
+  /** git diff --name-status --no-renames의 상태: A(추가) | M(수정) | D(삭제, 이름 변경은 D+A로 보임) */
+  status: "A" | "M" | "D";
   file: string;
+  /** 삭제(D)면 빈 문자열 */
   sql: string;
 }
 
 /**
  * PR에서 바뀐 마이그레이션 파일마다 문제를 찾습니다.
  * 이미 머지된 파일을 고치면 prisma migrate deploy는 적용된 이름만 보고 건너뛰어 운영 DB에 반영되지 않으므로(오류도 없음) 막습니다.
+ * 머지된 파일을 지우거나 폴더 이름을 바꾸면(#275) 바뀐 이름을 새 마이그레이션으로 보고 다시 적용하다 실패하거나,
+ * 새 DB에 그 변경이 빠지므로 막습니다. 예외 주석으로도 풀리지 않습니다.
  */
 export function migrationProblems(changes: MigrationChange[]): string[] {
-  return changes.flatMap(({ status, file, sql }) =>
-    status === "M"
-      ? [`${file}\n  이미 머지된 마이그레이션을 고쳤습니다. 적용된 DB에는 반영되지 않으니 새 마이그레이션으로 추가하세요`]
-      : unsafeStatements(sql).map((problem) => `${file}\n  ${problem}`),
-  );
+  return changes.flatMap(({ status, file, sql }) => {
+    if (status === "M") return [`${file}\n  이미 머지된 마이그레이션을 고쳤습니다. 적용된 DB에는 반영되지 않으니 새 마이그레이션으로 추가하세요`];
+    if (status === "D")
+      return [`${file}\n  이미 머지된 마이그레이션을 지웠거나 이름을 바꿨습니다. 운영 DB에서 다시 적용되다 실패하거나 새 DB에 빠지니 되돌리세요`];
+    return unsafeStatements(sql).map((problem) => `${file}\n  ${problem}`);
+  });
 }

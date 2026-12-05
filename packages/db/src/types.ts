@@ -43,20 +43,27 @@ export type SyllabusUploadRecord = z.input<typeof SyllabusUploadRecord>;
 export const ExamEndAt = IsoDateTime.nullable();
 export type ExamEndAt = z.infer<typeof ExamEndAt>;
 
-/** 과목 등록 입력 (F01, POST /api/courses): 공통 CourseInput + 선택 exam_start_at·exam_end_at (시작은 종료가 있을 때만, 종료보다 앞) */
-export const CourseCreate = CourseInput.extend({ exam_start_at: ExamEndAt.optional(), exam_end_at: ExamEndAt.optional() });
+/**
+ * 과목명 최대 길이 (#278, DB 전용 입력에만 — 공통 Course 스키마는 바꾸지 않음).
+ * 구현 가정: 100자 (앞뒤 공백을 뺀 길이). 머리글 D-day·과목 목록·주차 화면에 표시할 수 있는 길이. 화면 입력의 maxLength도 같은 값.
+ */
+export const COURSE_NAME_MAX = 100;
+const CourseName = Course.shape.name.max(COURSE_NAME_MAX, `과목명은 ${COURSE_NAME_MAX}자 이하로 적어 주세요`);
+
+/** 과목 등록 입력 (F01, POST /api/courses): 공통 CourseInput + 선택 exam_start_at·exam_end_at (시작은 종료가 있을 때만, 종료보다 앞). 과목명은 COURSE_NAME_MAX자 이하 */
+export const CourseCreate = CourseInput.extend({ name: CourseName, exam_start_at: ExamEndAt.optional(), exam_end_at: ExamEndAt.optional() });
 export type CourseCreate = z.input<typeof CourseCreate>;
 
 /**
  * 과목 수정 입력 (F01, PATCH /api/courses/:courseId). 보낸 필드만 바꿈.
  * CourseInput.partial()은 쓰지 않음 — zod 4에서 priority_level 기본값(NORMAL)이 partial 뒤에도 채워져,
  * 이름만 바꿔도 HIGH 과목이 NORMAL로 초기화되고 중요도가 "바뀐" 것으로 보여 재계획까지 돔.
- * 이름·시험일 검증은 공통 Course 스키마 조각을 그대로 재사용 (#76 날짜 검증 수정이 자동 반영됨).
+ * 이름·시험일 검증은 공통 Course 스키마 조각을 그대로 재사용 (#76 날짜 검증 수정이 자동 반영됨). 이름은 COURSE_NAME_MAX자 상한을 더함(#278).
  * 구현 가정: 빈 객체·알 수 없는 키(course_id·owner_id 등)·null 값은 거부(400). 단 exam_start_at·exam_end_at의 null은 지우기(#146).
  */
 export const CourseUpdate = z
   .strictObject({
-    name: Course.shape.name.optional(),
+    name: CourseName.optional(),
     exam_date: Course.shape.exam_date.optional(),
     priority_level: PriorityLevel.optional(),
     /** #146: null을 보내면 시험 종료 시각을 지움 (다른 필드의 null은 여전히 거부) */
@@ -171,6 +178,71 @@ export type HoldReason = z.infer<typeof HoldReason>;
 /** 구현 가정: 마지막 재계획에서 배치하지 못한 블록 (F10 보류 후보) */
 export const HoldCandidate = z.object({ task_id: Id, reason: HoldReason, computed_at: IsoDateTime });
 export type HoldCandidate = z.infer<typeof HoldCandidate>;
+
+// ───────────────────────── 재계획 이력 (#238, 사용자 테스트 분석용 · DB 전용) ─────────────────────────
+
+/**
+ * 재계획을 부른 경로. apps/web/lib/server/planning.ts의 서비스 함수가 replanLocked에 필수 인자로 넘김 (공통 계약 아님).
+ * 구현 가정: 분석 때 묶어 볼 수 있게 경로별로 나눔 (예: 가용시간 = AVAILABILITY·WEEKLY_AVAILABILITY·MANUAL_UNAVAILABLE_*,
+ *   캘린더 = CALENDAR_*, 시간표 = TIMETABLE_*, 과목 = COURSE_*).
+ */
+export const ReplanTrigger = z.enum([
+  /** 최초 계획 (POST /api/plan, F04 블록 저장 직후) */
+  "INITIAL_PLAN",
+  /** 단건 수행률 (F07) */
+  "PROGRESS",
+  /** 하루 정리 (#88) */
+  "DAILY_REVIEW",
+  /** 날짜 구간 가용시간 교체 */
+  "AVAILABILITY",
+  /** 요일별 가용시간 교체 (#92) */
+  "WEEKLY_AVAILABILITY",
+  /** 날짜별 수동 불가 구간 추가·수정·삭제 (#145) */
+  "MANUAL_UNAVAILABLE_ADD",
+  "MANUAL_UNAVAILABLE_UPDATE",
+  "MANUAL_UNAVAILABLE_DELETE",
+  /** 캘린더 바쁜 시간 직접 교체 (#93) */
+  "CALENDAR_BUSY",
+  /** Google 캘린더 동기화(연결 직후 포함) · 연결 해제 (#210) */
+  "CALENDAR_SYNC",
+  "CALENDAR_DISCONNECT",
+  /** 에브리타임 시간표 불러오기 · 연결 해제 (#209) */
+  "TIMETABLE_IMPORT",
+  "TIMETABLE_CLEAR",
+  /** 과목 등록·수정·삭제 때문에 공용 가용시간이나 배정 기한이 바뀜 (#146, #264) */
+  "COURSE_CREATE",
+  "COURSE_UPDATE",
+  "COURSE_DELETE",
+  /** 수동 재계획 버튼 (POST /api/replan, #213·PR #219 — 고정 일정 지우기 #212 뒤에도 이 버튼으로 재계획) */
+  "MANUAL",
+  /** 핵심 충돌 해결안 선택 (#101) */
+  "CORE_CONFLICT_CHOICE",
+]);
+export type ReplanTrigger = z.infer<typeof ReplanTrigger>;
+
+/**
+ * 재계획 결과 요약 (replan_event.summary JSON 한 행).
+ * 구현 가정: 차이가 아니라 그 재계획이 새로 배정한 앞으로의 배정과 보류 후보 전체의 스냅숏 — 재계획은 앞으로의 배정을
+ *   통째로 다시 만들기 때문에(replaceSchedule) 스냅숏이 곧 그 시점의 계획이고, 차이는 분석 때 이웃 행끼리 비교하면 나옴.
+ *   배정 ID·split_index·메모·잔여율은 넣지 않음(배정 ID는 재계획마다 바뀜, 잔여율은 progress_record로 복원).
+ *   크기: 블록은 최대 60분이라 시험 기간 계획 하나가 보통 수십~수백 건 → 한 행 수십 KB 이하.
+ *   실행 중이라 보호한 배정·이미 지난 배정은 스케줄러 결과가 아니므로 넣지 않음.
+ */
+export const ReplanSummary = z.object({
+  blocks: z.array(z.object({ task_id: Id, start: IsoDateTime, end: IsoDateTime })),
+  holds: z.array(z.object({ task_id: Id, reason: HoldReason })),
+  /** 이번 재계획의 핵심 충돌(#101): 두 과업과 적용한 선택(없으면 null) */
+  core_conflict: z.object({ task_ids: z.tuple([Id, Id]), chosen_task_id: Id.nullable() }).nullable(),
+});
+export type ReplanSummary = z.infer<typeof ReplanSummary>;
+
+export const ReplanEventRecord = z.object({
+  event_id: Id,
+  at: IsoDateTime,
+  trigger: ReplanTrigger,
+  summary: ReplanSummary,
+});
+export type ReplanEventRecord = z.infer<typeof ReplanEventRecord>;
 
 // ───────────────────────── 핵심 충돌 선택 (F11·F09, #101) ─────────────────────────
 
