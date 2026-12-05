@@ -63,8 +63,22 @@ pnpm dev                # http://localhost:3000
 | `pnpm check` | 전 패키지 타입체크 + 테스트 (PR 전 필수) |
 | `pnpm test` | 테스트만 |
 | `pnpm build` | 배포용 빌드 |
+| `pnpm e2e` | 브라우저 E2E (Playwright, 아래 참고) |
 | `pnpm --filter @swan/scheduler test -- --watch` | 특정 패키지 테스트 감시 모드 |
 | `pnpm --filter @swan/web add <패키지>` | 웹 앱에 의존성 추가 |
+
+### 브라우저 E2E (#282)
+핵심 흐름 한 줄기(로그인 → 과목 추가 → 시간표 → 실라버스 → 계획 → 타이머 → 수행률)를 운영 빌드(`next start`)에서 확인합니다. CI의 `e2e` 작업에서도 돕니다.
+```bash
+pnpm --filter @swan/web exec playwright install chromium   # 처음 한 번
+E2E=postgresql://swan:<비밀번호>@localhost:5433/swan_e2e     # 이름에 e2e 또는 test가 들어간 전용 DB
+docker exec swan-db createdb -U swan swan_e2e               # 처음 한 번
+DATABASE_URL=$E2E DIRECT_URL=$E2E pnpm db:migrate:deploy
+DATABASE_URL=$E2E pnpm build
+DATABASE_URL=$E2E pnpm e2e                                  # 3100 포트 (E2E_PORT로 바꿈)
+```
+- 로그인: Google 로그인을 브라우저로 거칠 수 없어, 테스트마다 `apps/web/e2e/seed-session.ts`가 E2E DB에 새 사용자·세션을 만들고 쿠키로 넣습니다. **앱에는 테스트용 로그인 경로가 없습니다.**
+- 서비스 AI는 쓰지 않습니다(`LLM_PROVIDER=mock` → 규칙 기반). 실패하면 `apps/web/test-results/`에 화면·트레이스가 남습니다(`pnpm --filter @swan/web exec playwright show-trace <파일>`).
 
 ## 6. 로컬 DB (Docker + Postgres + Prisma)
 DB는 `docker-compose.yml`의 Postgres 17 컨테이너(`swan-db`)입니다. **호스트 포트는 5433**입니다 (이미 설치된 Postgres의 5432와 겹치지 않도록).

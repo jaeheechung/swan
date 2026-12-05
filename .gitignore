@@ -25,6 +25,10 @@ next-env.d.ts
 .vscode/*
 !.vscode/extensions.json
 
+# playwright (E2E)
+playwright-report/
+test-results/
+
 # logs
 npm-debug.log*
 pnpm-debug.log*
