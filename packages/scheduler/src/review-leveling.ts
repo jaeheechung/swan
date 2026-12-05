@@ -3,8 +3,16 @@ import type { ScheduleBlock, ScheduleInput, ScheduleResult } from "./index";
 import { paceDay, paceDayStart } from "./daily-pace";
 import { completionTimes, koreaDay, reviewAnchor, reviewTargetDay } from "./review-target";
 import { reviewFitter, type Allocate } from "./review-spacing";
+import { REVIEW_SEARCH_WORK_LIMIT, searchBudget, type WorkMeter } from "./budget";
 
-const timeOrder = (a: ScheduleBlock, b: ScheduleBlock) => Date.parse(a.start) - Date.parse(b.start);
+/**
+ * #271 마지막 차수 고르기에서 복습을 다른 날에 끼워 보는 횟수 상한. 시간이 아니라 횟수(와 budget.ts의 일의 양)로 잘라
+ * 같은 입력이면 같은 결과다.
+ * 구현 가정: 이슈 표의 입력에서는 이 단계가 많아야 수십 번 끼워 본다.
+ */
+export const MAX_LEVELING_FITS = 10_000;
+
+const timeOrder =(a: ScheduleBlock, b: ScheduleBlock) => Date.parse(a.start) - Date.parse(b.start);
 const minutesOf = (b: ScheduleBlock) => (Date.parse(b.end) - Date.parse(b.start)) / 60_000;
 
 /**
@@ -21,8 +29,14 @@ const minutesOf = (b: ScheduleBlock) => (Date.parse(b.end) - Date.parse(b.start)
  * 같으면 목표일에 가까운 날, 그다음 이른 날이다.
  * 시험 마감·가용시간·선행조건·60분 연속·같은 과목 120분 제한은 배치 함수와 respectsStudyLimits가 그대로 검사한다.
  */
-export function levelFinalReviews(input: ScheduleInput, plan: ScheduleResult, allocate: Allocate): ScheduleResult {
-  const { fit, validCalendar } = reviewFitter(input, allocate);
+export function levelFinalReviews(input: ScheduleInput, plan: ScheduleResult, allocate: Allocate, meter?: WorkMeter): ScheduleResult {
+  const exhausted = searchBudget(meter, REVIEW_SEARCH_WORK_LIMIT);
+  const { fit: fitReview, validCalendar } = reviewFitter(input, allocate);
+  let fits = 0;
+  const fit: typeof fitReview = (...args) => {
+    fits++;
+    return fitReview(...args);
+  };
   const byId = new Map(input.tasks.map((t) => [t.task_id, t]));
   const courses = new Map(input.courses.map((c) => [c.course_id, c]));
   const anchors = new Set(input.tasks.filter((t) => t.activity === "REVIEW").map((t) => reviewAnchor(t, input.tasks)));
@@ -74,6 +88,8 @@ export function levelFinalReviews(input: ScheduleInput, plan: ScheduleResult, al
       if (!targets.length) continue;
       const others = blocks.filter((b) => b.task_id !== task.task_id).sort(timeOrder);
       for (const day of targets) {
+        // #271 고른 분배는 선택 단계다. 끼워 보기 예산을 다 쓰면 지금까지 옮긴 유효한 시간표를 쓴다.
+        if (fits >= MAX_LEVELING_FITS || exhausted()) break;
         const candidate = fit(task, others, Math.max(floor, paceDayStart(day)), Math.min(deadline, paceDayStart(day + 1)));
         if (!candidate.length) continue;
         const trial = [...others, ...candidate].sort(timeOrder);

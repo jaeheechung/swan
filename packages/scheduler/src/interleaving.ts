@@ -1,18 +1,27 @@
-import type { Task } from "@swan/contracts";
+import type { StudyUnit, Task } from "@swan/contracts";
 import type { ScheduleBlock, ScheduleInput } from "./index";
 import { completionTimes, koreaDay, reviewAnchor, reviewTargetDay, singleUnit } from "./review-target";
 import { chooseReviewUnit } from "./review-rotation";
 import { studyDayKey } from "./study-day";
 
+// #271 배치 한 번에 수백 번 불리므로 ID 색인을 입력 배열마다 한 번만 만든다(스케줄러는 입력 배열을 고치지 않는다).
+const unitIndex = new WeakMap<StudyUnit[], Map<string, StudyUnit>>();
+const taskIndex = new WeakMap<Task[], Map<string, Task>>();
+function byId<T extends object>(store: WeakMap<T[], Map<string, T>>, list: T[], key: (item: T) => string): Map<string, T> {
+  let index = store.get(list);
+  if (!index) store.set(list, index = new Map(list.map((item) => [key(item), item])));
+  return index;
+}
+
 export function nextReview(input: ScheduleInput, pending: Task[], blocks: ScheduleBlock[], at: number, learned: Set<string>) {
   const base = pending[0]!;
   if (base.activity !== "REVIEW" || !input.units) return 0;
   const course = input.courses.find((c) => c.course_id === base.course_id);
-  const units = new Map(input.units.map((unit) => [unit.unit_id, unit]));
+  const units = byId(unitIndex, input.units, (unit) => unit.unit_id);
   const unitOf = (t: Task) => units.get(singleUnit(t) ?? "");
   const chapter = unitOf(base)?.chapter_id;
   if (!chapter || !course) return 0;
-  const tasks = new Map(input.tasks.map((t) => [t.task_id, t]));
+  const tasks = byId(taskIndex, input.tasks, (t) => t.task_id);
   const ends = completionTimes(input.tasks, input.completedTaskEnds, blocks);
   const finished = (t: Task) => t.remaining_percent === 0 || (ends.get(t.task_id) ?? Infinity) <= at;
 

@@ -4,6 +4,7 @@ import { nextReview } from "./interleaving";
 import { completionTimes, koreaDay, reviewAnchor, reviewTargetDay, singleUnit } from "./review-target";
 
 import { STEP, StudyTimeline } from "./study-limits";
+import type { WorkMeter } from "./budget";
 const priority = { HIGH: 0, NORMAL: 1, LOW: 2 };
 const iso = (t: number) => new Date(t).toISOString();
 
@@ -42,7 +43,7 @@ function matching(options: Candidate[], occupied?: number, skip?: Candidate) {
 }
 
 /** Fill free slots around the tasks chosen for the two course-coverage rounds. */
-export function reservationDraft(input: ScheduleInput, ticks: number[], mandatory: Task[]): ScheduleResult | undefined {
+export function reservationDraft(input: ScheduleInput, ticks: number[], mandatory: Task[], meter?: WorkMeter): ScheduleResult | undefined {
   const courses = new Map(input.courses.map(c => [c.course_id, c]));
   const deadlines = new Map(input.courses.map(c => [c.course_id, Date.parse(c.exam_date + "T00:00:00+09:00")]));
   const deadline = (t: Task) => deadlines.get(t.course_id)!;
@@ -100,6 +101,8 @@ export function reservationDraft(input: ScheduleInput, ticks: number[], mandator
       total += needBy.get(until)!;
       return { until, room: free.filter(t => t + STEP <= until).length - total };
     });
+    // #271 이 칸에서 훑은 양을 배정 엔진과 같은 척도로 센다(budget.ts).
+    if (meter) meter.used += free.length * (1 + slack.length) + candidates.length;
     if (slack.some(s => s.room < 0)) return;
     const byLength = new Map<number, number[]>();
     function startsFor(size: number) {
