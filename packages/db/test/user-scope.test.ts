@@ -65,6 +65,11 @@ describe.skipIf(!testDbUrl)("사용자 구분 (#87, 테스트 DB)", () => {
     await repo.replaceWeeklyAvailability(A, [{ weekday: 1, start_minute: 600, end_minute: 720 }]);
     unavailableId = (await repo.createManualUnavailable(A, { start: at(100), end: at(110) })).unavailable_id;
     await repo.saveCoreConflictChoice(A, ["a-t1", "a-t2"], "a-t1", at(0));
+    await repo.recordReplanEvent(A, {
+      at: at(0),
+      trigger: "MANUAL",
+      summary: { blocks: [{ task_id: "a-t1", start: at(10), end: at(70) }], holds: [{ task_id: "a-t2", reason: "NO_CAPACITY" }], core_conflict: null },
+    });
     const call = await repo.reserveAgentCall(A, { step: "interpret", started_at: at(0), since: at(-60), limit: 5 });
     if (!call.reserved) throw new Error("예약 실패");
   });
@@ -92,6 +97,7 @@ describe.skipIf(!testDbUrl)("사용자 구분 (#87, 테스트 DB)", () => {
     expect(await repo.getCoreConflict(B)).toBeNull();
     expect(await repo.getCoreConflictChoice(B, ["a-t1", "a-t2"])).toBeNull();
     expect(await repo.countAgentCalls(B, new Date(at(-60)))).toBe(0);
+    expect(await repo.listReplanEvents(B)).toEqual([]);
     expect(await repo.courseHasTasks(B, course.course_id)).toBe(false);
     expect(await repo.getActiveSession(B, "a-t1")).toBeNull();
   });
@@ -127,6 +133,9 @@ describe.skipIf(!testDbUrl)("사용자 구분 (#87, 테스트 DB)", () => {
     await nf(repo.applyTimerEvent(B, sessionId, "PAUSE", at(50)));
     // 배정·하루 정리
     await nf(repo.replaceSchedule(B, { now: at(0), blocks: [{ task_id: "a-t2", start: at(10), end: at(70), split_index: 0 }], holds: [] }));
+    // 재계획 이력 (#238): A의 과업 ID로 B의 이력을 남기지 못함
+    await nf(repo.recordReplanEvent(B, { at: at(0), trigger: "MANUAL", summary: { blocks: [{ task_id: "a-t1", start: at(10), end: at(70) }], holds: [], core_conflict: null } }));
+    await nf(repo.recordReplanEvent(B, { at: at(0), trigger: "MANUAL", summary: { blocks: [], holds: [], core_conflict: { task_ids: ["a-t1", "a-t2"], chosen_task_id: null } } }));
     await nf(repo.submitReview(B, { request_id: "b-review-1", items: [{ block_id: blockId, progress_percent: 0 }] }, at(200)));
     // 날짜별 불가 구간
     await nf(repo.updateManualUnavailable(B, unavailableId, { start: at(0), end: at(5) }));
@@ -151,6 +160,8 @@ describe.skipIf(!testDbUrl)("사용자 구분 (#87, 테스트 DB)", () => {
     expect(await repo.listHoldCandidates(A)).toHaveLength(1);
     expect(await repo.getCoreConflictChoice(A, ["a-t1", "a-t2"])).not.toBeNull();
     expect(await repo.countAgentCalls(A, new Date(at(-60)))).toBe(1);
+    expect(await repo.listReplanEvents(A)).toHaveLength(1);
+    expect(await db.replanEvent.count({ where: { user_id: B } })).toBe(0);
   });
 
   it("B의 에이전트 호출 결과 기록은 A의 호출 행을 바꾸지 않는다", async () => {

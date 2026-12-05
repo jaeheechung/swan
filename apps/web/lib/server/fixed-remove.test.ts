@@ -44,7 +44,7 @@ describe.skipIf(!testDbUrl)("고정 일정 지우기 → 리플래닝 (#212)", (
   it("이번 주 화요일 수업만 지우면 그날만 빠지고, 리플래닝하면 그 시간에 공부가 놓인다 (다음 주 화요일은 그대로)", async () => {
     const before = await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-13");
     expect(before.map((f) => f.date)).toEqual(["2026-12-01", "2026-12-08"]);
-    const before1 = (await replan(repo, OWNER, now)).blocks;
+    const before1 = (await replan(repo, OWNER, "MANUAL", now)).blocks;
     expect(before1.some((b) => overlaps(b, DEC1_CLASS))).toBe(false);
 
     const id = before[0]!.id;
@@ -54,7 +54,7 @@ describe.skipIf(!testDbUrl)("고정 일정 지우기 → 리플래닝 (#212)", (
     const after = await getFixedSchedule(repo, OWNER, "2026-11-30", "2026-12-13");
     expect(after.map((f) => f.date)).toEqual(["2026-12-08"]);
 
-    const view = await replan(repo, OWNER, now);
+    const view = await replan(repo, OWNER, "MANUAL", now);
     expect(view.blocks.some((b) => overlaps(b, DEC1_CLASS))).toBe(true); // 빈 공간으로 인식돼 활용
     expect(view.blocks.some((b) => overlaps(b, DEC8_CLASS))).toBe(false); // 다음 주 수업은 그대로 고정
   });

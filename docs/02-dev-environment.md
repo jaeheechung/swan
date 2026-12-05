@@ -61,6 +61,7 @@ pnpm dev                # http://localhost:3000
 | --- | --- |
 | `pnpm dev` | 웹 개발 서버 (기본 3000 포트, 다른 포트: `pnpm dev -- -p 3001`) |
 | `pnpm check` | 전 패키지 타입체크 + 테스트 (PR 전 필수) |
+| `pnpm lint` | ESLint (apps/web, Next 기본 구성). 경고도 실패로 침 — CI에서 돎 |
 | `pnpm test` | 테스트만 |
 | `pnpm build` | 배포용 빌드 |
 | `pnpm --filter @swan/scheduler test -- --watch` | 특정 패키지 테스트 감시 모드 |

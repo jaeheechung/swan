@@ -26,6 +26,7 @@ import {
   ExecutionSession,
   HoldCandidate,
   ProgressRecord,
+  ReplanEventRecord,
   ScheduleBlockRecord,
   TaskPlanMeta,
 } from "./types";
@@ -159,6 +160,9 @@ export const toCoreConflict = (row: P.CoreConflict): CoreConflictRecord =>
     chosen_task_id: row.chosen_task_id,
     computed_at: iso(row.computed_at),
   });
+
+export const toReplanEvent = (row: P.ReplanEvent): ReplanEventRecord =>
+  ReplanEventRecord.parse({ event_id: row.event_id, at: iso(row.at), trigger: row.trigger, summary: row.summary });
 
 export const toCoreConflictChoice = (row: P.CoreConflictChoice): CoreConflictChoice =>
   CoreConflictChoice.parse({ task_ids: [row.task_a_id, row.task_b_id], kept_task_id: row.kept_task_id, chosen_at: iso(row.chosen_at) });

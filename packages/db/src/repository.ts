@@ -56,6 +56,7 @@ import {
   toManualUnavailable,
   toCoreConflict,
   toCoreConflictChoice,
+  toReplanEvent,
   toChapter,
   toCourse,
   toExecutionSession,
@@ -97,6 +98,9 @@ import {
   HoldReason,
   type ProgressRecord,
   ProgressSubmission,
+  ReplanEventRecord,
+  ReplanSummary,
+  ReplanTrigger,
   ResumeNoteUpdate,
   ReviewInput,
   type ScheduleBlockRecord,
@@ -515,6 +519,8 @@ function buildRepository(db: Db, scope: Scope) {
         await tx.timetableSource.deleteMany({ where: { user_id: userId } });
         await tx.googleCalendarConnection.deleteMany({ where: { user_id: userId } });
         await tx.fixedEventExclusion.deleteMany({ where: { user_id: userId } });
+        // 구현 가정(#238): 재계획 이력도 지움 — 초기화 뒤 남은 이력은 지워진 과업 ID만 가리킴. 사용자 삭제는 FK cascade로도 지워짐
+        await tx.replanEvent.deleteMany({ where: { user_id: userId } });
         await tx.course.deleteMany({ where: { owner_id: userId } });
       });
     },
@@ -1402,6 +1408,33 @@ function buildRepository(db: Db, scope: Scope) {
      * 시작 시각 전에 미리 실행을 끝낸 배정은 실제 실행 구간으로 옮겨 남깁니다 (#69).
      * 실행 기록(세션·수행률)은 배정이 지워져도 task_id로 남습니다.
      */
+    /**
+     * 재계획 이력 한 행 기록 (#238, 사용자 테스트 분석용). 재계획(replanLocked)이 replaceSchedule·replaceCoreConflict와 같은
+     * 잠금 트랜잭션에서 부름 — 재계획이 실패하면 함께 롤백. 과업이 이 사용자 것인지 확인(다른 사용자 과업 ID를 남기지 않음).
+     */
+    async recordReplanEvent(ownerId: string, input: { at: string; trigger: ReplanTrigger; summary: ReplanSummary }): Promise<ReplanEventRecord> {
+      const at = new Date(z.iso.datetime({ offset: true }).parse(input.at));
+      const trigger = ReplanTrigger.parse(input.trigger);
+      const parsed = ReplanSummary.parse(input.summary);
+      // 시각은 UTC ISO로 맞춰 저장 (분석 때 행끼리 문자열로 비교할 수 있게)
+      const utc = (t: string) => new Date(t).toISOString();
+      const summary = { ...parsed, blocks: parsed.blocks.map((b) => ({ task_id: b.task_id, start: utc(b.start), end: utc(b.end) })) };
+      return exclusive(ownerId, async (tx) => {
+        const taskIds = new Set([...summary.blocks, ...summary.holds].map((b) => b.task_id));
+        for (const id of summary.core_conflict?.task_ids ?? []) taskIds.add(id);
+        const owned = await tx.task.count({ where: { task_id: { in: [...taskIds] }, ...courseWhere(ownerId) } });
+        if (owned !== taskIds.size) throw new NotFoundError("다른 사용자의 블록이나 없는 블록이 포함돼 있습니다");
+        const row = await tx.replanEvent.create({ data: { event_id: newId("replan"), user_id: ownerId, at, trigger, summary } });
+        return toReplanEvent(row);
+      });
+    },
+
+    /** 이 사용자의 재계획 이력 (기록 순). 운영 내보내기·테스트용 — API로 열지 않음 */
+    async listReplanEvents(ownerId: string): Promise<ReplanEventRecord[]> {
+      const rows = await c.replanEvent.findMany({ where: { user_id: ownerId }, orderBy: { seq: "asc" } });
+      return rows.map(toReplanEvent);
+    },
+
     async replaceSchedule(ownerId: string, input: ReplaceScheduleInput): Promise<{ blocks: ScheduleBlockRecord[]; holds: HoldCandidate[] }> {
       const now = new Date(z.iso.datetime({ offset: true }).parse(input.now));
       const blocks = z.array(BlockInput).parse(input.blocks);

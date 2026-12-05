@@ -66,7 +66,7 @@ describe.skipIf(!testDbUrl)("에브리타임 수업 시간표 → 재계획 (#20
     const cleared = await clearTimetableAndReplan(repo, OWNER, now);
     expect(cleared).toMatchObject({ source: null, slots: [] });
     expect(await repo.getTimetableSource(OWNER)).toBeNull();
-    const view = await replan(repo, OWNER, now);
+    const view = await replan(repo, OWNER, "MANUAL", now);
     expect(view).toBeDefined();
   });
 

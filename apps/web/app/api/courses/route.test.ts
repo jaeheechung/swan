@@ -93,6 +93,19 @@ describe.skipIf(!testDbUrl)("과목 API 시험 종료 시각 (#146)", () => {
     expect(after.some((c) => c.exam_date.startsWith("2999"))).toBe(false);
   });
 
+  it("100자를 넘는 과목명은 등록·수정 모두 400이고 저장하지 않는다. 100자(앞뒤 공백 제외)는 통과 (#278)", async () => {
+    const long = "가".repeat(101);
+    expect((await create({ ...AI, name: long })).status).toBe(400);
+    expect((await create({ ...AI, name: "가".repeat(50_000) })).status).toBe(400);
+    const ok = await create({ ...AI, name: `  ${"나".repeat(100)}  ` });
+    expect(ok.status).toBe(201);
+    expect((ok.body.course as { name?: string }).name).toBe("나".repeat(100));
+    const id = ok.body.course.course_id;
+    expect((await PATCH(json("PATCH", { name: long }), ctx(id))).status).toBe(400);
+    const courses = ((await (await GET(new Request("http://localhost"), undefined as never)).json()) as { courses: { name: string }[] }).courses;
+    expect(courses.some((c) => c.name.length > 100)).toBe(false);
+  });
+
   it("없는 날짜·시간대 없음·형식 오류·시험일과 다른 날(KST)·0시는 400이고 저장하지 않는다", async () => {
     for (const exam_end_at of [
       "2026-02-30T10:00:00+09:00",

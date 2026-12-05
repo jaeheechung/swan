@@ -9,7 +9,7 @@ import type { Course } from "@swan/contracts";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, errorText } from "@/lib/client/api";
+import { api, ApiError, errorText } from "@/lib/client/api";
 import {
   ACTIVITY_LABEL,
   daysBetween,
@@ -20,11 +20,11 @@ import {
   formatStudyRange,
   formatStudyTime,
   formatWeekday,
-  kstDateKey,
   minutesBetween,
   newRequestId,
 } from "@/lib/client/format";
 import type { ConflictNotice } from "@/lib/client/core-conflict";
+import { reviewChoices, toggleAnswer } from "@/lib/client/review-answers";
 import { groupStudyDays, nextScheduleChange } from "@/lib/client/study-days";
 import type { ScheduleView } from "@/lib/server/views";
 import { Stone, stoneBox } from "../stone";
@@ -335,10 +335,13 @@ function ReviewPanel({ blocks, todayKey, onDone }: { blocks: Block[]; todayKey: 
   const [requestId, setRequestId] = useState(newRequestId);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // 핵심 충돌 선택 뒤의 안내. 재계획으로 패널이 다시 그려지거나 사라져도 남도록 여기서 들고 있음
-  const [conflictNotice, setConflictNotice] = useState<ConflictNotice | null>(null);
   const shown = blocks.slice(0, 5);
   const ready = shown.filter((b) => answers[b.block_id]?.percent != null);
+  // 같은 과업의 나뉜 배정: 앞에서 100%면 뒤 배정은 답할 수 없고, 뒤에 답이 있으면 앞은 100% 불가 (#273, 서버 TASK_COMPLETED 거부 예방)
+  const choices = reviewChoices(
+    shown,
+    Object.fromEntries(Object.entries(answers).map(([id, a]) => [id, a.percent])),
+  );
 
   const set = (id: string, patch: Partial<{ percent: number | null; note: string }>) =>
     setAnswers((a) => ({ ...a, [id]: { percent: a[id]?.percent ?? null, note: a[id]?.note ?? "", ...patch } }));
@@ -358,7 +361,10 @@ function ReviewPanel({ blocks, todayKey, onDone }: { blocks: Block[]; todayKey: 
       setRequestId(newRequestId());
       onDone(r.schedule);
     } catch (e) {
-      setError(errorText(e));
+      // 거부된 배정(issues[].block_id)이 패널에 있으면 어느 돌 때문인지 이름으로 알려 줌 (요청 전체가 저장되지 않음)
+      const id = e instanceof ApiError && Array.isArray(e.issues) ? (e.issues[0] as { block_id?: string } | undefined)?.block_id : undefined;
+      const which = shown.find((b) => b.block_id === id);
+      setError(which ? `${titleOf(which)}: ${e instanceof Error ? e.message : String(e)} (아무것도 저장되지 않았어요)` : errorText(e));
     } finally {
       setBusy(false);
     }
@@ -373,6 +379,7 @@ function ReviewPanel({ blocks, todayKey, onDone }: { blocks: Block[]; todayKey: 
       {shown.map((b) => {
         const a = answers[b.block_id];
         const day = studyDayKey(b.start);
+        const choice = choices[b.block_id];
         return (
           <div key={b.block_id} className="review-item">
             <Stone seed={b.block_id} size={28} minutes={blockMinutes(b)} fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} unrecorded />
@@ -381,10 +388,21 @@ function ReviewPanel({ blocks, todayKey, onDone }: { blocks: Block[]; todayKey: 
                 {day === todayKey ? "오늘" : formatDayKey(day)} 학습일 · {formatStudyRange(b.start, b.end, day)} · {b.task.course_name} · {ACTIVITY_LABEL[b.task.activity]} {b.task.round_no}차
               </span>
               <div className="review-name">{titleOf(b)}</div>
-              <span className="label">지금 잔여 {formatPercent(b.task.remaining_percent)} · 얼마나 했나요?</span>
+              <span className="label">
+                {choice?.locked
+                  ? "앞 배정에서 이 과업을 다 했다고 골랐어요 · 따로 답하지 않아도 돼요"
+                  : `지금 잔여 ${formatPercent(b.task.remaining_percent)} · 얼마나 했나요?`}
+              </span>
               <div className="pills">
                 {PRESETS.map((p) => (
-                  <button key={p} className={`pill${a?.percent === p ? " on" : ""}`} onClick={() => set(b.block_id, { percent: p })}>
+                  <button
+                    key={p}
+                    className={`pill${a?.percent === p ? " on" : ""}`}
+                    aria-pressed={a?.percent === p}
+                    disabled={choice?.locked || (p === 100 && choice?.noFull)}
+                    title={p === 100 && choice?.noFull ? "뒤 배정에 답을 골랐어요. 다 했다면 마지막 배정에서 100%를 고르세요" : undefined}
+                    onClick={() => set(b.block_id, { percent: toggleAnswer(a?.percent, p) })}
+                  >
                     {p === 0 ? "못 했어요 0%" : p === 100 ? "다 했어요 100%" : `${p}%`}
                   </button>
                 ))}
