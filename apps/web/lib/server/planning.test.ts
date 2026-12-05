@@ -1386,6 +1386,80 @@ describe.skipIf(!testDbUrl)("계획·재계획·수행률 서비스 (테스트 D
       expect(blocksOf(res.schedule, done!.task_id).filter((b) => !b.is_past)).toHaveLength(0);
       expect(await repo.listProgressRecords(OWNER, done!.task_id)).toHaveLength(1);
     });
+
+    /** 12-02 10:00 기준 지난 배정 중 둘로 나뉜 블록의 두 배정(시간 순)과 다른 과업의 지난 배정 하나 */
+    const splitPast = (NOW: Date) => {
+      const past = initial.blocks.filter((b) => new Date(b.end).getTime() <= NOW.getTime());
+      const split = past
+        .filter((b) => past.filter((x) => x.task_id === b.task_id).length >= 2)
+        .sort((a, b) => a.start.localeCompare(b.start) || a.split_index - b.split_index);
+      const first = split[0]!;
+      const second = split.find((x) => x.task_id === first.task_id && x.block_id !== first.block_id)!;
+      const other = past.find((x) => x.task_id !== first.task_id)!;
+      expect(first && second && other).toBeTruthy();
+      return { first, second, other };
+    };
+
+    it("나뉜 두 배정을 모두 100%로 답하면 거부되고 어느 배정인지 알려 준다 — 앞 배정만 100%면 함께 답한 과업과 저장되고, 뒤 배정은 정리 대상에서 빠진다 (#273)", async () => {
+      // 픽스처: 12-01 12:30~13:00·12-02 09:00~09:30은 둘로 나뉜 인출 블록 (12-02 10:00 기준 모두 지난 배정)
+      const NOW = at("10:00", "02");
+      const { first, second, other } = splitPast(NOW);
+
+      // 두 배정 모두 100% (+ 다른 과업): 수행률 규칙대로 뒤 배정은 잔여 0이라 거부, 한 트랜잭션이라 아무것도 저장되지 않음
+      const both = submitDailyReview(
+        repo,
+        OWNER,
+        {
+          request_id: "review-split-both",
+          items: [
+            { block_id: second.block_id, progress_percent: 100 },
+            { block_id: first.block_id, progress_percent: 100 },
+            { block_id: other.block_id, progress_percent: 50 },
+          ],
+        },
+        NOW,
+      );
+      await expect(both).rejects.toMatchObject({ code: "TASK_COMPLETED", blockId: second.block_id });
+      expect(await repo.listProgressRecords(OWNER)).toHaveLength(0);
+
+      // 화면이 허용하는 답(앞 배정만 100%, 뒤 배정은 답하지 않음)은 함께 답한 과업과 저장됨
+      const res = await submitDailyReview(
+        repo,
+        OWNER,
+        {
+          request_id: "review-split-once",
+          items: [
+            { block_id: first.block_id, progress_percent: 100 },
+            { block_id: other.block_id, progress_percent: 50 },
+          ],
+        },
+        NOW,
+      );
+      expect(await remainingOf(first.task_id)).toBe(0);
+      expect(res.schedule.blocks.find((b) => b.block_id === other.block_id)?.review_status).toBe("RECORDED");
+      // 뒤 배정은 기록 없이(UNRECORDED, 자동 0% 없음) 남지만 과업 잔여가 0이라 하루 정리 대상(UNRECORDED && 잔여 > 0)이 아님
+      expect(res.schedule.blocks.find((b) => b.block_id === second.block_id)).toMatchObject({ review_status: "UNRECORDED", task: { remaining_percent: 0 } });
+      expect(await repo.listProgressRecords(OWNER, first.task_id)).toHaveLength(1);
+    });
+
+    it("나뉜 두 배정을 앞 50%·뒤 100%로 답하면 시간 순으로 적용돼 저장된다 (#273)", async () => {
+      const { first, second } = splitPast(at("10:00", "02"));
+      const res = await submitDailyReview(
+        repo,
+        OWNER,
+        {
+          request_id: "review-split-half",
+          items: [
+            { block_id: second.block_id, progress_percent: 100 },
+            { block_id: first.block_id, progress_percent: 50 },
+          ],
+        },
+        at("10:00", "02"),
+      );
+      expect(res.items.find((i) => i.block_id === first.block_id)?.record).toMatchObject({ remaining_before: 100, remaining_after: 50 });
+      expect(res.items.find((i) => i.block_id === second.block_id)?.record).toMatchObject({ remaining_before: 50, remaining_after: 0 });
+      expect(await remainingOf(first.task_id)).toBe(0);
+    });
   });
 
   describe("실제 완료 시각 (F07·F09, #96 · 설계 정리 D2)", () => {

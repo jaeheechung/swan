@@ -110,7 +110,7 @@ export type ReviewBlockErrorCode = "BLOCK_NOT_PAST" | "BLOCK_ALREADY_REVIEWED" |
 const REVIEW_BLOCK_MESSAGES: Record<ReviewBlockErrorCode, string> = {
   BLOCK_NOT_PAST: "아직 끝나지 않은 배정은 하루 정리로 기록할 수 없습니다. 타이머·수행률 입력을 쓰세요",
   BLOCK_ALREADY_REVIEWED: "이미 수행률이 기록된 배정입니다",
-  TASK_COMPLETED: "이미 완료된 블록입니다 (잔여율 0)",
+  TASK_COMPLETED: "이미 다 한(잔여율 0) 블록의 배정입니다. 같은 정리에서 앞 배정에 100%를 골랐다면 이 배정은 빼고 보내세요",
   SESSION_ACTIVE: "실행 중인 타이머가 있는 배정입니다. 타이머를 종료한 뒤 수행률을 입력하세요",
 };
 export class ReviewBlockError extends ConflictError {
