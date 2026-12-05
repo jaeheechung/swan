@@ -5,7 +5,8 @@
  *   usage                          LLM 사용량 (가명·단계·날짜별 호출 수·실패 수·토큰)
  *   errors [개수]                   최근 서버 오류 (참가자가 알려 준 오류 번호로 찾기)
  *   export <파일> [--user 이메일] [--with-text]   학습 기록을 JSON으로 (가명. 자유 입력은 --with-text일 때만)
- *   delete-user <이메일> --yes <이메일>   계정과 데이터를 모두 삭제 (되돌릴 수 없음)
+ *   delete-user <이메일> --yes <이메일>   계정과 데이터를 모두 삭제 (되돌릴 수 없음). Google 캘린더 연결이 있으면 먼저 접근 권한을 취소(#281,
+ *                                  GOOGLE_TOKEN_KEY 필요 — 없거나 취소가 실패해도 삭제는 하고 경고)
  *
  * 연결할 DB는 DATABASE_URL (셸 값이 루트 .env보다 우선). 실행할 때마다 어느 DB인지 먼저 보여 줌.
  */
@@ -13,6 +14,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAdminStore, createPrismaClient } from "@swan/db";
+import { deleteUserAndRevokeGoogle, googleRevokeMessage } from "../lib/server/delete-user";
 
 const rootEnv = fileURLToPath(new URL("../../../.env", import.meta.url));
 if (existsSync(rootEnv)) process.loadEnvFile(rootEnv);
@@ -46,8 +48,10 @@ async function main() {
   } else if (command === "delete-user") {
     if (!target) return usageExit("이메일을 적어 주세요");
     if (option("--yes") !== target) return usageExit(`되돌릴 수 없습니다. 정말 지우려면 뒤에 --yes ${target} 를 붙이세요 (먼저 export로 백업 권장)`);
-    await admin.deleteUser(target);
+    const { google } = await deleteUserAndRevokeGoogle(admin, target);
+    const revoke = googleRevokeMessage(google);
     console.log(`${target}의 계정과 데이터를 지웠습니다.`);
+    (revoke.warn ? console.error : console.log)(revoke.text);
   } else usageExit("명령: users | usage | errors [개수] | export <파일> [--user 이메일] [--with-text] | delete-user <이메일> --yes <이메일>");
 }
 

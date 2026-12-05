@@ -60,6 +60,12 @@ describe.skipIf(!testDbUrl)("운영 도구 (테스트 DB)", () => {
     await expect(admin.deleteUser("USER_A@example.com")).rejects.toThrow(NotFoundError);
   });
 
+  it("삭제 전 Google 권한 취소용 토큰 (#281): 연결한 사람은 저장된 값, 없으면 null, 모르는 이메일은 NotFoundError", async () => {
+    expect(await admin.storedGoogleTokens("USER_A@example.com")).toEqual({ refresh_token: "SECRET-TOKEN", access_token: "SECRET-ACCESS" });
+    expect(await admin.storedGoogleTokens("user_b@example.com")).toBeNull();
+    await expect(admin.storedGoogleTokens("없음@example.com")).rejects.toThrow(NotFoundError);
+  });
+
   it("상태 확인: 마지막 마이그레이션 이름을 돌려준다", async () => {
     expect(await admin.health()).toEqual({ last_migration: expect.stringMatching(/^2026\d{10}_/), failed_migrations: 0 });
   });
