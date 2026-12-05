@@ -1,6 +1,33 @@
 import { describe, expect, it } from "vitest";
 import { AvailabilityUpdate, WEEKLY_MAX_SLOTS } from "./weekly-availability";
-import { emptyWeek, SLOTS, weekFromWeekly, weeklyFromWeek } from "./week-grid";
+import { emptyWeek, sameWeek, SLOTS, weekFromWeekly, weeklyFromWeek, weekNeedsSave } from "./week-grid";
+
+describe("1단계를 떠날 때 시간표 저장 판정 (#272)", () => {
+  const evenings = () => {
+    const w = emptyWeek();
+    for (const day of w) day.fill(true, 38, 44);
+    return w;
+  };
+
+  it("저장된 요일 패턴이 없으면(기본값 매일 19~22시만 보이는 중) 단계 탭으로 떠나도 저장한다", () => {
+    expect(weekNeedsSave(evenings(), null)).toBe(true);
+  });
+
+  it("저장된 패턴과 칸마다 같으면 다시 저장하지 않는다", () => {
+    expect(weekNeedsSave(evenings(), evenings())).toBe(false);
+  });
+
+  it("칸 하나라도 바꿨으면 저장한다", () => {
+    const changed = evenings();
+    changed[2]![10] = true;
+    expect(weekNeedsSave(changed, evenings())).toBe(true);
+    expect(sameWeek(changed, evenings())).toBe(false);
+  });
+
+  it("아직 불러오는 중이면 저장하지 않는다 (불러온 값이 화면을 덮으므로)", () => {
+    expect(weekNeedsSave(evenings(), undefined)).toBe(false);
+  });
+});
 
 describe("한 주 시간표 ↔ 요일 패턴 (#263)", () => {
   it("월 19~22시, 일 23:30~24시가 요일 패턴이 되고 되돌리면 같다", () => {
