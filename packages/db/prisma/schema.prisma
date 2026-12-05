@@ -61,6 +61,7 @@ model AppUser {
   core_conflict  CoreConflict?
   core_choices   CoreConflictChoice[]
   agent_calls    AgentCall[]
+  replan_events  ReplanEvent[]
   google_account GoogleAccount?
   login_sessions LoginSession[]
 
@@ -646,6 +647,26 @@ model FixedEventExclusion {
   @@unique([user_id, kind, ref_key])
   @@index([user_id, start_at])
   @@map("fixed_event_exclusion")
+}
+
+/// #238 재계획 이력 — 사용자 테스트 분석용(DB 전용, API로 열지 않음). 재계획 한 번마다 한 행, replaceSchedule과 같은 잠금 트랜잭션에서
+/// 기록해 재계획이 실패하면 함께 롤백. summary는 그 재계획이 새로 배정한 앞으로의 배정·보류 후보·핵심 충돌의 스냅숏(JSON, types.ts ReplanSummary).
+/// Task FK는 두지 않음(과업이 지워져도 이력은 남김). 사용자 삭제는 cascade, 데모 초기화(resetUserData)는 명시적으로 지움
+model ReplanEvent {
+  event_id String   @id
+  /// 기록 순서 (커밋 순서가 아니라 삽입 순서. 같은 사용자는 소유자 잠금으로 직렬화되므로 그 사용자 안에서는 재계획 순서)
+  seq      Int      @default(autoincrement())
+  user_id  String
+  /// 재계획 기준 시각 (스케줄러 now)
+  at       DateTime @db.Timestamptz(3)
+  /// ReplanTrigger (types.ts) — 재계획을 부른 서비스 함수가 넘김
+  trigger  String
+  summary  Json
+
+  user AppUser @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id, seq])
+  @@map("replan_event")
 }
 
 /// #239 처리하지 못한 서버 오류(5xx) 기록 — 참가자가 알려 준 오류 번호(ref)로 찾음. 배포 서비스 로그는 보관 기간이 짧아 DB에 남김.

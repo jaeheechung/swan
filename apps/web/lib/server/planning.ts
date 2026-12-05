@@ -8,7 +8,7 @@
  * - 재배정·보류 후보·시간 배치는 @swan/scheduler(코드), 수행률은 repo.submitProgress(applyProgress)만 씁니다.
  * - 저장소와 에이전트를 인자로 받아 테스트에서 테스트 DB·결정적 ID를 쓸 수 있게 합니다.
  * - 동시성(#84): 여러 단계를 읽고 쓰는 서비스는 repo.runExclusive 안에서 넘겨받은 r만 씁니다.
- *   잠금 안에서 재계획은 replanLocked(r). LLM 호출은 잠금 밖(결과는 잠금 안에서 최신 상태로 다시 확인한 뒤 저장).
+ *   잠금 안에서 재계획은 replanLocked(r, ownerId, trigger) — trigger는 재계획 이력(#238)에 남는 호출 경로. LLM 호출은 잠금 밖(결과는 잠금 안에서 최신 상태로 다시 확인한 뒤 저장).
  *   구현 가정: 같은 사용자의 동시 요청은 병합하지 않고 직렬화 (§11 "중복 호출 병합" 미정) — 재계획은 코드라
  *   결정적이어서 순서대로 다시 해도 결과가 같음.
  */
@@ -39,6 +39,7 @@ import {
   NotFoundError,
   type ProgressRecord,
   type ProgressSubmission,
+  type ReplanTrigger,
   type Repository,
   type ResumeNoteUpdate,
   type ReviewInput,
@@ -122,11 +123,13 @@ function contextForCourses(plan: PlanData, courses: Course[]): PlanContext {
  * - 같은 사용자의 재계획·쓰기는 소유자 잠금으로 직렬화 (#84): 읽기~계산~저장이 한 트랜잭션이라
  *   동시에 와도 배정은 한 벌만 남음
  *
+ * - 재계획 이력(#238): trigger(재계획을 부른 경로)는 필수 인자 — 호출부를 빠뜨리면 타입 오류. replanLocked가 같은 트랜잭션에 기록
+ *
  * TODO(스케줄러 파트): 실행 중인 LEARN의 단원은 선행학습으로 인정하지 않아, 그에 걸린 인출이 잠시
  *   PREREQUISITE 보류 후보가 될 수 있음 (세션 종료 후 재계획에서 풀림)
  */
-export async function replan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
-  return repo.runExclusive(ownerId, (r) => replanLocked(r, ownerId, now));
+export async function replan(repo: Repository, ownerId: string, trigger: ReplanTrigger, now: Date = new Date()): Promise<ScheduleView> {
+  return repo.runExclusive(ownerId, (r) => replanLocked(r, ownerId, trigger, now));
 }
 
 /** 재계획 입력과, 저장 뒤 화면 응답에 다시 쓰는 조회 결과 */
@@ -267,13 +270,24 @@ export function activeSessionProtection(
  * 이미 소유자 잠금을 잡은 흐름(runExclusive 안)에서 쓰는 재계획. 다른 쓰기와 같은 트랜잭션으로 묶을 때 사용.
  * 핵심 충돌(#101): 스케줄러가 두 안을 돌려주면 그 쌍에 저장된 선택대로 한 안을 저장하고(없으면 기본안 options[0]),
  * 충돌 자체도 같은 트랜잭션에서 저장해 화면이 고를 수 있게 함 (applyCoreChoice).
+ * 재계획 이력(#238): 같은 잠금 트랜잭션에서 trigger와 결과 요약을 한 행 남김 — 재계획(또는 같은 트랜잭션의 앞뒤 쓰기)이
+ * 실패하면 이력도 롤백. 요약 형식(스냅숏)은 @swan/db ReplanSummary의 구현 가정 참고.
  */
-export async function replanLocked(r: LockedRepository, ownerId: string, now: Date = new Date()): Promise<ScheduleView> {
+export async function replanLocked(r: LockedRepository, ownerId: string, trigger: ReplanTrigger, now: Date = new Date()): Promise<ScheduleView> {
   const { input, plan, meta, availability } = await loadReplanInput(r, ownerId, now);
   const { chosen, conflict } = await applyCoreChoice(r, ownerId, schedule(input), input.now);
 
   const saved = await r.replaceSchedule(ownerId, { now: input.now, blocks: chosen.blocks, holds: chosen.unplaced });
   const savedConflict = await r.replaceCoreConflict(ownerId, conflict);
+  await r.recordReplanEvent(ownerId, {
+    at: input.now,
+    trigger,
+    summary: {
+      blocks: chosen.blocks.map(({ task_id, start, end }) => ({ task_id, start, end })),
+      holds: chosen.unplaced.map(({ task_id, reason }) => ({ task_id, reason })),
+      core_conflict: conflict ? { task_ids: conflict.task_ids, chosen_task_id: conflict.chosen_task_id } : null,
+    },
+  });
   // 같은 트랜잭션이라 방금 쓴 수행률 기록(하루 정리 등)도 보임. 지워진 앞으로의 배정에 붙었던 연결은 SET NULL로 빠짐
   const marks = await r.listReviewMarks(ownerId);
   return buildScheduleView({ now: input.now, plan, meta, availability, blocks: saved.blocks, holds: saved.holds, marks, conflict: savedConflict });
@@ -368,7 +382,7 @@ export async function chooseCoreConflictOption(
     if (!current || current.conflict_id !== input.conflict_id) throw new CoreConflictStaleError();
     if (!current.task_ids.includes(input.keep_task_id)) throw new NotInConflictError(input.keep_task_id);
     await r.saveCoreConflictChoice(ownerId, current.task_ids, input.keep_task_id, now.toISOString());
-    const view = await replanLocked(r, ownerId, now);
+    const view = await replanLocked(r, ownerId, "CORE_CONFLICT_CHOICE", now);
     return { conflict_id: current.conflict_id, keep_task_id: input.keep_task_id, applied: view.core_conflict?.chosen_task_id === input.keep_task_id, schedule: view };
   });
 }
@@ -424,7 +438,7 @@ export async function updateCourseAndReplan(
     const affectsEveryCourse = before_exam_end_at !== exam_end_at || classesChanged;
     const replanned =
       (affectsEveryCourse && (await r.hasAnyTasks(ownerId))) || (affectsCourse && (await r.courseHasTasks(ownerId, courseId)));
-    const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
+    const schedule = replanned ? await replanLocked(r, ownerId, "COURSE_UPDATE", now) : await getScheduleView(r, ownerId, now);
     return { course, exam_end_at, exam_start_at, replanned, schedule };
   });
 }
@@ -457,7 +471,7 @@ export async function createCourseAndReplan(repo: Repository, ownerId: string, i
   return repo.runExclusive(ownerId, async (r) => {
     const { result: course, classesChanged } = await changeCourse(r, ownerId, () => r.createCourse(ownerId, input));
     const replanned = (exam_end_at !== null || classesChanged) && (await r.hasAnyTasks(ownerId));
-    return { course, exam_end_at, exam_start_at, replanned, schedule: replanned ? await replanLocked(r, ownerId, now) : null };
+    return { course, exam_end_at, exam_start_at, replanned, schedule: replanned ? await replanLocked(r, ownerId, "COURSE_CREATE", now) : null };
   });
 }
 
@@ -476,7 +490,7 @@ export async function deleteCourse(repo: Repository, ownerId: string, courseId: 
     const { result: course, classesChanged } = await changeCourse(r, ownerId, () => r.deleteCourse(ownerId, courseId));
     // 지운 과목에는 블록이 없었으므로 남은 블록은 모두 다른 과목 것
     const replanned = (hadExamEnd || classesChanged) && (await r.hasAnyTasks(ownerId));
-    const schedule = replanned ? await replanLocked(r, ownerId, now) : await getScheduleView(r, ownerId, now);
+    const schedule = replanned ? await replanLocked(r, ownerId, "COURSE_DELETE", now) : await getScheduleView(r, ownerId, now);
     return { course, replanned, schedule };
   });
 }
@@ -804,7 +818,7 @@ export async function buildInitialPlan(
     pickInitialTargets(await r.loadPlanData(ownerId), [...ids]);
     // 학습범위가 그사이 바뀌어 옛 단원을 가리키면 savePlanAdditions의 validatePlanData가 거부(422)
     await r.savePlanAdditions(ownerId, { tasks: out.tasks, taskMeta: out.meta });
-    return replanLocked(r, ownerId, now);
+    return replanLocked(r, ownerId, "INITIAL_PLAN", now);
   });
 }
 
@@ -850,7 +864,7 @@ function pickInitialTargets(plan: PlanData, courseIds: string[] | undefined): Co
  */
 export async function submitProgressAndReplan(repo: Repository, ownerId: string, submission: ProgressSubmission, now: Date = new Date()) {
   const result = await repo.submitProgress(ownerId, submission);
-  const scheduleView = await replan(repo, ownerId, now);
+  const scheduleView = await replan(repo, ownerId, "PROGRESS", now);
   return { ...result, schedule: scheduleView };
 }
 
@@ -877,7 +891,7 @@ export interface ReviewResponse {
 export async function submitDailyReview(repo: Repository, ownerId: string, input: ReviewInput, now: Date = new Date()): Promise<ReviewResponse> {
   return repo.runExclusive(ownerId, async (r) => {
     const res = await r.submitReview(ownerId, input, now.toISOString());
-    const schedule = res.duplicate ? await getScheduleView(r, ownerId, now) : await replanLocked(r, ownerId, now);
+    const schedule = res.duplicate ? await getScheduleView(r, ownerId, now) : await replanLocked(r, ownerId, "DAILY_REVIEW", now);
     return {
       request_id: res.request_id,
       duplicate: res.duplicate,
@@ -904,7 +918,7 @@ export async function saveAvailabilityAndReplan(
   return repo.runExclusive(ownerId, async (r) => {
     const saved = await r.replaceAvailability(ownerId, windows);
     await r.replaceWeeklyAvailability(ownerId, []);
-    return { windows: saved, schedule: await replanLocked(r, ownerId, now) };
+    return { windows: saved, schedule: await replanLocked(r, ownerId, "AVAILABILITY", now) };
   });
 }
 
@@ -926,7 +940,7 @@ export async function saveWeeklyAvailabilityAndReplan(
   return repo.runExclusive(ownerId, async (r) => {
     const saved = await r.replaceWeeklyAvailability(ownerId, slots.map(toStoredSlot));
     await r.replaceAvailability(ownerId, []);
-    const schedule = await replanLocked(r, ownerId, now);
+    const schedule = await replanLocked(r, ownerId, "WEEKLY_AVAILABILITY", now);
     return { weekly: saved.map(fromStoredSlot), windows: schedule.windows, schedule };
   });
 }
@@ -948,7 +962,7 @@ export async function saveCalendarBusyAndReplan(
 ): Promise<{ busy: CalendarBusyInterval[]; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
     const busy = await r.replaceCalendarBusy(ownerId, intervals, { now: now.toISOString() });
-    return { busy, schedule: await replanLocked(r, ownerId, now) };
+    return { busy, schedule: await replanLocked(r, ownerId, "CALENDAR_BUSY", now) };
   });
 }
 
@@ -985,7 +999,7 @@ export async function importEverytimeAndReplan(
       label: table.label,
       imported_at: now.toISOString(),
     });
-    return { ...saved, schedule: await replanLocked(r, ownerId, now) };
+    return { ...saved, schedule: await replanLocked(r, ownerId, "TIMETABLE_IMPORT", now) };
   });
 }
 
@@ -993,7 +1007,7 @@ export async function importEverytimeAndReplan(
 export async function clearTimetableAndReplan(repo: Repository, ownerId: string, now: Date = new Date()): Promise<TimetableResult> {
   return repo.runExclusive(ownerId, async (r) => {
     const saved = await r.replaceClassSlots(ownerId, [], null);
-    return { ...saved, schedule: await replanLocked(r, ownerId, now) };
+    return { ...saved, schedule: await replanLocked(r, ownerId, "TIMETABLE_CLEAR", now) };
   });
 }
 
@@ -1077,7 +1091,7 @@ export async function syncGoogleCalendarAndReplan(repo: Repository, ownerId: str
     const intervals = events.filter((b) => !b.event_key || !dismissed.has(calendarExclusionKey(b.event_key, b.start)));
     const busy = await r.replaceCalendarBusy(ownerId, intervals, { now: now.toISOString() });
     await r.updateGoogleCalendarConnection(ownerId, { last_synced_at: now.toISOString() });
-    const schedule = await replanLocked(r, ownerId, now);
+    const schedule = await replanLocked(r, ownerId, "CALENDAR_SYNC", now);
     return { status: await getGoogleCalendarStatus(r, ownerId, { config }), busy, schedule };
   });
 }
@@ -1127,7 +1141,7 @@ export async function disconnectGoogleCalendarAndReplan(repo: Repository, ownerI
   return repo.runExclusive(ownerId, async (r) => {
     await r.deleteGoogleCalendarConnection(ownerId);
     await r.replaceCalendarBusy(ownerId, []);
-    return { schedule: await replanLocked(r, ownerId, now), revoked };
+    return { schedule: await replanLocked(r, ownerId, "CALENDAR_DISCONNECT", now), revoked };
   });
 }
 
@@ -1184,7 +1198,7 @@ export async function addManualUnavailableAndReplan(
 ): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
     const unavailable = await r.createManualUnavailable(ownerId, window);
-    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
+    return { unavailable, schedule: await replanLocked(r, ownerId, "MANUAL_UNAVAILABLE_ADD", now) };
   });
 }
 
@@ -1198,7 +1212,7 @@ export async function updateManualUnavailableAndReplan(
 ): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
     const unavailable = await r.updateManualUnavailable(ownerId, unavailableId, window);
-    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
+    return { unavailable, schedule: await replanLocked(r, ownerId, "MANUAL_UNAVAILABLE_UPDATE", now) };
   });
 }
 
@@ -1211,7 +1225,7 @@ export async function deleteManualUnavailableAndReplan(
 ): Promise<{ unavailable: ManualUnavailable; schedule: ScheduleView }> {
   return repo.runExclusive(ownerId, async (r) => {
     const unavailable = await r.deleteManualUnavailable(ownerId, unavailableId);
-    return { unavailable, schedule: await replanLocked(r, ownerId, now) };
+    return { unavailable, schedule: await replanLocked(r, ownerId, "MANUAL_UNAVAILABLE_DELETE", now) };
   });
 }
 
