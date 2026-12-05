@@ -9,6 +9,7 @@ import Link from "next/link";
 import { type MouseEvent, type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText } from "@/lib/client/api";
 import { type ExamTimes, examTimeBody, examTimeProblem, formatExamTimes, NO_TIMES, toExamTimes } from "@/lib/shared/exam-time";
+import { COURSE_NAME_MAX } from "@/lib/shared/course-name";
 import { examDateRange } from "@/lib/shared/exam-range";
 import { emptyWeek, runsOf, SLOT_MIN, SLOTS, slotTime, toSlot, type Week, weekFromWeekly, weeklyFromWeek, withCell } from "@/lib/shared/week-grid";
 import type { WeeklySlot } from "@/lib/shared/weekly-availability";
@@ -444,7 +445,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
                       }}
                       onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
                     >
-                      <input required autoFocus aria-label="과목명" value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
+                      <input required autoFocus aria-label="과목명" maxLength={COURSE_NAME_MAX} value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
                       <input required type="date" min={examMin} max={examMax} aria-label="시험일" value={editing.exam_date} onChange={(e) => setEditing({ ...editing, exam_date: e.target.value })} />
                       <ExamTimeInputs value={editing.times} onChange={(times) => setEditing({ ...editing, times })} />
                       <span className="row" style={{ gap: 8 }}>
@@ -480,7 +481,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
                     void addCourse();
                   }}
                 >
-                  <input required placeholder="과목 추가 (예: 금융공학)" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+                  <input required placeholder="과목 추가 (예: 금융공학)" maxLength={COURSE_NAME_MAX} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
                   <input required type="date" min={examMin} max={examMax} aria-label="시험일" value={form.exam_date} onChange={(e) => setForm({ ...form, exam_date: e.target.value })} />
                   <ExamTimeInputs value={newTimes} onChange={setNewTimes} />
                   <select aria-label="중요도" value={form.priority_level} onChange={(e) => setForm({ ...form, priority_level: e.target.value as PriorityLevel })}>

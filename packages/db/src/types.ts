@@ -43,20 +43,27 @@ export type SyllabusUploadRecord = z.input<typeof SyllabusUploadRecord>;
 export const ExamEndAt = IsoDateTime.nullable();
 export type ExamEndAt = z.infer<typeof ExamEndAt>;
 
-/** 과목 등록 입력 (F01, POST /api/courses): 공통 CourseInput + 선택 exam_start_at·exam_end_at (시작은 종료가 있을 때만, 종료보다 앞) */
-export const CourseCreate = CourseInput.extend({ exam_start_at: ExamEndAt.optional(), exam_end_at: ExamEndAt.optional() });
+/**
+ * 과목명 최대 길이 (#278, DB 전용 입력에만 — 공통 Course 스키마는 바꾸지 않음).
+ * 구현 가정: 100자 (앞뒤 공백을 뺀 길이). 머리글 D-day·과목 목록·주차 화면에 표시할 수 있는 길이. 화면 입력의 maxLength도 같은 값.
+ */
+export const COURSE_NAME_MAX = 100;
+const CourseName = Course.shape.name.max(COURSE_NAME_MAX, `과목명은 ${COURSE_NAME_MAX}자 이하로 적어 주세요`);
+
+/** 과목 등록 입력 (F01, POST /api/courses): 공통 CourseInput + 선택 exam_start_at·exam_end_at (시작은 종료가 있을 때만, 종료보다 앞). 과목명은 COURSE_NAME_MAX자 이하 */
+export const CourseCreate = CourseInput.extend({ name: CourseName, exam_start_at: ExamEndAt.optional(), exam_end_at: ExamEndAt.optional() });
 export type CourseCreate = z.input<typeof CourseCreate>;
 
 /**
  * 과목 수정 입력 (F01, PATCH /api/courses/:courseId). 보낸 필드만 바꿈.
  * CourseInput.partial()은 쓰지 않음 — zod 4에서 priority_level 기본값(NORMAL)이 partial 뒤에도 채워져,
  * 이름만 바꿔도 HIGH 과목이 NORMAL로 초기화되고 중요도가 "바뀐" 것으로 보여 재계획까지 돔.
- * 이름·시험일 검증은 공통 Course 스키마 조각을 그대로 재사용 (#76 날짜 검증 수정이 자동 반영됨).
+ * 이름·시험일 검증은 공통 Course 스키마 조각을 그대로 재사용 (#76 날짜 검증 수정이 자동 반영됨). 이름은 COURSE_NAME_MAX자 상한을 더함(#278).
  * 구현 가정: 빈 객체·알 수 없는 키(course_id·owner_id 등)·null 값은 거부(400). 단 exam_start_at·exam_end_at의 null은 지우기(#146).
  */
 export const CourseUpdate = z
   .strictObject({
-    name: Course.shape.name.optional(),
+    name: CourseName.optional(),
     exam_date: Course.shape.exam_date.optional(),
     priority_level: PriorityLevel.optional(),
     /** #146: null을 보내면 시험 종료 시각을 지움 (다른 필드의 null은 여전히 거부) */
