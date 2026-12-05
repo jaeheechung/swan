@@ -8,6 +8,7 @@
     "build": "next build",
     "start": "next start",
     "test": "vitest run",
+    "e2e": "playwright test",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "demo:data": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/demo-data.ts",
     "demo:conflict": "pnpm --filter @swan/db exec tsx ../../apps/web/scripts/demo-conflict.ts",
@@ -24,6 +25,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.1",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0"
   }
