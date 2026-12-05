@@ -6,7 +6,7 @@
 import type { ExternalOutputKind } from "@swan/agent";
 import type { Chapter, Course, PriorityLevel, ProblemSet, QuestionItem, StudyUnit } from "@swan/contracts";
 import Link from "next/link";
-import { type PointerEvent, useEffect, useMemo, useState } from "react";
+import { type PointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, errorText } from "@/lib/client/api";
 import { type ExamTimes, examTimeBody, examTimeProblem, formatExamTimes, NO_TIMES, toExamTimes } from "@/lib/shared/exam-time";
 import { examDateRange } from "@/lib/shared/exam-range";
@@ -650,9 +650,13 @@ function ExamTimeInputs({ value, onChange }: { value: ExamTimes; onChange: (t: E
   );
 }
 
-/* 한 주 시간표 (시안 01): 열 = 요일, 세로 = 0~24시를 30분 칸으로. 칸을 누르거나 끌어서 칠함 */
+/* 한 주 시간표 (시안 01): 열 = 요일, 세로 = 0~24시를 30분 칸으로. 칸을 누르거나 끌어서 칠함
+ * 터치(#276): 기본은 시간표 위에서도 화면을 위아래로 밀 수 있고(touch-action: pan-y) 칸은 한 번씩 눌러 칠함.
+ * '끌어서 칠하기'를 켜면 예전처럼 손가락으로 끌어 칠함(touch-action: none). 마우스·펜은 언제나 끌어서 칠함 */
 function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[]; onChange: (w: Week) => void }) {
   const [paint, setPaint] = useState<boolean | null>(null);
+  const [touchDrag, setTouchDrag] = useState(false);
+  const lastPointer = useRef("mouse");
   useEffect(() => {
     const stop = () => setPaint(null);
     window.addEventListener("pointerup", stop);
@@ -663,7 +667,11 @@ function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[
     if (week[d]![h] === v || (v && cellInClass(classes, d, h))) return;
     onChange(week.map((day, i) => (i === d ? day.map((x, j) => (j === h ? v : x)) : day)));
   };
+  const tapOnly = (pointerType: string) => pointerType === "touch" && !touchDrag;
   const down = (d: number, h: number) => (e: PointerEvent) => {
+    lastPointer.current = e.pointerType;
+    // 터치 기본 모드: 여기서 막으면 화면 밀기가 안 되므로 그대로 두고, 손을 떼 눌림(click)이 될 때만 칠함
+    if (tapOnly(e.pointerType)) return;
     e.preventDefault();
     if (cellInClass(classes, d, h) && !week[d]![h]) return;
     (e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
@@ -671,8 +679,21 @@ function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[
     setPaint(v);
     setCell(d, h, v);
   };
+  // 화면을 밀면 브라우저가 click을 보내지 않으므로, 여기 오는 것은 제자리에서 누른 경우뿐
+  const tap = (d: number, h: number) => () => {
+    if (!tapOnly(lastPointer.current)) return;
+    if (cellInClass(classes, d, h) && !week[d]![h]) return;
+    setCell(d, h, !week[d]![h]);
+  };
   return (
-    <div className="week">
+    <div className={`week${touchDrag ? " drag" : ""}`}>
+      {/* 터치 기기에서만 보임 (CSS pointer: coarse). 시간표 격자의 맨 위 한 줄을 다 차지 */}
+      <div className="week-touch">
+        <button type="button" className={`sm${touchDrag ? " primary" : ""}`} aria-pressed={touchDrag} onClick={() => setTouchDrag((v) => !v)}>
+          {touchDrag ? "끌어서 칠하기 끄기" : "끌어서 칠하기"}
+        </button>
+        <span className="label">{touchDrag ? "손가락으로 끌어 칠해요. 다 칠했으면 끄고 화면을 밀어요." : "칸을 눌러 칠하고, 시간표 위에서도 화면을 밀 수 있어요."}</span>
+      </div>
       <div className="week-hours">
         {Array.from({ length: 25 }, (_, h) => h).map((h) => <span key={h} className={`num${h % 6 === 0 ? " major" : ""}`} style={{ top: `${(h / 24) * 100}%` }}>{h}</span>)}
       </div>
@@ -703,6 +724,7 @@ function WeekGrid({ week, classes, onChange }: { week: Week; classes: ClassSlot[
                 disabled={cellInClass(classes, d, h) && !week[d]![h]}
                 onPointerDown={down(d, h)}
                 onPointerEnter={() => paint !== null && setCell(d, h, paint)}
+                onClick={tap(d, h)}
               />
             ))}
           </div>

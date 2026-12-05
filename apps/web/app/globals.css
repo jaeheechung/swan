@@ -18,6 +18,10 @@
   /* 화면을 넓게 씀: 창 너비에서 좌우 여백만 빼고 최대 1680px */
   --page: min(1680px, calc(100vw - 112px));
 }
+/* 폰(760px 이하): 좌우 여백은 .content의 16px만 두고 본문을 화면 폭에 맞춤 (#276) */
+@media (max-width: 760px) {
+  :root { --page: 100%; }
+}
 
 * { box-sizing: border-box; }
 html, body { margin: 0; }
@@ -80,6 +84,7 @@ p { margin: 6px 0; }
   .topbar-date { flex-basis: 100%; padding-top: 0; }
   .topnav { gap: 20px; overflow-x: auto; }
   .content { padding: 28px 16px 64px; }
+  .foot { padding: 0 16px 24px; }
   h1 { font-size: 1.8rem; }
 }
 
@@ -259,7 +264,7 @@ button.col:hover:not(:disabled) { background: none; border-color: var(--hair); }
 /* ── 시간 부족 선택 · 핵심 충돌 두 안 (시안 08, #102) ── */
 .conflict { padding-bottom: 40px; margin-bottom: 40px; border-bottom: 1.5px dotted var(--hair); }
 .conflict.folded { padding-bottom: 18px; margin-bottom: 28px; }
-.conflict-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 28px; margin-top: 26px; }
+.conflict-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 28px; margin-top: 26px; }
 .conflict-card { border: 2px dashed var(--ink); border-radius: 22px; padding: 26px 28px 24px; display: flex; flex-direction: column; }
 .conflict-card.applied { border-style: solid; }
 .conflict-title { font-size: 1.55rem; font-weight: 800; margin: 6px 0 18px; }
@@ -324,6 +329,18 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .log-grid { display: grid; grid-template-columns: 150px 90px 160px minmax(0, 1fr); gap: 10px 16px; font-size: 0.9rem; }
 .log-row { display: contents; }
 .log-empty { grid-column: 1 / -1; }
+/* 폰: 네 칸 표가 화면 밖으로 밀리지 않게 기록 하나를 한 덩어리로 (시각·수행률·잔여 한 줄, 메모 다음 줄) (#276) */
+@media (max-width: 760px) {
+  .log-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .log-grid > .label:not(:first-child) { display: none; }
+  .log-row { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 10px 0; border-bottom: 1.5px dotted var(--hair); }
+  .log-row > span { min-width: 0; overflow-wrap: anywhere; }
+  .log-row > span:nth-child(2)::before { content: "수행률 "; color: var(--muted); }
+  .log-row > span:nth-child(3)::before { content: "잔여 "; color: var(--muted); }
+  .log-row > span:last-child { flex-basis: 100%; }
+  .log-row > span:last-child:empty { display: none; }
+  .log-empty { padding-top: 8px; }
+}
 @media (max-width: 1100px) {
   .run { grid-template-columns: minmax(0, 1fr); }
   .run-path { display: none; }
@@ -386,7 +403,11 @@ input.range { width: 100%; margin: 8px 0 4px; }
 .add-circle { width: 30px; height: 30px; border-radius: 50%; border: 1.8px dashed var(--ink-2); display: grid; place-items: center; color: var(--muted); justify-self: center; }
 .add-form { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .add-form input:first-child { flex: 1 1 160px; }
-.week { display: grid; grid-template-columns: 30px repeat(7, minmax(0, 1fr)); gap: 0 6px; margin-top: 6px; user-select: none; touch-action: none; }
+.week { display: grid; grid-template-columns: 30px repeat(7, minmax(0, 1fr)); gap: 0 6px; margin-top: 6px; user-select: none; -webkit-user-select: none; touch-action: pan-y; -webkit-touch-callout: none; }
+/* 터치(#276): 기본은 위아래 밀기 허용 + 눌러서 칠하기, '끌어서 칠하기'를 켰을 때만 밀기를 막음. 마우스는 touch-action과 무관 */
+.week.drag { touch-action: none; }
+.week-touch { grid-column: 1 / -1; display: none; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 4px 0 8px; }
+@media (pointer: coarse) { .week-touch { display: flex; } }
 .week-hours { position: relative; margin-top: 30px; height: 624px; }
 .week-hours span { position: absolute; right: 6px; transform: translateY(-50%); font-size: 0.72rem; color: var(--faint); }
 .week-hours span.major { color: var(--ink-2); font-weight: 700; }
@@ -533,7 +554,8 @@ a.wk-task:hover .wk-label { color: var(--ink); text-decoration: underline; }
   .wk-head { padding-left: 0; align-items: flex-start; }
   .wk-date { flex-direction: column; gap: 0; font-size: 0.74rem; line-height: 1.2; }
   .wk-date .num { font-size: 0.66rem; }
-  .wk-exam { font-size: 0.6rem; }
+  .wk-exam { font-size: 0.6rem; max-width: 100%; }
+  .wk-col .wk-exam .num { min-width: 0; padding-left: 0; }
 }
 
 /* ── 주차 상세 · 고정 일정 지우기 (#212) ── */
