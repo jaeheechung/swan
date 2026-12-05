@@ -10,7 +10,8 @@ import { type PointerEvent, useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText } from "@/lib/client/api";
 import { type ExamTimes, examTimeBody, examTimeProblem, formatExamTimes, NO_TIMES, toExamTimes } from "@/lib/shared/exam-time";
 import { examDateRange } from "@/lib/shared/exam-range";
-import { emptyWeek, runsOf, SLOT_MIN, SLOTS, slotTime, toSlot, type Week, weekFromWeekly, weeklyFromWeek } from "@/lib/shared/week-grid";
+import { emptyWeek, runsOf, SLOT_MIN, SLOTS, slotTime, toSlot, type Week, weekFromWeekly, weeklyFromWeek, weekNeedsSave } from "@/lib/shared/week-grid";
+import { allHeld, examLabelSide } from "@/lib/shared/plan-result";
 import type { WeeklySlot } from "@/lib/shared/weekly-availability";
 import {
   daysBetween,
@@ -124,6 +125,8 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
   const [texts, setTexts] = useState<Partial<Record<ExternalOutputKind, string>>>({});
   const [results, setResults] = useState<Record<string, SourceResult[]>>({});
   const [week, setWeek] = useState<Week>(defaultWeek);
+  /** 서버에 저장된 요일 패턴 (#272). undefined = 불러오는 중, null = 저장된 패턴 없음(기본값을 보여 주는 중)·불러오기 실패 */
+  const [savedWeek, setSavedWeek] = useState<Week | null | undefined>(undefined);
   const [classes, setClasses] = useState<ClassSlot[]>([]);
   const [timetable, setTimetable] = useState<TimetableSource | null>(null);
   const [etUrl, setEtUrl] = useState("");
@@ -149,10 +152,16 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
       .catch((e) => setMessage({ type: "error", text: errorText(e) }));
     api<{ windows: { start: string; end: string }[]; weekly: WeeklySlot[] }>("/api/availability")
       .then((r) => {
-        const w = weekFromWeekly(r.weekly) ?? weekFromWindows(r.windows);
+        const saved = weekFromWeekly(r.weekly);
+        const w = saved ?? weekFromWindows(r.windows);
         if (w) setWeek(w);
+        // 예전 날짜 구간만 있으면 요일 패턴으로 다시 저장해야 하므로 '저장된 패턴 없음'으로 둠
+        setSavedWeek(saved);
       })
-      .catch((e) => setMessage({ type: "error", text: errorText(e) }));
+      .catch((e) => {
+        setSavedWeek(null);
+        setMessage({ type: "error", text: errorText(e) });
+      });
     api<{ source: TimetableSource | null; slots: ClassSlot[] }>("/api/timetable")
       .then((r) => {
         setClasses(r.slots);
@@ -298,12 +307,27 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
       return "시간표 연결을 해제했어요";
     });
 
-  const saveWeekAndNext = () =>
-    run(async () => {
-      // 요일 패턴으로 저장 — 과목 추가·시험일 변경 뒤에도 서버가 새 시험일까지 펼침 (#263)
-      await api("/api/availability", { method: "PUT", body: { weekly: weeklyFromWeek(week) } });
-      setStep(2);
+  /**
+   * 단계 이동 (#272). 1단계를 떠날 때는 '다음' 버튼이든 단계 탭이든 바뀐 시간표를 먼저 저장 — 저장에 실패하면 이동하지 않고 안내
+   * 요일 패턴으로 저장 — 과목 추가·시험일 변경 뒤에도 서버가 새 시험일까지 펼침 (#263)
+   */
+  const goStep = (n: 1 | 2 | 3) => {
+    if (n === step) return;
+    if (step !== 1 || !weekNeedsSave(week, savedWeek)) {
+      setStep(n);
+      return;
+    }
+    const sent = week;
+    void run(async () => {
+      try {
+        await api("/api/availability", { method: "PUT", body: { weekly: weeklyFromWeek(sent) } });
+      } catch (e) {
+        throw new Error(`한 주 시간표를 저장하지 못해 1단계에 머물러요. 다시 눌러 주세요 (${errorText(e)})`);
+      }
+      setSavedWeek(sent);
+      setStep(n);
     });
+  };
 
   const submitSource = () =>
     run(async () => {
@@ -364,13 +388,17 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
     run(async () => {
       // 학습범위가 있고 과업이 없는 과목만 (#214) — 범위 없는 과목이 섞여 있어도 나머지는 만들 수 있게
       const made = targets.ready.map((c) => c.name);
+      let next: ScheduleView;
       try {
         await api("/api/plan", { method: "POST", body: { course_ids: targets.ready.map((c) => c.course_id) } });
-        setSchedule((await api<{ schedule: ScheduleView }>("/api/schedule")).schedule);
+        next = (await api<{ schedule: ScheduleView }>("/api/schedule")).schedule;
+        setSchedule(next);
       } finally {
         // 실패해도(다른 탭에서 먼저 만든 경우 등) 만들 수 있는 과목을 다시 읽어 같은 409가 반복되지 않게
         await api<PlanTargets>("/api/plan").then(setTargets).catch(() => undefined);
       }
+      // #272: 하나도 놓지 못했으면 성공 안내를 띄우지 않음 (화면 본문이 1단계 시간표를 확인하라고 안내)
+      if (allHeld(next.blocks.length, next.holds.length)) return;
       return `${made.join(", ")} 계획을 만들었어요`;
     });
 
@@ -382,6 +410,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
       setSelected("");
       setResults({});
       setWeek(defaultWeek());
+      setSavedWeek(null);
       setClasses([]);
       setTimetable(null);
       setEtUrl("");
@@ -415,7 +444,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
         {(["과목 · 시간", "학습 범위", "계획 확인"] as const).map((s, i) => {
           const n = (i + 1) as 1 | 2 | 3;
           return (
-            <button key={s} className={`step-tab${n === step ? " on" : ""}`} onClick={() => setStep(n)} disabled={n > 1 && courses.length === 0}>
+            <button key={s} className={`step-tab${n === step ? " on" : ""}`} onClick={() => goStep(n)} disabled={busy || (n > 1 && courses.length === 0)}>
               <Stone seed={`step-${n}`} size={14} fill={n < step ? 1 : 0} focus={n === step} />
               {n}  {s}
             </button>
@@ -526,7 +555,7 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
               </div>
             </div>
             <div className="row" style={{ justifyContent: "flex-end", marginTop: 16 }}>
-              <button className="primary" disabled={busy || courses.length === 0} onClick={saveWeekAndNext}>다음 · 학습 범위</button>
+              <button className="primary" disabled={busy || courses.length === 0} onClick={() => goStep(2)}>다음 · 학습 범위</button>
             </div>
           </section>
         </div>
@@ -623,13 +652,13 @@ export default function PlanBuilder({ prompts, syllabusLimits, ai, canReset }: {
               </div>
             ))}
             <div className="row" style={{ justifyContent: "flex-end", marginTop: 20 }}>
-              <button className="primary" onClick={() => setStep(3)}>다음 · 계획 확인</button>
+              <button className="primary" onClick={() => goStep(3)}>다음 · 계획 확인</button>
             </div>
           </section>
         </div>
       )}
 
-      {step === 3 && <PlanResult schedule={schedule} targets={targets} courses={courses} busy={busy} ai={ai} onCreate={createPlan} />}
+      {step === 3 && <PlanResult schedule={schedule} targets={targets} courses={courses} busy={busy} ai={ai} onCreate={createPlan} onFixWeek={() => goStep(1)} />}
     </div>
   );
 }
@@ -764,7 +793,7 @@ function TimetableImport({
 }
 
 /* 계획 확인 (시안 03): 날마다 놓인 돌 */
-function PlanResult({ schedule, targets, courses, busy, ai, onCreate }: { schedule: ScheduleView | null; targets: PlanTargets; courses: Course[]; busy: boolean; ai: "gemini" | "mock"; onCreate: () => void }) {
+function PlanResult({ schedule, targets, courses, busy, ai, onCreate, onFixWeek }: { schedule: ScheduleView | null; targets: PlanTargets; courses: Course[]; busy: boolean; ai: "gemini" | "mock"; onCreate: () => void; onFixWeek: () => void }) {
   const { color: courseColor, examTime } = useCourseColors();
   if (!schedule) return <p className="muted">불러오는 중…</p>;
   const needsScope = targets.needs_scope.length > 0 && (
@@ -797,6 +826,8 @@ function PlanResult({ schedule, targets, courses, busy, ai, onCreate }: { schedu
   const tasks = new Map(schedule.blocks.map((b) => [b.task_id, b.task]));
   const count = (a: string) => [...tasks.values()].filter((t) => t.activity === a).length;
   const minutes = schedule.blocks.reduce((s, b) => s + minutesBetween(b.start, b.end), 0);
+  // #272: 하나도 놓지 못했으면 성공 문구·'이 계획으로 시작' 대신 시간표를 확인하라고 안내
+  const noneFit = allHeld(schedule.blocks.length, schedule.holds.length);
   return (
     <section>
       {(targets.ready.length > 0 || needsScope) && (
@@ -811,18 +842,29 @@ function PlanResult({ schedule, targets, courses, busy, ai, onCreate }: { schedu
         </div>
       )}
       <div className="row spread" style={{ alignItems: "flex-start" }}>
-        <div>
-          <h1 className="hero-title">돌 {schedule.blocks.length}개를 준비했어요</h1>
-          <p className="lead">아직은 모두 빈 돌이에요. 공부한 만큼 빗금으로 채워져요. AI가 블록을 나누고, 스케줄러가 빈 시간에 놓았어요.</p>
-        </div>
-        {schedule.holds.length > 0 && (
+        {noneFit ? (
+          <div>
+            <h1 className="hero-title">공부할 시간이 없어 {schedule.holds.length}개를 놓지 못했어요</h1>
+            <p className="lead">1단계 한 주 시간표를 확인하세요. 공부할 수 있는 시간을 칠하고 돌아오면, 놓지 못한 과업을 그 시간에 다시 놓아요.</p>
+            <div className="row" style={{ gap: 14, marginTop: 14 }}>
+              <button className="primary" disabled={busy} onClick={onFixWeek}>1단계 시간표 확인</button>
+              <Link href="/tasks" className="warn-text small"><i className="storm-dot" />보류 후보 {schedule.holds.length}개 보기</Link>
+            </div>
+          </div>
+        ) : (
+          <div>
+            <h1 className="hero-title">돌 {schedule.blocks.length}개를 준비했어요</h1>
+            <p className="lead">아직은 모두 빈 돌이에요. 공부한 만큼 빗금으로 채워져요. AI가 블록을 나누고, 스케줄러가 빈 시간에 놓았어요.</p>
+          </div>
+        )}
+        {!noneFit && schedule.holds.length > 0 && (
           <Link href="/tasks" className="warn-text small"><i className="storm-dot" />보류 후보 {schedule.holds.length}개 · 시간 안에 못 넣었어요</Link>
         )}
       </div>
       <div className="columns tall">
-        {days.map((d) => (
+        {days.map((d, i) => (
           <div key={d} className="col">
-            {courses.filter((c) => c.exam_date === d).map((c) => <span key={c.course_id} className="exam-line"><span className="exam-label">{c.name} 시험{examTime(c.course_id) && <span className="num"> {examTime(c.course_id)}</span>}</span></span>)}
+            {courses.filter((c) => c.exam_date === d).map((c) => <span key={c.course_id} className="exam-line"><span className="exam-label" style={examLabelSide(i, days.length) === "right" ? { left: 6, right: "auto" } : undefined}>{c.name} 시험{examTime(c.course_id) && <span className="num"> {examTime(c.course_id)}</span>}</span></span>)}
             <span className="col-stones">
               {(byDay.get(d)?.starts ?? []).map((b) => (
                 <Stone key={b.block_id} seed={b.block_id} size={20} minutes={minutesBetween(b.start, b.end)} lie fill={(100 - b.task.remaining_percent) / 100} color={courseColor(b.task.course_id)} />
@@ -833,16 +875,20 @@ function PlanResult({ schedule, targets, courses, busy, ai, onCreate }: { schedu
           </div>
         ))}
       </div>
-      <div className="hair-line" />
-      <div className="row spread">
-        <div className="stats-row">
-          <div><span className="label">학습</span><strong className="num">{count("LEARN")}</strong></div>
-          <div><span className="label">인출</span><strong className="num">{count("RECALL")}</strong></div>
-          <div><span className="label">복습</span><strong className="num">{count("REVIEW")}</strong></div>
-          <div><span className="label">배치</span><strong className="num">{formatMinutes(minutes)}</strong></div>
-        </div>
-        <Link href="/" className="btn primary lg">이 계획으로 시작</Link>
-      </div>
+      {!noneFit && (
+        <>
+          <div className="hair-line" />
+          <div className="row spread">
+            <div className="stats-row">
+              <div><span className="label">학습</span><strong className="num">{count("LEARN")}</strong></div>
+              <div><span className="label">인출</span><strong className="num">{count("RECALL")}</strong></div>
+              <div><span className="label">복습</span><strong className="num">{count("REVIEW")}</strong></div>
+              <div><span className="label">배치</span><strong className="num">{formatMinutes(minutes)}</strong></div>
+            </div>
+            <Link href="/" className="btn primary lg">이 계획으로 시작</Link>
+          </div>
+        </>
+      )}
     </section>
   );
 }

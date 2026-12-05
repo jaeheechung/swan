@@ -34,6 +34,21 @@ export function runsOf(day: boolean[]): [number, number][] {
 export const weeklyFromWeek = (week: Week): WeeklySlot[] =>
   WEEKDAYS.flatMap((weekday, d) => runsOf(week[d]!).map(([a, b]) => ({ weekday, start: slotTime(a), end: slotTime(b) })));
 
+/** 두 시간표가 칸마다 같은가 */
+export const sameWeek = (a: Week, b: Week) =>
+  a.length === b.length && a.every((day, d) => day.length === b[d]?.length && day.every((on, h) => on === b[d]![h]));
+
+/**
+ * 1단계를 떠날 때(다음 버튼·단계 탭) 시간표를 저장해야 하는가 (#272)
+ * - saved: 서버에 저장된 요일 패턴을 시간표로 바꾼 것. null = 저장된 요일 패턴이 없음(기본값·예전 날짜 구간만 보이는 중) 또는 불러오기 실패
+ * - undefined = 아직 불러오는 중 — 불러오면 화면 시간표가 서버 값으로 바뀌므로 저장하지 않음
+ * 구현 가정: 저장된 패턴과 칸마다 같으면 다시 보내지 않음 (PUT은 재계획을 부르므로)
+ */
+export function weekNeedsSave(week: Week, saved: Week | null | undefined): boolean {
+  if (saved === undefined) return false;
+  return saved === null || !sameWeek(week, saved);
+}
+
 /** 저장된 요일 패턴 → 시간표. 비어 있으면 null */
 export function weekFromWeekly(weekly: readonly WeeklySlot[]): Week | null {
   if (weekly.length === 0) return null;
