@@ -16,7 +16,7 @@ export function proxy(req: NextRequest) {
     // 처음 온 사람(홈)은 서비스 소개부터 보여 줌 — 소개 화면에 로그인 버튼이 있음
     if (pathname === "/") return NextResponse.redirect(new URL("/about", req.url));
     const url = new URL("/login", req.url);
-    if (pathname !== "/") url.searchParams.set("next", pathname + search);
+    url.searchParams.set("next", pathname + search);
     return NextResponse.redirect(url);
   }
   return NextResponse.next();

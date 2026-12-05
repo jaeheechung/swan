@@ -40,7 +40,7 @@ export default async function AboutPage() {
         </li>
         <li>
           <strong>Google 캘린더 연결(선택, 읽기 전용)</strong>: 원하는 사람만 연결합니다. 기본 캘린더 일정의 시작·종료 시각과 제목을 읽어
-          그 시간을 피해 공부 시간을 놓는 데만 씁니다. 캘린더에 일정을 만들거나 고치지 않습니다.
+          그 시간을 피해 공부 시간을 놓고, 왜 그 시간이 비어 있지 않은지 내 주간 일정에 보여 주는 데만 씁니다. 캘린더에 일정을 만들거나 고치지 않습니다.
         </li>
         <li>Google에서 받은 정보는 광고에 쓰거나 팔지 않고, 서비스 AI(Gemini)에도 보내지 않습니다.</li>
       </ul>
@@ -63,7 +63,8 @@ export default async function AboutPage() {
         <p>
           Google Sign-In is used only to identify the student&apos;s account (email address and Google account ID).
           Google Calendar access is optional and read-only: SWAN reads the start time, end time and title of events on the primary
-          calendar only to avoid scheduling study time during those events. SWAN never creates or modifies calendar events.
+          calendar only to avoid scheduling study time during those events and to show the student, in their own weekly schedule,
+          why a time slot is unavailable. SWAN never creates or modifies calendar events.
           Data received from Google is not used for advertising, is not sold, and is not sent to SWAN&apos;s AI service (Gemini).
           See our <Link href="/privacy">Privacy Policy</Link>. Contact: <Contact email={email} />
         </p>
